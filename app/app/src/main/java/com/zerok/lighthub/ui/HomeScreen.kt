@@ -21,37 +21,41 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Nfc
 import androidx.compose.material.icons.filled.SettingsRemote
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowBackIosNew
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.Workspaces
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -63,6 +67,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -74,13 +81,26 @@ import com.zerok.lighthub.core.model.Capability
 import com.zerok.lighthub.core.model.ConnectionState
 import com.zerok.lighthub.core.model.EffectType
 import com.zerok.lighthub.core.model.LightDevice
+import com.zerok.lighthub.core.model.LightMode
+import com.zerok.lighthub.core.model.LightState
 import com.zerok.lighthub.core.model.PowerState
+import com.zerok.lighthub.core.model.ProductCatalog
+import com.zerok.lighthub.core.model.ProductOption
 import com.zerok.lighthub.data.DeviceAction
 import com.zerok.lighthub.data.DeviceGroup
 import com.zerok.lighthub.data.HomeRepository
 import com.zerok.lighthub.data.Scene
 import com.zerok.lighthub.data.Shortcut
+import com.zerok.lighthub.driver.gcsync.GcsyncDriver
 import com.zerok.lighthub.mesh.nordic.NordicMeshStack
+import com.zerok.lighthub.ui.theme.Ember
+import com.zerok.lighthub.ui.theme.GlassCard
+import com.zerok.lighthub.ui.theme.GlassChip
+import com.zerok.lighthub.ui.theme.GlassIconButton
+import com.zerok.lighthub.ui.theme.GlassSlider
+import com.zerok.lighthub.ui.theme.GlassTabBar
+import com.zerok.lighthub.ui.theme.glass
+import com.zerok.lighthub.ui.theme.glassTopBarColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -93,7 +113,11 @@ private sealed interface Overlay {
     data object NewScene : Overlay
     data object NewShortcut : Overlay
     data object AddDevice : Overlay
-    data class AddBrand(val option: BrandOption) : Overlay
+    data object ManageDevices : Overlay
+    /** 品牌已选定（[product] 可为空 = 该品牌没有型号表），进入配网 / 扫描。 */
+    data class AddBrand(val option: BrandOption, val product: ProductOption? = null) : Overlay
+    /** 品牌已选定、还没选产品（只有该品牌有多个型号时才走这一步）。 */
+    data class AddProduct(val option: BrandOption) : Overlay
 }
 
 private data class BrandOption(val label: String, val brand: Brand, val hint: String)
@@ -105,6 +129,12 @@ private val BRAND_OPTIONS = listOf(
     BrandOption("amaran", Brand.AMARAN, "Sidus Mesh"),
     BrandOption("影器", Brand.GCSYNC, "INKEE GC · 广播遥控"),
     BrandOption("神牛", Brand.GODOX, "Godox · SIG Mesh"),
+    BrandOption("印迹", Brand.LUMIN, "Lumin · SIG Mesh"),
+    BrandOption("金贝", Brand.JINBEI, "Jinbei · SIG Mesh"),
+    BrandOption("唯卓仕", Brand.VILTROX, "Viltrox · SIG Mesh"),
+    BrandOption("智云", Brand.ZHIYUN, "MOLUS G60 / X100 · 蓝牙直连"),
+    BrandOption("优篮子", Brand.ULANZI, "Ulanzi · 蓝牙直连"),
+    BrandOption("永诺", Brand.YONGNUO, "Yongnuo · 蓝牙直连"),
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -114,6 +144,7 @@ fun HomeScreen(
     home: HomeRepository,
     onOpen: (LightDriver) -> Unit,
     onAddDevice: (LightDevice) -> Unit,
+    onRemoveDevice: (LightDevice) -> Unit,
 ) {
     val groups by home.groups.collectAsState()
     val scenes by home.scenes.collectAsState()
@@ -174,16 +205,38 @@ fun HomeScreen(
                 },
             )
 
+            Overlay.ManageDevices -> ManageDevicesScreen(
+                drivers = drivers,
+                onBack = back,
+                onRemove = { device ->
+                    onRemoveDevice(device)
+                    message = "已删除 ${device.name}"
+                },
+            )
+
             Overlay.AddDevice -> BrandPickerScreen(
                 onBack = back,
-                onPick = { option -> overlay = Overlay.AddBrand(option) },
+                onPick = { option ->
+                    overlay = if (ProductCatalog.of(option.brand).size > 1) {
+                        Overlay.AddProduct(option)
+                    } else {
+                        Overlay.AddBrand(option, ProductCatalog.single(option.brand))
+                    }
+                },
+            )
+
+            is Overlay.AddProduct -> ProductPickerScreen(
+                option = current.option,
+                onBack = { overlay = Overlay.AddDevice },
+                onPick = { product -> overlay = Overlay.AddBrand(current.option, product) },
             )
 
             is Overlay.AddBrand -> when (current.option.brand) {
-                Brand.LTF, Brand.SJTY -> ScanAddScreen(
+                Brand.LTF, Brand.SJTY, Brand.ULANZI, Brand.YONGNUO, Brand.ZHIYUN -> ScanAddScreen(
                     option = current.option,
+                    product = current.product,
                     existing = drivers.map { it.device },
-                    onBack = { overlay = Overlay.AddDevice },
+                    onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
                     onAdd = { device ->
                         onAddDevice(device)
                         message = "已添加 ${device.name}"
@@ -192,8 +245,9 @@ fun HomeScreen(
                 )
 
                 Brand.GCSYNC -> AddGcsyncScreen(
+                    product = current.product,
                     existing = drivers.map { it.device },
-                    onBack = { overlay = Overlay.AddDevice },
+                    onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
                     onAdd = { device ->
                         onAddDevice(device)
                         message = "已添加 ${device.name}"
@@ -202,7 +256,78 @@ fun HomeScreen(
                 )
 
                 Brand.NANLINK -> NanlinkProvisionScreen(
+                    product = current.product,
                     drivers = drivers,
+                    onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                    onAdd = { device ->
+                        onAddDevice(device)
+                        message = "已配网并添加 ${device.name}"
+                        overlay = null
+                    },
+                )
+
+                Brand.GODOX -> VendorProvisionScreen(
+                    label = "神牛（配网到 元火摄影箱）",
+                    profile = NordicMeshStack.VendorProfile.GODOX,
+                    brand = Brand.GODOX,
+                    namePrefix = "神牛",
+                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
+                    onBack = { overlay = Overlay.AddDevice },
+                    onAdd = { device ->
+                        onAddDevice(device)
+                        message = "已配网并添加 ${device.name}"
+                        overlay = null
+                    },
+                )
+
+                Brand.AMARAN -> VendorProvisionScreen(
+                    label = "amaran（配网到 元火摄影箱）",
+                    profile = NordicMeshStack.VendorProfile.AMARAN,
+                    brand = Brand.AMARAN,
+                    namePrefix = "amaran",
+                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                    onBack = { overlay = Overlay.AddDevice },
+                    onAdd = { device ->
+                        onAddDevice(device)
+                        message = "已配网并添加 ${device.name}"
+                        overlay = null
+                    },
+                )
+
+                Brand.LUMIN -> VendorProvisionScreen(
+                    label = "印迹（配网到 元火摄影箱）",
+                    profile = NordicMeshStack.VendorProfile.LUMIN,
+                    brand = Brand.LUMIN,
+                    namePrefix = "印迹",
+                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                    onBack = { overlay = Overlay.AddDevice },
+                    onAdd = { device ->
+                        onAddDevice(device)
+                        message = "已配网并添加 ${device.name}"
+                        overlay = null
+                    },
+                )
+
+                Brand.JINBEI -> VendorProvisionScreen(
+                    label = "金贝（配网到 元火摄影箱）",
+                    profile = NordicMeshStack.VendorProfile.JINBEI,
+                    brand = Brand.JINBEI,
+                    namePrefix = "金贝",
+                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                    onBack = { overlay = Overlay.AddDevice },
+                    onAdd = { device ->
+                        onAddDevice(device)
+                        message = "已配网并添加 ${device.name}"
+                        overlay = null
+                    },
+                )
+
+                Brand.VILTROX -> VendorProvisionScreen(
+                    label = "唯卓仕（配网到 元火摄影箱）",
+                    profile = NordicMeshStack.VendorProfile.VILTROX,
+                    brand = Brand.VILTROX,
+                    namePrefix = "唯卓仕",
+                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
                     onBack = { overlay = Overlay.AddDevice },
                     onAdd = { device ->
                         onAddDevice(device)
@@ -221,20 +346,37 @@ fun HomeScreen(
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             Column {
                 TopAppBar(
-                    title = { Text("元火摄影箱", style = MaterialTheme.typography.headlineMedium) },
+                    colors = glassTopBarColors(),
+                    title = {
+                        Column {
+                            Text("元火摄影箱", style = MaterialTheme.typography.headlineMedium)
+                            Text(
+                                listOf(TITLE_DEVICES, TITLE_SCENES, TITLE_SHORTCUTS)[tab],
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
                     actions = {
-                        Box {
-                            IconButton(onClick = {
+                        Box(Modifier.padding(end = 12.dp)) {
+                            GlassIconButton(Icons.Rounded.Add, "添加", onClick = {
                                 when (tab) {
                                     0 -> menuOpen = true
                                     1 -> overlay = Overlay.NewScene
                                     else -> overlay = Overlay.NewShortcut
                                 }
-                            }) { Icon(Icons.Default.Add, contentDescription = "添加") }
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            })
+                            DropdownMenu(
+                                expanded = menuOpen,
+                                onDismissRequest = { menuOpen = false },
+                                shape = RoundedCornerShape(20.dp),
+                                containerColor = Color(0xF2202126),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            ) {
                                 DropdownMenuItem(
                                     text = { Text("添加新设备") },
                                     leadingIcon = { Icon(Icons.Default.Add, null) },
@@ -244,6 +386,11 @@ fun HomeScreen(
                                     text = { Text("新增控制器") },
                                     leadingIcon = { Icon(Icons.Default.SettingsRemote, null) },
                                     onClick = { menuOpen = false; message = "控制器导入暂未实现" },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("设备管理") },
+                                    leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null) },
+                                    onClick = { menuOpen = false; overlay = Overlay.ManageDevices },
                                 )
                                 DropdownMenuItem(
                                     text = { Text("NFC 添加设备") },
@@ -259,11 +406,6 @@ fun HomeScreen(
                         }
                     },
                 )
-                TabRow(selectedTabIndex = tab) {
-                    listOf(TITLE_DEVICES, TITLE_SCENES, TITLE_SHORTCUTS).forEachIndexed { index, label ->
-                        Tab(selected = tab == index, onClick = { tab = index }, text = { Text(label) })
-                    }
-                }
             }
         },
     ) { padding ->
@@ -281,6 +423,7 @@ fun HomeScreen(
                 )
 
                 1 -> PlansTab(
+                    icon = Icons.Rounded.AutoAwesome,
                     empty = "还没有场景，点右上角 + 新建",
                     plans = scenes.map { it.name to it.actions.size },
                     onApply = { index ->
@@ -293,6 +436,7 @@ fun HomeScreen(
                 )
 
                 else -> PlansTab(
+                    icon = Icons.Rounded.Bolt,
                     empty = "还没有快捷操作，点右上角 + 新建",
                     plans = shortcuts.map { it.name to it.actions.size },
                     onApply = { index ->
@@ -305,16 +449,28 @@ fun HomeScreen(
                 )
             }
 
+            GlassTabBar(
+                items = listOf(
+                    Icons.Rounded.Lightbulb to TITLE_DEVICES,
+                    Icons.Rounded.AutoAwesome to TITLE_SCENES,
+                    Icons.Rounded.Bolt to TITLE_SHORTCUTS,
+                ),
+                selected = tab,
+                onSelect = { tab = it },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+            )
+
             message?.let {
                 Text(
                     text = it,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(16.dp)
-                        .clip(MaterialTheme.shapes.medium)
-                        .background(MaterialTheme.colorScheme.inverseSurface)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    color = MaterialTheme.colorScheme.inverseOnSurface,
+                        .padding(bottom = 92.dp, start = 16.dp, end = 16.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xF2202126))
+                        .glass(CircleShape)
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    color = MaterialTheme.colorScheme.onSurface,
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
@@ -330,15 +486,15 @@ private fun DevicesTab(
     onToggleGroup: (DeviceGroup, Boolean) -> Unit,
 ) {
     if (drivers.isEmpty() && groups.isEmpty()) {
-        Text("还没有设备，点右上角 + 添加", Modifier.fillMaxSize().padding(24.dp))
+        EmptyState(Icons.Rounded.Lightbulb, "还没有设备，点右上角 + 添加")
         return
     }
     val visible = drivers.filterNot {
         it.device.brand == Brand.NANLINK && it.device.meshAddress == null
     }
     LazyVerticalGrid(
-        columns = GridCells.Fixed(2),
-        contentPadding = PaddingValues(12.dp),
+        columns = GridCells.Adaptive(minSize = 168.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -356,62 +512,121 @@ private fun DeviceCard(driver: LightDriver, onOpen: (LightDriver) -> Unit) {
     val scope = rememberCoroutineScope()
     val online = connection is ConnectionState.Connected
 
-    Card(onClick = {
-        if (online) onOpen(driver) else scope.launch {
-            driver.connect()
-            if (driver.connectionState.value is ConnectionState.Connected) onOpen(driver)
-        }
-    }) {
-        Column(Modifier.padding(12.dp)) {
-            Text(
-                driver.device.name,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+    val on = state.power == PowerState.ON
+    val light = lightColor(state)
+
+    GlassCard(
+        onClick = {
+            if (online) onOpen(driver) else scope.launch {
+                driver.connect()
+                if (driver.connectionState.value is ConnectionState.Connected) onOpen(driver)
+            }
+        },
+        glow = if (on) light else null,
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LightBadge(Icons.Rounded.Lightbulb, if (on) light else null)
+            Spacer(Modifier.weight(1f))
+            Switch(
+                checked = on,
+                enabled = online,
+                onCheckedChange = { checked -> scope.launch { runCatching { driver.setPower(checked) } } },
             )
-            Text(
-                driver.device.brand.displayName,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            driver.device.name,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(6.dp).clip(CircleShape).background(
+                    when (connection) {
+                        is ConnectionState.Connected -> Color(0xFF30D158)
+                        is ConnectionState.Connecting -> Color(0xFFFFD60A)
+                        is ConnectionState.Failed -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.outline
+                    },
+                ),
             )
             Text(
                 when (connection) {
-                    is ConnectionState.Connected -> "已连接"
+                    is ConnectionState.Connected -> driver.device.brand.displayName
                     is ConnectionState.Connecting -> "连接中…"
                     is ConnectionState.Failed -> "失败：${(connection as ConnectionState.Failed).message}"
-                    else -> "未连接"
+                    else -> "${driver.device.brand.displayName} · 未连接"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = if (connection is ConnectionState.Failed) MaterialTheme.colorScheme.error
                 else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 6.dp),
             )
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "${(state.brightness ?: 0) / 10}%",
-                    style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(
-                    checked = state.power == PowerState.ON,
-                    enabled = online,
-                    onCheckedChange = { on -> scope.launch { runCatching { driver.setPower(on) } } },
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton(
-                    enabled = connection !is ConnectionState.Connecting,
-                    onClick = {
-                        scope.launch {
-                            if (online) driver.disconnect() else driver.connect()
-                        }
-                    },
-                ) { Text(if (online) "断开" else "连接") }
-            }
         }
+        Spacer(Modifier.height(10.dp))
+        Row(verticalAlignment = Alignment.Bottom) {
+            Text(
+                "${(state.brightness ?: 0) / 10}",
+                style = MaterialTheme.typography.headlineSmall,
+                color = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                "%",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 2.dp, bottom = 4.dp).weight(1f),
+            )
+            GlassChip(
+                selected = false,
+                enabled = connection !is ConnectionState.Connecting,
+                onClick = { scope.launch { if (online) driver.disconnect() else driver.connect() } },
+                label = if (online) "断开" else "连接",
+            )
+        }
+    }
+}
+
+/** Approximate on-screen colour of the light's output, for the card glow. */
+internal fun lightColor(state: LightState): Color =
+    if (state.mode == LightMode.HSI && state.hue != null) {
+        Color.hsv(state.hue.toFloat().mod(360f), (state.saturation ?: 100) / 100f, 1f)
+    } else {
+        val t = (((state.kelvin ?: 5600) - 2700) / 3800f).coerceIn(0f, 1f)
+        lerp(Color(0xFFFFA04A), Color(0xFFD6E4FF), t)
+    }
+
+@Composable
+private fun LightBadge(icon: ImageVector, light: Color?) {
+    Box(
+        Modifier.size(38.dp).clip(CircleShape)
+            .background(light?.copy(alpha = 0.9f) ?: Color.White.copy(alpha = 0.08f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            icon,
+            null,
+            Modifier.size(20.dp),
+            tint = if (light != null) Color(0xFF1A1206) else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun EmptyState(icon: ImageVector, text: String) {
+    Column(
+        Modifier.fillMaxSize().padding(bottom = 96.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(Modifier.size(72.dp).clip(CircleShape).glass(CircleShape), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Spacer(Modifier.height(14.dp))
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -422,43 +637,46 @@ private fun GroupCard(group: DeviceGroup, drivers: List<LightDriver>, onToggle: 
     val anyOn = states.any { it.value.power == PowerState.ON }
     val scope = rememberCoroutineScope()
 
-    Card {
-        Column(Modifier.padding(12.dp)) {
-            Text(group.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${group.deviceIds.size} 设备", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("群组开关", style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-                Switch(checked = anyOn, onCheckedChange = { on -> scope.launch { onToggle(on) } })
-            }
+    GlassCard(glow = if (anyOn) Ember else null, contentPadding = PaddingValues(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            LightBadge(Icons.Rounded.Workspaces, if (anyOn) Color(0xFFFFB37A) else null)
+            Spacer(Modifier.weight(1f))
+            Switch(checked = anyOn, onCheckedChange = { on -> scope.launch { onToggle(on) } })
         }
+        Spacer(Modifier.height(12.dp))
+        Text(group.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text("群组 · ${group.deviceIds.size} 设备", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
 @Composable
 private fun PlansTab(
+    icon: ImageVector,
     empty: String,
     plans: List<Pair<String, Int>>,
     onApply: (Int) -> Unit,
     onDelete: (Int) -> Unit,
 ) {
     if (plans.isEmpty()) {
-        Text(empty, Modifier.fillMaxSize().padding(24.dp))
+        EmptyState(icon, empty)
         return
     }
     LazyColumn(
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 112.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         items(plans.indices.toList(), key = { plans[it].first + it }) { index ->
             val (name, count) = plans[index]
-            Card(onClick = { onApply(index) }) {
-                Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
+            GlassCard(onClick = { onApply(index) }) {
+                Row(Modifier.padding(start = 14.dp, end = 4.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LightBadge(icon, Color(0xFFFFB37A))
+                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
                         Text(name, style = MaterialTheme.typography.titleMedium)
-                        Text("$count 台设备", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("$count 台设备 · 轻点执行", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    IconButton(onClick = { onDelete(index) }) { Icon(Icons.Default.Delete, contentDescription = "删除") }
+                    IconButton(onClick = { onDelete(index) }) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
@@ -469,10 +687,14 @@ private fun PlansTab(
 @Composable
 private fun OverlayScaffold(title: String, onBack: () -> Unit, content: @Composable (Modifier) -> Unit) {
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
-                title = { Text(title) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "返回") } },
+                colors = glassTopBarColors(),
+                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = {
+                    GlassIconButton(Icons.Rounded.ArrowBackIosNew, "返回", onBack, Modifier.padding(horizontal = 12.dp))
+                },
             )
         },
     ) { padding ->
@@ -487,8 +709,8 @@ private fun SelectableDeviceCard(
     selected: Boolean,
     onToggle: () -> Unit,
 ) {
-    Card(onClick = onToggle) {
-        Column(Modifier.padding(12.dp)) {
+    GlassCard(onClick = onToggle, selected = selected) {
+        Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -498,7 +720,7 @@ private fun SelectableDeviceCard(
                     Modifier
                         .size(22.dp)
                         .clip(CircleShape)
-                        .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant),
+                        .background(if (selected) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.1f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (selected) Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
@@ -705,7 +927,7 @@ private fun ParamEditor(driver: LightDriver, action: DeviceAction, onChange: (De
             Text("亮度", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
             Text("${(action.brightness ?: 0) / 10}%", style = MaterialTheme.typography.labelMedium)
         }
-        Slider(
+        GlassSlider(
             value = (action.brightness ?: 0) / 10f,
             onValueChange = { onChange(action.copy(brightness = (it * 10).toInt())) },
             valueRange = 0f..100f,
@@ -715,7 +937,7 @@ private fun ParamEditor(driver: LightDriver, action: DeviceAction, onChange: (De
                 Text("色温", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
                 Text("${action.kelvin ?: driver.device.minKelvin}K", style = MaterialTheme.typography.labelMedium)
             }
-            Slider(
+            GlassSlider(
                 value = (action.kelvin ?: driver.device.minKelvin).toFloat(),
                 onValueChange = { onChange(action.copy(kelvin = (it / 100).toInt() * 100)) },
                 valueRange = driver.device.minKelvin.toFloat()..driver.device.maxKelvin.toFloat(),
@@ -725,10 +947,11 @@ private fun ParamEditor(driver: LightDriver, action: DeviceAction, onChange: (De
         if (driver.device.supports(Capability.EFFECTS)) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 EffectType.entries.forEach { effect ->
-                    FilterChip(
+                    GlassChip(
                         selected = action.effect == effect,
                         onClick = { onChange(action.copy(effect = if (action.effect == effect) null else effect)) },
-                        label = { Text(effect.label, style = MaterialTheme.typography.labelSmall) },
+                        label = effect.label,
+                        modifier = Modifier.padding(bottom = 6.dp),
                     )
                 }
             }
@@ -752,12 +975,56 @@ private fun BrandPickerScreen(onBack: () -> Unit, onPick: (BrandOption) -> Unit)
                 )
             }
             items(BRAND_OPTIONS, key = { it.brand.name }) { option ->
-                Card(onClick = { onPick(option) }) {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
+                GlassCard(onClick = { onPick(option) }) {
+                    Row(Modifier.padding(horizontal = 14.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        BrandLogo(option.brand, height = 38.dp)
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
                             Text(option.label, style = MaterialTheme.typography.titleMedium)
                             Text(option.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProductPickerScreen(
+    option: BrandOption,
+    onBack: () -> Unit,
+    onPick: (ProductOption) -> Unit,
+) {
+    val products = ProductCatalog.of(option.brand)
+    OverlayScaffold(option.label, onBack) { modifier ->
+        LazyColumn(
+            modifier = modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 6.dp)) {
+                    BrandLogo(option.brand, height = 32.dp)
+                    Text(
+                        "选择产品型号",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(start = 12.dp),
+                    )
+                }
+            }
+            items(products, key = { it.model }) { product ->
+                GlassCard(onClick = { onPick(product) }) {
+                    Row(Modifier.padding(horizontal = 14.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(product.model, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                product.detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -769,6 +1036,7 @@ private fun BrandPickerScreen(onBack: () -> Unit, onPick: (BrandOption) -> Unit)
 @Composable
 private fun ScanAddScreen(
     option: BrandOption,
+    product: ProductOption?,
     existing: List<LightDevice>,
     onBack: () -> Unit,
     onAdd: (LightDevice) -> Unit,
@@ -780,10 +1048,15 @@ private fun ScanAddScreen(
     var results by remember { mutableStateOf<List<DiscoveredDevice>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    val hint = when (option.brand) {
+    val brandHint = when (option.brand) {
         Brand.LTF -> "扫描名称为 LTF_MWRGB / LYD_MWRGB 的灯具"
+        Brand.ULANZI -> "扫描名称含 Ulanzi 的灯具（先开机，别被官方 App 占用）"
+        Brand.YONGNUO -> "扫描名称以 YN 或 YONGNUO 开头的灯具"
+        Brand.ZHIYUN -> "扫描名称含 PL103 / PL105 / MOLUS 的智云灯（先在 ZY Vega 里配过网）"
         else -> "扫描名称以 BF / BSC 开头的灯具"
     }
+    /** 产品只决定建库时的能力与色温范围，扫描与配网流程和品牌一致。 */
+    val hint = product?.let { "${it.model}（${it.detail}）\n$brandHint" } ?: brandHint
     val covered = remember(existing, option.brand) {
         existing.any { it.brand == option.brand && it.address.isBlank() }
     }
@@ -817,7 +1090,7 @@ private fun ScanAddScreen(
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(results, key = { it.address }) { found ->
                     val already = covered || existing.any { it.address.equals(found.address, true) }
-                    Card {
+                    GlassCard {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(found.name, style = MaterialTheme.typography.titleMedium)
@@ -830,7 +1103,7 @@ private fun ScanAddScreen(
                             if (already) {
                                 Text("已在清单", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             } else {
-                                TextButton(onClick = { onAdd(scanDeviceFor(found, option.brand)) }) { Text("添加") }
+                                TextButton(onClick = { onAdd(scanDeviceFor(found, option.brand, product)) }) { Text("添加") }
                             }
                         }
                     }
@@ -843,34 +1116,58 @@ private fun ScanAddScreen(
 private fun matchesBrand(name: String, brand: Brand): Boolean = when (brand) {
     Brand.LTF -> name.startsWith("LTF_MWRGB") || name.startsWith("LYD_MWRGB")
     Brand.SJTY -> name.startsWith("BF") || name.startsWith("BSC")
+    Brand.ULANZI -> name.contains("ulanzi", ignoreCase = true)
+    Brand.YONGNUO -> name.startsWith("YN") || name.contains("yongnuo", ignoreCase = true)
+    Brand.ZHIYUN -> listOf("PL103", "PL105", "MOLUS", "ZHIYUN").any { name.uppercase().contains(it) }
     else -> false
 }
 
-private fun scanDeviceFor(found: DiscoveredDevice, brand: Brand): LightDevice = LightDevice(
+private fun scanDeviceFor(
+    found: DiscoveredDevice,
+    brand: Brand,
+    product: ProductOption? = null,
+): LightDevice = LightDevice(
     id = "custom:" + brand.name.lowercase() + ":" + found.address,
-    name = found.name,
+    name = product?.namePrefix?.let { it + found.name } ?: found.name,
     brand = brand,
     address = found.address,
-    capabilities = when (brand) {
+    capabilities = product?.capabilities ?: when (brand) {
         Brand.LTF -> setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.EFFECTS)
+        Brand.ULANZI, Brand.YONGNUO -> setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI)
+        Brand.ZHIYUN -> setOf(Capability.BRIGHTNESS, Capability.CCT)
         else -> setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM)
     },
-    minKelvin = 2700,
-    maxKelvin = 6500,
+    minKelvin = product?.minKelvin ?: 2700,
+    maxKelvin = product?.maxKelvin ?: 6500,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AddGcsyncScreen(existing: List<LightDevice>, onBack: () -> Unit, onAdd: (LightDevice) -> Unit) {
-    var name by remember { mutableStateOf("影器 GC") }
-    var address by remember { mutableStateOf("") }
+private fun AddGcsyncScreen(
+    product: ProductOption?,
+    existing: List<LightDevice>,
+    onBack: () -> Unit,
+    onAdd: (LightDevice) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var name by remember(product) {
+        mutableStateOf(product?.let { "影器 ${it.model}" } ?: "影器 GC")
+    }
+    var address by remember { mutableStateOf(randomGcsyncAddress()) }
+    // 灯型决定特效上限：双色温/单色温只到 M12，彩色灯开放第二组 M21..M24。
+    var colorCapable by remember(product) {
+        mutableStateOf(product?.capabilities?.contains(Capability.HSI) ?: true)
+    }
+    var pairing by remember { mutableStateOf(false) }
+    var pairMessage by remember { mutableStateOf<String?>(null) }
     val valid = address.replace(":", "").length == 6 && address.replace(":", "").all { it.isLetterOrDigit() }
     val duplicate = existing.any { it.address.equals(address.replace(":", ""), true) && it.address.isNotBlank() }
 
-    OverlayScaffold("影器（INKEE GC）", onBack) { modifier ->
+    OverlayScaffold(product?.let { "影器 " + it.model } ?: "影器（INKEE GC）", onBack) { modifier ->
         Column(modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(
-                "影器使用广播遥控，需要在灯上查到 3 字节地址（6 位十六进制，如 1A2B3C）",
+                "影器用 BLE 广播单向遥控，灯不回读状态。配对流程：点「配对」开始广播 → 给灯断电再上电 → 10 秒内灯屏出现手机图标即成功（灯只认配对时写入的地址）。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -884,11 +1181,131 @@ private fun AddGcsyncScreen(existing: List<LightDevice>, onBack: () -> Unit, onA
             OutlinedTextField(
                 value = address,
                 onValueChange = { address = it.uppercase().filter { c -> c.isLetterOrDigit() || c == ':' }.take(7) },
-                label = { Text("地址（6 位 hex）") },
+                label = { Text("控制地址（3 字节，自动生成）") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 isError = address.isNotEmpty() && !valid,
             )
+            TextButton(onClick = { address = randomGcsyncAddress() }) { Text("重新生成") }
+            // 型号表已经决定了特效应组和色温能力，只有老路径（没选型号）才需要手动指定。
+            if (product == null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = colorCapable, onCheckedChange = { colorCapable = it })
+                    Text(
+                        if (colorCapable) "彩色灯 · 全部 16 个特效" else "双色温/单色温 · 只到 M12",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(start = 8.dp),
+                    )
+                }
+            }
+            fun driverFor(clean: String): GcsyncDriver {
+                val probe = LightDevice(
+                    id = "pair:$clean",
+                    name = name.ifBlank { "影器 GC $clean" },
+                    brand = Brand.GCSYNC,
+                    address = clean,
+                    capabilities = setOf(Capability.BRIGHTNESS),
+                )
+                return GcsyncDriver(context, probe)
+            }
+
+            fun shot(label: String, block: suspend (GcsyncDriver) -> Unit) {
+                val clean = address.replace(":", "").uppercase()
+                pairMessage = null
+                pairing = true
+                scope.launch {
+                    val driver = driverFor(clean)
+                    try {
+                        driver.connect()
+                        block(driver)
+                    } catch (e: Exception) {
+                        pairMessage = "$label 失败：${e.message}"
+                    } finally {
+                        runCatching { driver.disconnect() }
+                        pairing = false
+                    }
+                }
+            }
+
+            var bindDriver by remember { mutableStateOf<GcsyncDriver?>(null) }
+
+            DisposableEffect(Unit) {
+                onDispose {
+                    bindDriver?.let { runCatching { it.shutdown() } }
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    val clean = address.replace(":", "").uppercase()
+                    val live = bindDriver
+                    if (live != null) {
+                        runCatching { live.shutdown() }
+                        bindDriver = null
+                        pairing = false
+                        pairMessage = "已停止绑定广播"
+                    } else {
+                        pairing = true
+                        pairMessage = null
+                        scope.launch {
+                            val driver = driverFor(clean)
+                            try {
+                                driver.connect()
+                                driver.bindStart()
+                                bindDriver = driver
+                                pairMessage = "正在广播绑定帧（100ms 间隔）。现在把灯断电再上电，" +
+                                    "灯屏出现手机图标即成功；60 秒后自动停。"
+                                kotlinx.coroutines.delay(60_000)
+                                if (bindDriver === driver) {
+                                    runCatching { driver.shutdown() }
+                                    bindDriver = null
+                                    pairing = false
+                                    pairMessage = "已自动停止广播。灯没反应就再点一次配对重试。"
+                                }
+                            } catch (e: Exception) {
+                                pairMessage = "配对失败：${e.message}"
+                                pairing = false
+                                runCatching { driver.disconnect() }
+                            }
+                        }
+                    }
+                },
+                enabled = valid && !duplicate,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (pairing) "停止广播（配对中…）" else "配对：开始广播，再给灯上电")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        shot("测试开灯") { driver ->
+                            driver.setPower(true)
+                            kotlinx.coroutines.delay(1_600)
+                            pairMessage = "已发「开灯」帧，灯有反应说明地址正确"
+                        }
+                    },
+                    enabled = valid && !pairing,
+                    modifier = Modifier.weight(1f),
+                ) { Text("测试开灯") }
+                OutlinedButton(
+                    onClick = {
+                        shot("测试关灯") { driver ->
+                            driver.setPower(false)
+                            kotlinx.coroutines.delay(1_600)
+                            pairMessage = "已发「关灯」帧，灯有反应说明地址正确"
+                        }
+                    },
+                    enabled = valid && !pairing,
+                    modifier = Modifier.weight(1f),
+                ) { Text("测试关灯") }
+            }
+            pairMessage?.let { message ->
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (duplicate) {
                 Text("该地址已在清单", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
@@ -901,9 +1318,15 @@ private fun AddGcsyncScreen(existing: List<LightDevice>, onBack: () -> Unit, onA
                             name = name.ifBlank { "影器 GC $clean" },
                             brand = Brand.GCSYNC,
                             address = clean,
-                            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI),
-                            minKelvin = 2700,
-                            maxKelvin = 8500,
+                            // 选了产品型号就完全按型号表建（单色温没有 CCT），
+                            // 没走型号表的老路径才用「彩色灯」开关判断。
+                            capabilities = product?.capabilities ?: if (colorCapable) {
+                                setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS)
+                            } else {
+                                setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.EFFECTS)
+                            },
+                            minKelvin = product?.minKelvin ?: 2700,
+                            maxKelvin = product?.maxKelvin ?: 6500,
                         ),
                     )
                 },
@@ -914,9 +1337,164 @@ private fun AddGcsyncScreen(existing: List<LightDevice>, onBack: () -> Unit, onA
     }
 }
 
+/** 生成一个 3 字节控制地址（6 位 hex）。灯只认这个地址，不需要从灯上读。 */
+private fun randomGcsyncAddress(): String {
+    val bytes = ByteArray(3) { kotlin.random.Random.nextInt(256).toByte() }
+    return bytes.joinToString("") { "%02X".format(it) }
+}
+
+/**
+ * 设备管理：删除设备。
+ *
+ * 影器（GCSYNC）删除前必须先广播解绑帧（cmd 0x11）：灯里存着手机地址，
+ * 只删 App 记录会让灯屏一直留着手机图标、且不再接受别的手机配对。
+ * 解绑帧和绑定帧一样只在灯通电后 10 秒窗口内被接收，所以弹窗会提示用户先上电。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ManageDevicesScreen(
+    drivers: List<LightDriver>,
+    onBack: () -> Unit,
+    onRemove: (LightDevice) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pending by remember { mutableStateOf<LightDevice?>(null) }
+    var busyId by remember { mutableStateOf<String?>(null) }
+    var note by remember { mutableStateOf<String?>(null) }
+
+    OverlayScaffold("设备管理", onBack) { modifier ->
+        Column(modifier.padding(16.dp)) {
+            Text(
+                "删除设备会同时从群组、场景和快捷操作里移除它。影器（INKEE GC）删除前会先向灯广播解绑帧。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            note?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+            Spacer(Modifier.height(10.dp))
+            if (drivers.isEmpty()) {
+                EmptyState(Icons.Rounded.Lightbulb, "清单里还没有设备")
+            } else {
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(drivers, key = { it.device.id }) { driver ->
+                        val device = driver.device
+                        val busy = busyId == device.id
+                        GlassCard {
+                            Row(
+                                Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        device.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        device.brand.displayName +
+                                            if (device.address.isNotBlank()) " · ${device.address}" else " · 未填写地址",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (busy) {
+                                    Text(
+                                        "解绑中…",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                    )
+                                } else {
+                                    IconButton(onClick = { note = null; pending = device }) {
+                                        Icon(
+                                            Icons.Rounded.DeleteOutline,
+                                            "删除",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val target = pending
+    if (target != null) {
+        val isGcsync = target.brand == Brand.GCSYNC
+        val hasAddress = target.address.isNotBlank()
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("删除 ${target.name}？") },
+            text = {
+                Text(
+                    when {
+                        isGcsync && hasAddress ->
+                            "影器灯只在通电后 10 秒内接收解绑帧。请先把灯断电再上电，" +
+                                "然后点「解绑并删除」：App 会广播解绑帧（cmd 0x11）约 2.5 秒，" +
+                                "再删除本机记录。若灯不在上电窗口内，解绑不会被接收，" +
+                                "可重新上电后再试或用官方 App 解绑。"
+                        isGcsync ->
+                            "这是内置预设，没有绑定地址，无法发送解绑帧。" +
+                                "若灯上仍显示手机图标，请重新配对覆盖或用官方 App 解绑。仍要删除本机记录吗？"
+                        else -> "将把这台设备从清单、群组、场景和快捷操作中移除。"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = busyId == null,
+                    onClick = {
+                        pending = null
+                        scope.launch {
+                            busyId = target.id
+                            note = null
+                            var result: String? = null
+                            if (isGcsync && hasAddress) {
+                                val gc = drivers.filterIsInstance<GcsyncDriver>()
+                                    .firstOrNull { it.device.id == target.id }
+                                    ?: GcsyncDriver(context, target)
+                                try {
+                                    if (gc.connectionState.value !is ConnectionState.Connected) gc.connect()
+                                    val state = gc.connectionState.value
+                                    if (state is ConnectionState.Connected) {
+                                        gc.unbind()
+                                        result = "已广播解绑帧，${target.name} 已从清单删除"
+                                    } else {
+                                        val reason = (state as? ConnectionState.Failed)?.message ?: "蓝牙不可用"
+                                        result = "无法启动广播（$reason），仅删除本机记录"
+                                    }
+                                } catch (e: Exception) {
+                                    result = "解绑失败：${e.message ?: "未知错误"}，仅删除本机记录"
+                                } finally {
+                                    runCatching { gc.disconnect() }
+                                }
+                            }
+                            onRemove(target)
+                            note = result ?: "已删除 ${target.name}"
+                            busyId = null
+                        }
+                    },
+                ) { Text(if (isGcsync && hasAddress) "解绑并删除" else "删除") }
+            },
+            dismissButton = { TextButton(onClick = { pending = null }) { Text("取消") } },
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NanlinkProvisionScreen(
+    product: ProductOption?,
     drivers: List<LightDriver>,
     onBack: () -> Unit,
     onAdd: (LightDevice) -> Unit,
@@ -947,13 +1525,14 @@ private fun NanlinkProvisionScreen(
                 onAdd(
                     LightDevice(
                         id = "custom:nanlink:" + node.unicastAddress,
-                        name = "南光 $name",
+                        name = product?.let { "南光 ${it.model}" } ?: "南光 $name",
                         brand = Brand.NANLINK,
                         address = address,
                         meshAddress = node.unicastAddress,
-                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT),
-                        minKelvin = 2700,
-                        maxKelvin = 6500,
+                        capabilities = product?.capabilities
+                            ?: setOf(Capability.BRIGHTNESS, Capability.CCT),
+                        minKelvin = product?.minKelvin ?: 2700,
+                        maxKelvin = product?.maxKelvin ?: 6500,
                     ),
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -973,7 +1552,7 @@ private fun NanlinkProvisionScreen(
         }
     }
 
-    OverlayScaffold("南光（配网到 元火摄影箱）", onBack) { modifier ->
+    OverlayScaffold(product?.let { "南光 · ${it.model}" } ?: "南光（配网到 元火摄影箱）", onBack) { modifier ->
         Column(modifier.padding(16.dp)) {
             Button(
                 onClick = {
@@ -1012,7 +1591,7 @@ private fun NanlinkProvisionScreen(
                     item { Text("已入网灯具", style = MaterialTheme.typography.titleSmall) }
                 }
                 items(known, key = { "k:" + it.address }) { node ->
-                    Card {
+                    GlassCard {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(node.name, style = MaterialTheme.typography.titleMedium)
@@ -1033,7 +1612,7 @@ private fun NanlinkProvisionScreen(
                     item { Text("未配网灯具", style = MaterialTheme.typography.titleSmall) }
                 }
                 items(beacons, key = { it.address }) { beacon ->
-                    Card {
+                    GlassCard {
                         Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(beacon.name, style = MaterialTheme.typography.titleMedium)
@@ -1048,6 +1627,148 @@ private fun NanlinkProvisionScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(
+                                enabled = !scanning && !provisioning,
+                                onClick = { configure(beacon.address, beacon.name, uuid = beacon.uuid) },
+                            ) { Text("配网") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VendorProvisionScreen(
+    label: String,
+    profile: NordicMeshStack.VendorProfile,
+    brand: Brand,
+    namePrefix: String,
+    capabilities: Set<Capability>,
+    onBack: () -> Unit,
+    onAdd: (LightDevice) -> Unit,
+) {
+    val context = LocalContext.current
+    val stack = remember { NordicMeshStack.get(context) }
+    val scope = rememberCoroutineScope()
+    var scanning by remember { mutableStateOf(false) }
+    var beacons by remember { mutableStateOf<List<NordicMeshStack.Beacon>>(emptyList()) }
+    var known by remember { mutableStateOf<List<NordicMeshStack.Provisioned>>(emptyList()) }
+    var provisioning by remember { mutableStateOf(false) }
+    var step by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun configure(address: String, name: String, uuid: java.util.UUID? = null, unicast: Int? = null) {
+        scope.launch {
+            provisioning = true
+            error = null
+            try {
+                val remote = android.bluetooth.BluetoothAdapter.getDefaultAdapter()
+                    ?.getRemoteDevice(address)
+                    ?: throw IllegalStateException("无法获取蓝牙设备")
+                val node = if (uuid != null) {
+                    stack.provisionVendor(remote, uuid, profile)
+                } else {
+                    stack.configureVendor(remote, requireNotNull(unicast), profile)
+                }
+                onAdd(
+                    LightDevice(
+                        id = "custom:" + brand.name.lowercase() + ":" + node.unicastAddress,
+                        name = "$namePrefix ${name.trim().ifEmpty { "灯具" }}".trim(),
+                        brand = brand,
+                        address = address,
+                        meshAddress = node.unicastAddress,
+                        capabilities = capabilities,
+                        minKelvin = 2700,
+                        maxKelvin = 6500,
+                    ),
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message
+            } finally {
+                provisioning = false
+            }
+        }
+    }
+
+    LaunchedEffect(provisioning) {
+        while (provisioning) {
+            step = stack.provisionStep
+            delay(300)
+        }
+    }
+
+    OverlayScaffold(label, onBack) { modifier ->
+        Column(modifier.padding(16.dp)) {
+            Button(
+                onClick = {
+                    scope.launch {
+                        scanning = true
+                        error = null
+                        try {
+                            val scan = stack.scan(8_000)
+                            beacons = scan.unprovisioned
+                            known = scan.provisioned
+                        } catch (e: Exception) {
+                            error = e.message
+                        } finally {
+                            scanning = false
+                        }
+                    }
+                },
+                enabled = !scanning && !provisioning,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(if (scanning) "扫描中…（8 秒）" else "扫描附近 Mesh 灯具") }
+            Text(
+                "灯具会加入元火摄影箱自己的 mesh 网络（不导入厂商密钥）；加入后官方 App 将无法再控制它，除非重置重配。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 8.dp),
+            )
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            if (provisioning) {
+                Text("配网中：$step", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
+            }
+            LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (known.isNotEmpty()) {
+                    item { Text("已入网灯具", style = MaterialTheme.typography.titleSmall) }
+                }
+                items(known, key = { "k:" + it.address }) { node ->
+                    GlassCard {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(node.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${node.address} · ${node.rssi} dBm · mesh 0x%04X".format(node.unicast),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            TextButton(
+                                enabled = !scanning && !provisioning,
+                                onClick = { configure(node.address, node.name, unicast = node.unicast) },
+                            ) { Text("继续配置") }
+                        }
+                    }
+                }
+                if (beacons.isNotEmpty()) {
+                    item { Text("未配网灯具", style = MaterialTheme.typography.titleSmall) }
+                }
+                items(beacons, key = { it.address }) { beacon ->
+                    GlassCard {
+                        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(beacon.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${beacon.address} · ${beacon.rssi} dBm",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                             TextButton(

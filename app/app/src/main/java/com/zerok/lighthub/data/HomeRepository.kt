@@ -28,6 +28,19 @@ class HomeRepository(context: Context) {
     fun addShortcut(shortcut: Shortcut) = update(_shortcuts, "shortcuts") { it + shortcut }
     fun removeShortcut(id: String) = update(_shortcuts, "shortcuts") { list -> list.filterNot { it.id == id } }
 
+    /** 删除设备时清掉群组/场景/快捷操作里对它的引用，避免留下指向已删除设备的幽灵项。 */
+    fun purgeDevice(id: String) {
+        update(_groups, "groups") { list ->
+            list.map { group -> group.copy(deviceIds = group.deviceIds.filterNot { it == id }) }
+        }
+        update(_scenes, "scenes") { list ->
+            list.map { scene -> scene.copy(actions = scene.actions.filterNot { it.deviceId == id }) }
+        }
+        update(_shortcuts, "shortcuts") { list ->
+            list.map { shortcut -> shortcut.copy(actions = shortcut.actions.filterNot { it.deviceId == id }) }
+        }
+    }
+
     /** Applies [actions] to the matching drivers, connecting them first if needed. */
     suspend fun apply(actions: List<DeviceAction>, drivers: List<LightDriver>): Int {
         val byId = drivers.associateBy { it.device.id }

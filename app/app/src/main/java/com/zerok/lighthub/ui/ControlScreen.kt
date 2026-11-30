@@ -9,23 +9,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.FlowRowScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBackIosNew
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,20 +39,38 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.zerok.lighthub.ui.theme.GlassCard
+import com.zerok.lighthub.ui.theme.GlassChip
+import com.zerok.lighthub.ui.theme.GlassIconButton
+import com.zerok.lighthub.ui.theme.GlassSegmented
+import com.zerok.lighthub.ui.theme.GlassSlider
+import com.zerok.lighthub.ui.theme.glass
+import com.zerok.lighthub.ui.theme.glassTopBarColors
+import com.zerok.lighthub.ui.theme.pressable
 import com.zerok.lighthub.core.driver.LightDriver
+import com.zerok.lighthub.core.model.Brand
 import com.zerok.lighthub.core.model.Capability
 import com.zerok.lighthub.core.model.ConnectionState
 import com.zerok.lighthub.core.model.EffectType
+import com.zerok.lighthub.core.model.availableEffects
+import com.zerok.lighthub.core.model.fxParams
 import com.zerok.lighthub.core.model.FanMode
+import com.zerok.lighthub.core.model.FxParam
 import com.zerok.lighthub.core.model.LightMode
+import com.zerok.lighthub.core.model.availableEffects
+import com.zerok.lighthub.core.model.POLICE_TYPES
 import com.zerok.lighthub.core.model.PowerState
+import com.zerok.lighthub.driver.gcsync.GcsyncDriver
 import com.zerok.lighthub.driver.nanlink.NanlinkMeshDriver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -61,6 +79,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private val KELVIN_PRESETS = listOf(2700, 3200, 4000, 4300, 5000, 5600, 6500)
+private val KELVIN_TRACK = listOf(Color(0xFFF2A53B), Color(0xFFF6DA9B), Color(0xFFF1EAD0), Color(0xFFF1F0EE), Color(0xFFDDE6F5))
 
 private val COLOR_PRESETS = listOf(
     "白" to Color(0xFFFFFFFF),
@@ -125,7 +144,11 @@ fun ControlScreen(driver: LightDriver, onBack: () -> Unit) {
     }
 
     val tabs = buildList {
-        add(LightMode.CCT)
+        // 单色温灯（如影器 GC60 单色温）也要有「色温」页：页里只有亮度和固定 5600K 的只读行，
+        // 这样它和双色温灯的界面一致，都有「色温 / 特效」两个切换按钮。
+        if (device.supports(Capability.CCT) || device.minKelvin == device.maxKelvin) {
+            add(LightMode.CCT)
+        }
         if (device.supports(Capability.HSI)) add(LightMode.HSI)
         if (device.supports(Capability.EFFECTS)) add(LightMode.EFFECTS)
     }
@@ -136,17 +159,44 @@ fun ControlScreen(driver: LightDriver, onBack: () -> Unit) {
     }
 
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             TopAppBar(
+                colors = glassTopBarColors(),
                 title = {
                     Column {
-                        Text(device.name)
-                        wand?.wandChannel?.let {
-                            Text("wand · CH $it", style = MaterialTheme.typography.labelMedium)
+                        Text(device.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                Modifier.size(6.dp).clip(CircleShape).background(
+                                    when (connection) {
+                                        is ConnectionState.Connected -> Color(0xFF30D158)
+                                        is ConnectionState.Connecting -> Color(0xFFFFD60A)
+                                        else -> MaterialTheme.colorScheme.error
+                                    },
+                                ),
+                            )
+                            Text(
+                                buildString {
+                                    append(
+                                        when (connection) {
+                                            is ConnectionState.Connected -> "已连接"
+                                            is ConnectionState.Connecting -> "正在连接…"
+                                            else -> "已断开，自动重连中…"
+                                        },
+                                    )
+                                    wand?.wandChannel?.let { append(" · wand CH $it") }
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
                         }
                     }
                 },
-                navigationIcon = { TextButton(onClick = onBack) { Text("返回") } },
+                navigationIcon = {
+                    GlassIconButton(Icons.Rounded.ArrowBackIosNew, "返回", onBack, Modifier.padding(horizontal = 12.dp))
+                },
             )
         },
     ) { padding ->
@@ -154,20 +204,11 @@ fun ControlScreen(driver: LightDriver, onBack: () -> Unit) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 20.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val online = connection is ConnectionState.Connected
-            Text(
-                text = when (connection) {
-                    is ConnectionState.Connected -> "已连接"
-                    is ConnectionState.Connecting -> "正在连接…"
-                    else -> "连接已断开，正在自动重连…"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
 
             if (wand != null) {
@@ -178,25 +219,22 @@ fun ControlScreen(driver: LightDriver, onBack: () -> Unit) {
             PowerRow(
                 on = state.power == PowerState.ON,
                 enabled = online,
+                light = lightColor(state),
+                brightness = state.brightness,
                 onChange = { on -> run { driver.setPower(on) } },
             )
 
             if (tabs.size > 1) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    tabs.forEachIndexed { index, mode ->
-                        FilterChip(
-                            selected = tab == index,
-                            onClick = { tab = index },
-                            label = { Text(modeLabel(mode)) },
-                        )
-                    }
-                }
+                GlassSegmented(tabs.map(::modeLabel), tab, { tab = it })
             }
 
-            when (tabs[tab]) {
-                LightMode.CCT -> CctSection(driver, online, run)
-                LightMode.HSI -> HsiSection(driver, online, run)
-                LightMode.EFFECTS -> EffectSection(driver, online, run)
+            GlassCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                // tabs 可能为空（只有亮度的灯），此时仍显示亮度滑杆。
+                when (tabs.getOrNull(tab)) {
+                    null, LightMode.CCT -> CctSection(driver, online, run)
+                    LightMode.HSI -> HsiSection(driver, online, run)
+                    LightMode.EFFECTS -> EffectSection(driver, online, run)
+                }
             }
 
             if (device.supports(Capability.FAN)) {
@@ -219,6 +257,19 @@ private fun CctSection(driver: LightDriver, online: Boolean, run: (suspend () ->
     val max = driver.device.maxKelvin
 
     BrightnessSlider(state.brightness, online) { run { driver.setBrightness(it) } }
+    if (!driver.device.supports(Capability.CCT)) {
+        // 单色温灯（如影器 GC60 单色温）：色温不可调，只标出固定值。
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+            Text(
+                "色温",
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text("${min}K 固定", style = MaterialTheme.typography.titleMedium)
+        }
+        return
+    }
     SliderRow(
         title = "色温",
         valueText = "${state.kelvin ?: min}K",
@@ -226,15 +277,16 @@ private fun CctSection(driver: LightDriver, online: Boolean, run: (suspend () ->
         range = min.toFloat()..max.toFloat(),
         steps = ((max - min) / 100 - 1).coerceAtLeast(0),
         enabled = online,
+        trackColors = KELVIN_TRACK,
         onCommit = { v -> run { driver.setCct(v.toInt() / 100 * 100, state.greenMagenta ?: 100) } },
     )
     PresetFlow(title = "色温预设") {
         KELVIN_PRESETS.filter { it in min..max }.forEach { kelvin ->
-            FilterChip(
+            GlassChip(
                 selected = state.kelvin == kelvin,
                 enabled = online,
                 onClick = { run { driver.setCct(kelvin, state.greenMagenta ?: 100) } },
-                label = { Text("${kelvin}K") },
+                label = "${kelvin}K",
             )
         }
     }
@@ -249,7 +301,7 @@ private fun HsiSection(driver: LightDriver, online: Boolean, run: (suspend () ->
 
     BrightnessSlider(state.brightness, online) { run { driver.setBrightness(it) } }
 
-    Text("常用颜色", style = MaterialTheme.typography.titleMedium)
+    Text("常用颜色", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         COLOR_PRESETS.forEach { (label, color) ->
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -259,6 +311,7 @@ private fun HsiSection(driver: LightDriver, online: Boolean, run: (suspend () ->
                         .size(36.dp)
                         .clip(CircleShape)
                         .background(color)
+                        .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape)
                         .clickable(enabled = online) {
                             val hsv = FloatArray(3)
                             android.graphics.Color.RGBToHSV(
@@ -297,20 +350,162 @@ private fun HsiSection(driver: LightDriver, online: Boolean, run: (suspend () ->
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun EffectSection(driver: LightDriver, online: Boolean, run: (suspend () -> Unit) -> Unit) {
     val state by driver.state.collectAsState()
+    val device = driver.device
+    val effects = remember(device) { device.availableEffects() }
+    val isGcsync = device.brand == Brand.GCSYNC
+    val selected = state.effect
+    // 官方 App 每个特效只露它自己那几个旋钮：白光组＝亮度+色温，循环/心跳＝亮度+速度，
+    // HSI 循环＝亮度+饱和度+色相，警车＝亮度+类型。
+    // 没选特效时只留亮度，免得先露出一个跟当前特效无关的「速度」；
+    // 固定色温灯（GC60 单色温）即使选白光特效也不出可调的色温滑杆。
+    val params = remember(selected, isGcsync, device) {
+        val base = selected?.fxParams() ?: listOf(FxParam.BRIGHTNESS)
+        if (device.supports(Capability.CCT)) base else base - FxParam.KELVIN
+    }
+    var speed by remember(device) { mutableFloatStateOf(100f) }
+    var policeType by remember(device) { mutableIntStateOf(0) }
+    // 影器特效帧里的亮度是 0..100，统一状态是 0..1000
+    val brightness = (state.brightness ?: 1000) / 10
+    val kelvin = state.kelvin ?: device.maxKelvin
+    val hue = state.hue ?: 0
+    val saturation = state.saturation ?: 100
+    val gcsync = driver as? GcsyncDriver
 
-    BrightnessSlider(state.brightness, online) { run { driver.setBrightness(it) } }
+    fun apply(
+        effect: EffectType,
+        b: Int = brightness,
+        sp: Int = speed.toInt(),
+        k: Int = kelvin,
+        h: Int = hue,
+        st: Int = saturation,
+        type: Int = policeType,
+    ) {
+        if (gcsync != null) {
+            run { gcsync.setFxParams(effect, b, if (effect.gcsyncIndex == 23) type else sp, k, h, st) }
+        } else {
+            run { driver.setEffect(effect, b, sp) }
+        }
+    }
 
-    Text("特效", style = MaterialTheme.typography.titleMedium)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        EffectType.entries.forEach { effect ->
-            FilterChip(
-                selected = state.effect == effect,
-                enabled = online,
-                onClick = { run { driver.setEffect(effect) } },
-                label = { Text(effect.label) },
+    if (FxParam.BRIGHTNESS in params) {
+        BrightnessSlider(state.brightness, online) { run { driver.setBrightness(it) } }
+    }
+
+    if (isGcsync) {
+        PresetFlow(title = "白光特效 · M1..M12") {
+            effects.filter { !it.colorOnly }.forEach { effect ->
+                GlassChip(
+                    selected = selected == effect,
+                    enabled = online,
+                    onClick = { apply(effect) },
+                    label = effect.label,
+                )
+            }
+        }
+        val color = effects.filter { it.colorOnly }
+        if (color.isNotEmpty()) {
+            PresetFlow(title = "彩色特效 · M21..M24（仅彩色灯）") {
+                color.forEach { effect ->
+                    GlassChip(
+                        selected = selected == effect,
+                        enabled = online,
+                        onClick = { apply(effect) },
+                        label = effect.label,
+                    )
+                }
+            }
+        } else {
+            Text(
+                "双色温 / 单色温灯只支持到 M12；换成彩色灯可开放 M21..M24。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    } else {
+        PresetFlow(title = "特效") {
+            effects.forEach { effect ->
+                GlassChip(
+                    selected = selected == effect,
+                    enabled = online,
+                    onClick = { apply(effect) },
+                    label = effect.label,
+                )
+            }
+        }
+    }
+
+    if (selected == null && isGcsync) {
+        Text(
+            "先选一个特效，这里会出现它自己的可调参数。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+
+    if (FxParam.KELVIN in params) {
+        SliderRow(
+            title = "色温",
+            valueText = "${kelvin}K",
+            value = kelvin.toFloat(),
+            range = device.minKelvin.toFloat()..device.maxKelvin.toFloat(),
+            enabled = online,
+            // 影器的色温是特效帧里的一个参数，单独发色温命令会退出特效，所以只重发特效帧。
+            onCommit = { v -> selected?.let { apply(it, k = v.toInt()) } },
+        )
+    }
+
+    if (FxParam.SPEED in params) {
+        SliderRow(
+            title = "特效速度",
+            valueText = "${speed.toInt()}%",
+            value = speed,
+            range = 0f..100f,
+            enabled = online,
+            onCommit = { v ->
+                speed = v
+                selected?.let { apply(it, sp = v.toInt()) }
+            },
+        )
+    }
+
+    if (FxParam.SATURATION in params) {
+        SliderRow(
+            title = "饱和度",
+            valueText = "${saturation}%",
+            value = saturation.toFloat(),
+            range = 0f..100f,
+            enabled = online,
+            onCommit = { v -> selected?.let { apply(it, st = v.toInt()) } },
+        )
+    }
+
+    if (FxParam.HUE in params) {
+        SliderRow(
+            title = "色相",
+            valueText = "${hue}°",
+            value = hue.toFloat(),
+            range = 0f..359f,
+            enabled = online,
+            onCommit = { v -> selected?.let { apply(it, h = v.toInt()) } },
+        )
+    }
+
+    if (FxParam.POLICE_TYPE in params) {
+        PresetFlow(title = "类型") {
+            POLICE_TYPES.forEachIndexed { index, label ->
+                GlassChip(
+                    selected = policeType == index,
+                    enabled = online,
+                    onClick = {
+                        policeType = index
+                        selected?.let { apply(it, type = index) }
+                    },
+                    label = label,
+                )
+            }
         }
     }
 }
@@ -330,20 +525,41 @@ private fun BrightnessSlider(brightness: Int?, enabled: Boolean, onCommit: (Int)
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PresetFlow(title: String, content: @Composable FlowRowScope.() -> Unit) {
-    Column {
-        Text(title, style = MaterialTheme.typography.titleMedium)
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             content = content,
         )
     }
 }
 
+/** Hero row: big brightness readout tinted by the light's colour, plus the power switch. */
 @Composable
-private fun PowerRow(on: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("电源", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        Switch(checked = on, enabled = enabled, onCheckedChange = onChange)
+private fun PowerRow(on: Boolean, enabled: Boolean, light: Color, brightness: Int?, onChange: (Boolean) -> Unit) {
+    GlassCard(glow = if (on) light else null, contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("电源", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(verticalAlignment = Alignment.Bottom) {
+                    Text(
+                        if (on) "${(brightness ?: 0) / 10}" else "关",
+                        style = MaterialTheme.typography.displaySmall.copy(fontWeight = FontWeight.Bold),
+                        color = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (on) {
+                        Text(
+                            "%",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
+                        )
+                    }
+                }
+            }
+            Switch(checked = on, enabled = enabled, onCheckedChange = onChange)
+        }
     }
 }
 
@@ -363,95 +579,77 @@ internal fun SliderRow(
 ) {
     var local by remember(value) { mutableFloatStateOf(value) }
     LaunchedEffect(value) { local = value }
+    val brush = trackColors?.let { Brush.horizontalGradient(it) } ?: gradient
+    val thumbColor = if (trackColors != null) {
+        val fraction = ((local - range.start) / (range.endInclusive - range.start)).coerceIn(0f, 1f)
+        val stop = fraction * trackColors.lastIndex
+        val index = stop.toInt().coerceAtMost(trackColors.lastIndex - 1)
+        lerp(trackColors[index], trackColors[index + 1], stop - index)
+    } else Color.White
     Column {
-        Row(Modifier.fillMaxWidth()) {
-            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            Text(valueText, style = MaterialTheme.typography.bodyMedium)
-        }
-        if (trackColors != null) {
-            val fraction = ((local - range.start) / (range.endInclusive - range.start)).coerceIn(0f, 1f)
-            val stop = fraction * trackColors.lastIndex
-            val index = stop.toInt().coerceAtMost(trackColors.lastIndex - 1)
-            val thumbColor = lerp(trackColors[index], trackColors[index + 1], stop - index)
-            Slider(
-                value = local.coerceIn(range.start, range.endInclusive),
-                onValueChange = { local = it },
-                onValueChangeFinished = { onCommit(local) },
-                valueRange = range,
-                enabled = enabled,
-                thumb = {
-                    Box(
-                        Modifier.size(22.dp)
-                            .background(thumbColor, CircleShape)
-                            .border(2.dp, if (enabled) Color.White else Color.Gray, CircleShape),
-                    )
-                },
-                track = {
-                    Box(
-                        Modifier.fillMaxWidth().height(12.dp).clip(CircleShape)
-                            .background(Brush.horizontalGradient(trackColors)),
-                    )
-                },
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+            Text(
+                title,
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        } else if (gradient == null) {
-            Slider(
-                value = local.coerceIn(range.start, range.endInclusive),
+            Text(valueText, style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (adjustment != null) {
+                StepButton("−", "降低$title", enabled && local > range.start) {
+                    onCommit((local - adjustment).coerceAtLeast(range.start))
+                }
+            }
+            GlassSlider(
+                value = local,
                 onValueChange = { local = it },
                 onValueChangeFinished = { onCommit(local) },
                 valueRange = range,
                 steps = steps,
                 enabled = enabled,
+                brush = brush,
+                thumbColor = thumbColor,
+                modifier = Modifier.weight(1f).padding(horizontal = if (adjustment != null) 8.dp else 0.dp),
             )
-        } else {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp)
-                    .clip(CircleShape)
-                    .background(gradient),
-            ) {
-                Slider(
-                    value = local.coerceIn(range.start, range.endInclusive),
-                    onValueChange = { local = it },
-                    onValueChangeFinished = { onCommit(local) },
-                    valueRange = range,
-                    enabled = enabled,
-                    colors = androidx.compose.material3.SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.Transparent,
-                        inactiveTrackColor = Color.Transparent,
-                    ),
-                )
-            }
-        }
-        if (adjustment != null) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(
-                    enabled = enabled && local > range.start,
-                    onClick = { onCommit((local - adjustment).coerceAtLeast(range.start)) },
-                    modifier = Modifier.semantics { contentDescription = "降低$title" },
-                ) { Text("−") }
-                TextButton(
-                    enabled = enabled && local < range.endInclusive,
-                    onClick = { onCommit((local + adjustment).coerceAtMost(range.endInclusive)) },
-                    modifier = Modifier.semantics { contentDescription = "提高$title" },
-                ) { Text("+") }
+            if (adjustment != null) {
+                StepButton("+", "提高$title", enabled && local < range.endInclusive) {
+                    onCommit((local + adjustment).coerceAtMost(range.endInclusive))
+                }
             }
         }
     }
 }
 
 @Composable
+private fun StepButton(symbol: String, description: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(34.dp)
+            .alpha(if (enabled) 1f else 0.35f)
+            .pressable(enabled, onClick = onClick)
+            .semantics { contentDescription = description }
+            .clip(CircleShape)
+            .glass(CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(symbol, style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun FanRow(current: FanMode?, enabled: Boolean, onSelect: (FanMode) -> Unit) {
-    Column {
+    GlassCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("风扇", style = MaterialTheme.typography.titleMedium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(FanMode.OFF, FanMode.LOW, FanMode.MEDIUM, FanMode.HIGH, FanMode.MAX).forEach { mode ->
-                FilterChip(
+                GlassChip(
                     selected = current == mode,
                     enabled = enabled,
                     onClick = { onSelect(mode) },
-                    label = { Text(mode.name) },
+                    label = mode.name,
                 )
             }
         }

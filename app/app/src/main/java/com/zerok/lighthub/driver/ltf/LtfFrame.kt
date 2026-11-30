@@ -47,9 +47,12 @@ object LtfFrame {
         EffectType.STROBE_1 -> 12
         EffectType.STROBE_2 -> 13
         EffectType.STROBE_3 -> 14
+        // 影器特效不会传给 LTF 驱动，兜底避免枚举扩展后 when 不穷举。
+        else -> 1
     }
 
-    fun effectFromModsub(modsub: Int): EffectType? = EffectType.entries.firstOrNull { effectModsub(it) == modsub }
+    fun effectFromModsub(modsub: Int): EffectType? =
+        EffectType.LEGACY.firstOrNull { effectModsub(it) == modsub }
 
     data class Snapshot(
         val mode: Int,

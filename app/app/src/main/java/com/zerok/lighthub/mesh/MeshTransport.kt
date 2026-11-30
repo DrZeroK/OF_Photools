@@ -4,7 +4,7 @@ import com.zerok.lighthub.core.model.ConnectionState
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 
-/** Credentials of one SIG Mesh network, as exported from the vendor app (network.json / GodoxLight.db). */
+/** Credentials of one SIG Mesh network, kept for imported vendor networks. */
 data class MeshNetworkConfig(
     val netKey: ByteArray,
     val appKey: ByteArray,
@@ -19,6 +19,9 @@ data class MeshNetworkConfig(
     }
 }
 
+/**
+ * @param opcode 三字节厂商 opcode，形如 `0x0211F1`（company << 8 | opcode）。
+ */
 data class MeshVendorMessage(
     val source: Int,
     val opcode: Int,
@@ -26,27 +29,29 @@ data class MeshVendorMessage(
 )
 
 /**
- * Transport for SIG Mesh vendor messages: proxy connection (0x1828), netkey/appkey
- * encryption, sequence/IV handling. Brand drivers only build and parse vendor payloads.
+ * Transport for SIG Mesh vendor messages: proxy connection (0x1828), AppKey encryption,
+ * sequence/IV handling. Brand drivers only build and parse vendor payloads.
  */
 interface MeshTransport {
     val connectionState: StateFlow<ConnectionState>
     val incoming: SharedFlow<MeshVendorMessage>
 
-    suspend fun connect(network: MeshNetworkConfig)
+    /** Connects the proxy to [proxyAddress] (BLE MAC) and prepares the node at [proxyUnicast]. */
+    suspend fun connect(proxyAddress: String, proxyUnicast: Int?)
+
     suspend fun disconnect()
 
-    /** Sends an AppKey-encrypted access message [opcode]+[params] to [destination] (unicast or group). */
-    suspend fun sendVendor(destination: Int, opcode: Int, params: ByteArray, ttl: Int = 7)
+    /** Sends an AppKey-encrypted access message [params] to [destination] (unicast or group). */
+    suspend fun sendVendor(destination: Int, params: ByteArray, ttl: Int = 7)
 }
 
-/** Placeholder until the Nordic/Telelink proxy stack is wired in. */
+/** Placeholder used before a brand has a working transport. */
 class UnavailableMeshTransport(private val reason: String = "SIG Mesh 传输层尚未接入") : MeshTransport {
     private val _state = kotlinx.coroutines.flow.MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     override val connectionState: StateFlow<ConnectionState> = _state
     override val incoming: SharedFlow<MeshVendorMessage> = kotlinx.coroutines.flow.MutableSharedFlow()
 
-    override suspend fun connect(network: MeshNetworkConfig) {
+    override suspend fun connect(proxyAddress: String, proxyUnicast: Int?) {
         _state.value = ConnectionState.Failed(reason)
         throw UnsupportedOperationException(reason)
     }
@@ -55,7 +60,7 @@ class UnavailableMeshTransport(private val reason: String = "SIG Mesh 传输层�
         _state.value = ConnectionState.Disconnected
     }
 
-    override suspend fun sendVendor(destination: Int, opcode: Int, params: ByteArray, ttl: Int) {
+    override suspend fun sendVendor(destination: Int, params: ByteArray, ttl: Int) {
         throw UnsupportedOperationException(reason)
     }
 }

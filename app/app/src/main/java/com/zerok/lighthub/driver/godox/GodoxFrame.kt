@@ -1,19 +1,26 @@
 package com.zerok.lighthub.driver.godox
 
 /**
- * Godox Light mesh frames (vendor opcode 0x0211F0, response 0x0211F1).
- * V2: model + 5 data + end + CRC-8/MAXIM   (8 bytes)
- * V3: cmd + (len+3) + data + CRC-8/MAXIM
- * Port of com.godox.agm.GodoxCommandApi / ble.mesh.util.CRC8Util.
+ * 神牛常亮灯的 Mesh 厂商帧（vendor opcode 0x0211F0，company 0x0211）。
+ *
+ * 帧长固定 8 字节：`cmd + 6 字节数据 + CRC-8/MAXIM（poly 0x8C，反向）`。
+ * 数据排布取自 Multi-brand light link 1.0.20（com.pianchang.lighting）的
+ * `assets/godox-protocol.js`，与 Godox Light 4.2.3 的 GodoxCommandApi 一致：
+ *
+ * - 色温 0xF0：`bri, K/100, (tint+50)&0xFF, 00, tint&0xFF, decimal`
+ * - 彩色 0xF1：`bri, hue&0xFF, hue>>8, sat, 00, decimal`
+ * - 开关 0xFE：`on?00:01, FF FF FF FF FF`（官方每帧连发两次）
+ *
+ * bri 是整百分比，decimal 是 0.1% 位（只有 fractionalBrightness 机型写非 0）；
+ * tint 是 −100..100 的绿品红偏移，帧里 +50 后按有符号字节写两遍。
  */
 object GodoxFrame {
     const val SEND_OPCODE = 0x0211F0
     const val RESPONSE_OPCODE = 0x0211F1
 
-    const val MODEL_SWITCH = 254
-    const val MODEL_CCT = 240
-    const val MODEL_HSI = 241
-    const val END_DEFAULT = 255
+    const val CMD_CCT = 0xF0
+    const val CMD_HSI = 0xF1
+    const val CMD_POWER = 0xFE
 
     private val table = IntArray(256) { init ->
         var c = init
@@ -27,32 +34,45 @@ object GodoxFrame {
         return crc
     }
 
-    fun v2(model: Int, end: Int, data: ByteArray): ByteArray {
-        require(data.size in 1..5) { "V2 carries 1..5 data bytes" }
-        val body = ByteArray(7)
-        body[0] = model.toByte()
-        body.fill(0xFF.toByte(), 1)
-        data.copyInto(body, 1)
-        body[6] = end.toByte()
+    private fun frame(vararg data: Int): ByteArray {
+        val body = ByteArray(data.size) { data[it].toByte() }
         return body + crc8(body).toByte()
     }
 
-    fun v3(cmd: Int, data: ByteArray): ByteArray {
-        val body = ByteArray(data.size + 2)
-        body[0] = cmd.toByte()
-        body[1] = (data.size + 3).toByte()
-        data.copyInto(body, 2)
-        return body + crc8(body).toByte()
+    /** 0 = 开，1 = 关。 */
+    fun power(on: Boolean): ByteArray =
+        frame(CMD_POWER, if (on) 0x00 else 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+
+    /**
+     * 色温帧。[brightness] 0..100，[decimal] 0..9，[kelvin] 取 100 的倍数（帧内写 K/100），
+     * [tint] −100..100。
+     */
+    fun cct(brightness: Int, decimal: Int, kelvin: Int, tint: Int): ByteArray =
+        frame(
+            CMD_CCT,
+            brightness,
+            kelvin / 100,
+            tint + 50,
+            0x00,
+            tint,
+            decimal,
+        )
+
+    /** 彩色帧，hue 0..359、saturation 0..100。 */
+    fun hsi(brightness: Int, decimal: Int, hue: Int, saturation: Int): ByteArray =
+        frame(
+            CMD_HSI,
+            brightness,
+            hue and 0xFF,
+            (hue ushr 8) and 0xFF,
+            saturation,
+            0x00,
+            decimal,
+        )
+
+    /** 0..1000 的亮度换成帧里的整百分比 + 0.1% 位。 */
+    fun brightnessPair(brightness: Int, fractional: Boolean): Pair<Int, Int> {
+        val tenths = if (fractional) brightness else (brightness / 10) * 10
+        return (tenths / 10) to (tenths % 10)
     }
-
-    /** Godox sends the switch frame twice. 0 = on, 1 = off. */
-    fun power(on: Boolean) = v2(MODEL_SWITCH, END_DEFAULT, byteArrayOf(if (on) 0 else 1))
-
-    fun cct(brightness: Int, brightnessPoint: Int, temperature: Int, gm: Int, circle: Int = -1, gm2: Int = -1) =
-        v2(MODEL_CCT, brightnessPoint, bytes(brightness, temperature, gm, circle, gm2))
-
-    fun hsi(brightness: Int, brightnessPoint: Int, hue: Int, saturation: Int, mode: Int) =
-        v2(MODEL_HSI, brightnessPoint, bytes(brightness, hue and 0xFF, hue shr 8, saturation, mode))
-
-    private fun bytes(vararg values: Int) = ByteArray(values.size) { values[it].toByte() }
 }

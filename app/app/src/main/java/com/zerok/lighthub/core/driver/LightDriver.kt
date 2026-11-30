@@ -27,6 +27,11 @@ interface LightDriver {
     suspend fun setHsi(hue: Int, saturation: Int)
     suspend fun setFan(mode: FanMode)
     suspend fun setEffect(effect: EffectType)
+    /**
+     * 带亮度 / 速度下发特效（0..100）。影器特效帧带这两个参数；
+     * 其它驱动默认退化成单参版本，忽略它们。
+     */
+    suspend fun setEffect(effect: EffectType, brightness: Int, speed: Int) = setEffect(effect)
 
     /** Re-read the current state from the light, if the protocol supports it. */
     suspend fun refresh()

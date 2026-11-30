@@ -60,23 +60,138 @@
 
 ## 2. GCSync（INKEE GC 系列）
 
-`reverse/blutter_gcsync/asm/gcsync/coblight/sk_remote_controller.dart`, `model/sk_advertising_data.dart`
+**已真机验证（2026-11-30，GC30 + 官方 App 3.x，三星 Tab S7 FE root 抓 `btsnoop_hci.log`）。**
 
-- 手机作为 BLE 外设广播，Manufacturer ID `0x004E`，legacy 31 字节广播包。
-- Payload 24 字节：`FE DA 7E CA | seq | 05 | addr[6] | group | cmd | params[10]`
-- 命令：`41` 开 `42` 关 `43` 亮度 `[0,2,0,b,0]` `46` CCT `[0,2,step,0,0]`，step=(K-2700)/38；`4A` HSI `[hue_hi,02,hue_lo,sat,bri]`；`10` 绑定 `11` 解绑 `A1` turbo `A2` 风扇 `A4` 充电 `60/40` 特效。
-- 待真机验证：`addr` 的字节序（`DeviceScene.address` 只给出 3 个有效字节 + 补 0）与绑定流程。
+> **开关命令字纠正（2026-12-01）**：早期依据 `marks.txt` 的人工标注写成 `41`=关 / `42`=开，
+> 该标注把两次点击记反了（当时只对齐了「帧 ↔ 时刻」，未核对 UI 上开关的实际状态）。
+> 用一加 12 做受控空口抓包、每次点击后读取开关实际状态复核：
+> - 官方原厂 App `com.inkee.gcsync`：`ON → 41`、`OFF → 42`（4 次交替共 33 帧，`seq` 03→06）
+> - 片场灯光台 1.0.22：`OFF → 42`，源码 `power ? 0x41 : 0x42` 亦为 开=41 / 关=42
+>
+> 两者一致，故 **开 = `41`、关 = `42`**。`GcsyncFrame` 与单测已按此修正。
 
-## 3. Godox Light（SIG Mesh V2/V3）
+旧版 2.x 的 24 字节帧（见 `reverse/blutter_gcsync/.../sk_remote_controller.dart`）已经作废，3.x 改成了 16 字节：
+`FE DA 7E CA` → `7F 6D 3F 65`（整体右移 1 bit 的新常量），版本 `05` → `06`，`addr[6]` → `addr[3]`。
+
+### 2.1 帧格式（16 字节，厂商 ID `0x004E`）
+
+```
+7F 6D 3F 65 | seq | 06 | addr[3] | group | cmd | params[5]
+ ↑固定头      ↑自增  ↑版本    ↑3 字节地址   ↑组号   ↑命令  ↑00 | mode | v1 | v2 | v3
+```
+
+- `seq`：每条命令自增，App 重启后从 `01` 重新开始；同一帧在广播里重复发多次，seq 不变。
+- `addr[3]`：**绑定阶段由手机分配给灯的地址**，官方 App 实测 `49 70 01`。片场灯光台按
+  `[controllerId 低, controllerId 高, sceneId]` 解释（2 字节小端控制器 ID + 场景号），
+  例如 `49 1B 01` = ctrlId `0x1B49` / scene `1`，后面的 `group` 是组号；
+  本项目把 3 字节整体存为 `address`，字节布局与之一致。
+- `group`：`01` = 总控（设备列表页的总开关），`02` = 单灯默认组，绑定帧用 `FE` 表示不限组。
+- `params[1]` 是模式：`01` 白光/HSI、`03` 特效（白光组 / 彩色组警车心跳）、`04` 彩色组 HSI 类特效。
+  早期把 `B0 00 04 15 00 64` 记成「切到 HSI 页的补帧」，2026-12-01 真机确认它其实是**彩色组 21 号 HSI 特效帧**（见 §2.2.1）。
+
+### 2.2 命令表（每条都对应一个抓包样本，单测里逐字节比对）
+
+| cmd | 含义 | params（16 进制，抓包原文） |
+| --- | --- | --- |
+| `10` | 绑定 | 目标地址 `FF FF FF` + group `FE`，params = `addr[3]` + `group` + `00` |
+| `11` | 解绑 | 真机抓包确认：`... FE 11 49 70 01 02 00`，参数与绑定对称 |
+| `41` | **开** | `00 01 01 00 00` |
+| `42` | **关** | `00 01 01 00 00` |
+| `43` | 亮度 | `00 01 00 V 00`，V = 0..100（抓包：10% → `0A`、99% → `63`、100% → `64`） |
+| `46` | 色温 | `00 01 V 00 00`，V = (K-2700)/38，2700K → `00`、6500K → `64` |
+| `4A` | HSI | `00 01 H S I`（抓包：H=3°、S=73%、I=0% → `03 49 00`） |
+| `A0` | 白光组特效 M1..M12 | `00 03 IDX BRI SPEED`，IDX = 1..12（9 → `09`、10 → `0A`，BRI=99、SPEED=100） |
+| `B0` | 彩色组特效 M21..M24（仅彩色灯） | `00 MODE IDX BRI SPEED`；IDX = 21..24（`15`..`18`），21/22 用 MODE `04`，23/24 用 MODE `03` |
+| `A1` | Turbo | `00 01 01 00 00` |
+| `A2` | 风扇 | `00 01 05 00 00` 自动 / `00 01 06 00 00` 手动 |
+
+实抓样本（可直接当测试向量）：
+
+```
+开       7F6D3F65 12 06 497001 02 41 00 01 01 00 00
+关       7F6D3F65 13 06 497001 02 42 00 01 01 00 00
+色温2700 7F6D3F65 14 06 497001 02 46 00 01 00 00 00
+色温6500 7F6D3F65 16 06 497001 02 46 00 01 64 00 00
+亮度99   7F6D3F65 1B 06 497001 02 43 00 01 00 63 00
+HSI      7F6D3F65 1D 06 497001 02 4A 00 01 03 49 00
+特效10   7F6D3F65 1E 06 497001 02 A0 00 03 0A 63 64
+特效9    7F6D3F65 1F 06 497001 02 A0 00 03 09 63 64
+彩21平板 7F6D3F65 02 06 497001 02 B0 00 04 15 00 64   ← 21 HSI 循环，BRI=0 SPEED=100
+彩21手机 7F6D3F65 02 06 491B01 04 B0 CE 04 15 18 56   ← 首字节 CE 是 HSI 类特效带的色相值
+彩23手机 7F6D3F65 04 06 491B01 04 B0 00 03 17 0A 00   ← 23 警车，BRI=10 SPEED=0
+Turbo    7F6D3F65 24 06 497001 02 A1 00 01 01 00 00
+总控开   7F6D3F65 01 06 497001 01 41 00 01 01 00 00
+绑定     7F6D3F65 02 06 FFFFFF FE 10 4970010200
+解绑     7F6D3F65 03 06 FFFFFF FE 11 4970010200
+```
+
+### 2.2.1 特效清单与灯型分界（2026-12-01 一加 12 官方 App 真机查看 + 空口抓包）
+
+官方 App 的 FX 页共 **16 个**特效，Flutter 资源为
+`assets/icons/lighting_effects_01..12.png` + `lighting_effects_21..24.png`。
+网格按屏宽排 5 列（手机 5+5+5+1）或 6 列（平板 6+6+4），但顺序固定：
+
+| 组 | 官方编号 | 帧 | 图标（按行优先） |
+| --- | --- | --- | --- |
+| 白光组 M1..M12 | `01..12` | `A0 00 03 IDX BRI SPEED` | 常亮 · 火花 3/2/7 · 闪电 3/2/1 · 电视 · 坏灯泡 · SOS · 狗仔闪光 · 警报灯 |
+| 彩色组 M21..M24 | `21..24` | `B0 00 MODE IDX BRI SPEED` | HSI 循环 · 循环 · 警车（唯一彩色图标）· 心跳 |
+
+**双色温 / 单色温灯只支持到 M12；彩色灯开放全部 16 个。** 本项目用 `Capability.HSI` 区分灯型，
+`LightDevice.availableEffects()` 对无 HSI 的影器灯只返回前 12 个。
+
+彩色组与白光组是**两条独立命令**：点 09 → `A0 ... 09 ...`；点 21 → `B0 ... 15 ...`；
+点 23 → `B0 ... 17 ...`，每次动作 `seq` 只递增 1（01→02→03→04），中间没有额外的 A0 帧。
+以前文档记的「`B0` 未解释 / 切 HSI 页的补帧」就是它。
+`B0 CE 04 15 18 56` 的首字节 `CE` 是 HSI 类特效附带的色相值，平板同一次动作抓到的是 `00`；
+本项目统一按 `00` 下发，亮度 / 速度由界面给定（`GcsyncFrame.fxColor()`）。
+彩色组 22 / 24 未单独抓到帧，按同类推断（22 随 21 用 MODE `04`，24 随 23 用 MODE `03`），
+待真机点一次复核。
+
+### 2.3 广播参数（`LE Set Extended Advertising *`）
+
+- 用的是**扩展广播 API + legacy PDU**（`0x2036` 的 events = `0x0013`：connectable + scannable + legacy）。
+- 间隔 `0x00A0`~`0x00D2`（100~131.25ms），信道图 `07`，own address type = `01`（random）。
+- 每次发命令都先 `LE Set Advertising Set Random Address`（`0x2035`）换一个随机地址，再 `0x2037` 写数据、`0x2039` 开启；旧帧则被关闭。
+- 2026-12-01 空口复核：常规开关帧约持续 **5 秒**后自行停止（每次动作 `seq+1`、换随机地址），并非无限占据；「一直重复到下一帧替换 / 连续 30s」主要出现在绑定帧等特殊场景。这也是「点一下发一下」体感正确的原因，真正决定绑定成败的是 `0x00A0`（100ms）间隔而非持续时长。
+- 广播数据 = `02 01 02`（Flags）+ `13 FF 4E 00` + 16 字节帧 = 23 字节；加上 Flags 的 3 字节刚好仍在 legacy 31 字节上限内，所以**不能**再加设备名或 TxPower，否则 `DATA_TOO_LARGE` 直接启动失败。
+
+### 2.4 绑定流程
+
+1. 灯通电后有 **10 秒配对窗口**（官方 App 提示原文：“请在设备通电10秒内点击配对或者清除按钮”）。
+2. 手机连续广播 `addr=FF FF FF / group=FE / cmd=10`，params 里带要写入的 `addr[3] + group`。
+3. 配对成功后**灯屏幕上会出现手机图标**，控制时图标闪烁；输出无回读，App 无法确认，只能靠人眼看灯。
+4. 控制失效就重复一次（灯断电重上电 + 再点配对）。
+
+`addr[3]` 由 App 侧生成后写进灯里，因此本 App 可以自选（建议首次使用时随机生成并存档，全网灯共用同一组）。
+
+## 3. Godox Light（SIG Mesh）
 
 `reverse/jadx/godox_light/sources/com/godox/agm/GodoxCommandApi.java`, `sdk/api/FDSMeshApi.java`, `ble/mesh/util/CRC8Util.java`
 
-- Mesh Proxy `1828 / 2ADD / 2ADE`，Provisioning `1827`，company id `0x0211`。
+- Mesh Proxy `1828 / 2ADD / 2ADE`，Provisioning `1827`，company id `0x0211`，vendor model `0x0211`。
 - Vendor opcode：发送 `0x0211F0`，响应 `0x0211F1`，Access payload 带 AppKey 加密。
-- V2 帧：`cmd + 5 data + end + CRC-8/MAXIM`；V3 帧：`cmd + (len+3) + data + CRC8`。
-- 直连 GATT：Service `FFF0`，Characteristic `FFF3`。
-- 开关命令 0=开 1=关，每帧发两次。
-- NetKey/AppKey/provisioner 地址保存在 GodoxLight.db 的 CDB JSON 中。
+- 直连 GATT：Service `FFF0`，Characteristic `FFF3`。NetKey/AppKey/provisioner 地址在 GodoxLight.db 的 CDB JSON。
+- 不需要厂密钥：自己当 provisioner 建网，把 AppKey 绑到 vendor model `0x0211` 即可（Multi-brand 1.0.20 的做法）。
+
+### 3.1 帧格式（8 字节，已按参考实现落地）
+
+`cmd + 6 字节数据 + CRC-8/MAXIM（poly 0x8C，反向）`
+
+| cmd | 含义 | 6 字节数据 |
+| --- | --- | --- |
+| `F0` | 色温 | `bri, K/100, (tint+50)&FF, 00, tint&FF, decimal` |
+| `F1` | 彩色 | `bri, hue&FF, hue>>8, sat, 00, decimal` |
+| `FE` | 开关 | `on?00:01, FF FF FF FF FF`（连发两次） |
+
+- `bri` 0..100 整百分比，`decimal` 0.1% 位（只有带小数亮度的机型非 0）。亮度不单独成帧。
+- `tint` −100..100 的绿品红偏移，+50 后写两遍（有符号字节）。
+- 参考样本：`SL60IID 37% 5600K` → `F0 25 38 32 00 00 00 EC`；`关` → `FE 01 FF FF FF FF FF 48`。
+
+### 3.2 型号识别
+
+- 未入网广播名 `GD_LED`，产品码在厂商数据（AD `0xFF`）第 9、8 字节（形如 `0039` = SL60IID）。
+- 入网后广播名即型号名；218 条型号表见 `app/.../driver/godox/GodoxProduct.kt`
+  （色温范围、tint 范围、是否彩色、是否带小数亮度）。
 
 ## 4. NANLINK（南光）
 
@@ -218,7 +333,7 @@ Mesh 品牌还需实现 `MeshTransport`（Nordic Android BLE-Mesh 或 Telink 栈
 
 ## 7. 未解决问题
 
-1. GCSync `addr` 字节序与绑定流程 → GC150 真机抓广播。
+1. GCSync：`B0` 彩色组特效已确认为 21..24（§2.2.1）；彩色组 22 / 24 的 MODE 仍按同类推断，待真机点一次复核；`11` 解绑帧在灯上电 10 秒窗口内的实际效果、自选 `addr[3]` 绑定是否被灯接受 → 待真机验证。
 2. NANLINK TEA 鉴权细节（native）。
 3. 各品牌灯型能力表（哪些灯支持 HSI/CCT/GM/风扇）→ 从 VersionProtocol / 设备 DB 读取。
 4. Mesh 密钥导入路径（Godox/NANLINK/amaran 均需 root 或重配网）。
@@ -232,3 +347,9 @@ Mesh 品牌还需实现 `MeshTransport`（Nordic Android BLE-Mesh 或 Telink 栈
 - LTF / LEDLYD uni-app：APK `reverse/apk/ltf-uni.apk` → 解包 `reverse/ltf_uni/assets/apps/__UNI__6FB700B/www/app-service.js`（JS 未混淆，协议在 `common/msg-helper.js` / `store/modules/bluetooth.js`）。
 - 模拟器：AVD `amaran_unpack`（Android 12 google_apis arm64，emulator-5554，adb root 可用）。
 - 真机：一加 12（PJD110），无线调试 `adb connect 192.168.5.9:44929`。
+- GCSync 抓包机：三星 Tab S7 FE（SM-T733，Magisk root），无线调试 `adb connect 192.168.5.18:36069`（端口会变，用 `dns-sd -L adb-R52TA0205VL-VTJ1xa _adb-tls-connect._tcp local.` 重新解析）。
+  - HCI 日志路径 `/data/log/bt/btsnoop_hci.log`；删过文件后必须 `killall com.android.bluetooth` 才会重新创建。
+  - 取日志：`su -c 'cp /data/log/bt/btsnoop_hci.log /sdcard/b.log; chmod 666 /sdcard/b.log' && adb pull /sdcard/b.log`。
+  - 解析：`python3 tools/gcsync_sniff.py <b.log> --marks marks.txt`（`gcsync_sniff.py` 负责拆 `0x2037` 广播数据、取 `0x004E` 厂商负载并按操作时间点标注）。
+  - 官方 App 必须先给「附近设备」权限（`BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`），否则界面在动、灯不动。
+  - 界面坐标换算：本机 `wm size` 1600×2560，`uiautomator dump` 的 bounds 才是 input 可用坐标（截图经过缩放，不能直接量）。

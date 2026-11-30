@@ -2,20 +2,23 @@ package com.zerok.lighthub.driver.godox
 
 import com.zerok.lighthub.core.model.FanMode
 import com.zerok.lighthub.core.model.LightDevice
+import com.zerok.lighthub.core.model.LightMode
 import com.zerok.lighthub.driver.mesh.VendorMeshDriver
-import com.zerok.lighthub.mesh.MeshCredentialsProvider
 import com.zerok.lighthub.mesh.MeshTransport
 
 /**
- * Godox lights over SIG Mesh: vendor opcode 0x0211F0, V2 frames with CRC-8/MAXIM.
- * Only switch / CCT / HSI are ported from GodoxCommandApi; byte scales for brightness
- * and temperature still need a real-fixture check.
+ * 神牛常亮灯（SIG Mesh，vendor opcode 0x0211F0）。
+ *
+ * 帧格式与型号能力表都按 Multi-brand light link 1.0.20 的 godox-protocol.js 实现：
+ * 亮度不单独成帧，而是跟着色温/彩色帧下发；型号（双色温 / 彩色 / 带小数亮度）
+ * 决定用哪个帧、以及色温和 tint 的取值范围。
  */
 class GodoxMeshDriver(
     device: LightDevice,
     transport: MeshTransport,
-    credentials: MeshCredentialsProvider,
-) : VendorMeshDriver(device, transport, credentials, GodoxFrame.RESPONSE_OPCODE) {
+): VendorMeshDriver(device, transport, GodoxFrame.RESPONSE_OPCODE) {
+
+    private val product: GodoxProduct = GodoxProducts.byModel(device.name) ?: GodoxProducts.fallback
 
     override suspend fun setPower(on: Boolean) {
         super.setPower(on)
@@ -27,28 +30,58 @@ class GodoxMeshDriver(
 
     override suspend fun setBrightness(value: Int) {
         super.setBrightness(value)
-        throw UnsupportedOperationException("Godox 纯亮度命令尚未核对 (changeBrightnessOffset)")
+        sendParameters(brightness = value)
+        updateState { it.copy(brightness = value) }
     }
 
     override suspend fun setCct(kelvin: Int, greenMagenta: Int) {
         super.setCct(kelvin, greenMagenta)
-        val brightness = state.value.brightness ?: 1000
-        // Temperature is a 0..255 index over the fixture range; GM 0..255 with 128 neutral (unverified).
-        val span = (device.maxKelvin - device.minKelvin).coerceAtLeast(1)
-        val temperature = (kelvin - device.minKelvin) * 255 / span
-        send(GodoxFrame.SEND_OPCODE, GodoxFrame.cct(brightness / 4, 0xFF, temperature, greenMagenta * 255 / 200))
-        updateState { it.copy(kelvin = kelvin, greenMagenta = greenMagenta) }
+        val tint = (greenMagenta - 100).coerceIn(product.minTint, product.maxTint)
+        sendParameters(kelvin = kelvin, tint = tint)
+        updateState { it.copy(kelvin = kelvin, greenMagenta = greenMagenta, mode = LightMode.CCT) }
     }
 
     override suspend fun setHsi(hue: Int, saturation: Int) {
         super.setHsi(hue, saturation)
-        val brightness = state.value.brightness ?: 1000
-        send(GodoxFrame.SEND_OPCODE, GodoxFrame.hsi(brightness / 4, 0xFF, hue, saturation * 255 / 100, 0))
-        updateState { it.copy(hue = hue, saturation = saturation) }
+        sendParameters(hue = hue, saturation = saturation)
+        updateState { it.copy(hue = hue, saturation = saturation, mode = LightMode.HSI) }
     }
 
     override suspend fun setFan(mode: FanMode) {
         super.setFan(mode)
-        throw UnsupportedOperationException("Godox 风扇命令 (changeElectricFanV2) 尚未核对")
+        // 参考实现里神牛只用 0xF0 / 0xF1 / 0xFE 三条命令，常亮灯的厂商帧里没有风扇。
+        throw UnsupportedOperationException("神牛常亮灯的 Mesh 帧没有风扇命令")
+    }
+
+    private suspend fun sendParameters(
+        brightness: Int = state.value.brightness ?: 1000,
+        kelvin: Int? = null,
+        tint: Int? = null,
+        hue: Int? = null,
+        saturation: Int? = null,
+    ) {
+        val (bri, decimal) = GodoxFrame.brightnessPair(brightness, product.fractionalBrightness)
+        val current = state.value
+        val hsiMode = product.supportsColor && (current.mode == LightMode.HSI || !product.supportsCct)
+        val frame = if (hsiMode) {
+            GodoxFrame.hsi(
+                brightness = bri,
+                decimal = decimal,
+                hue = hue ?: current.hue ?: 0,
+                saturation = saturation ?: current.saturation ?: 0,
+            )
+        } else {
+            val target = (kelvin ?: current.kelvin ?: product.maxKelvin)
+                .coerceIn(product.minKelvin, product.maxKelvin)
+            val offset = (tint ?: ((current.greenMagenta ?: 100) - 100))
+                .coerceIn(product.minTint, product.maxTint)
+            GodoxFrame.cct(
+                brightness = bri,
+                decimal = decimal,
+                kelvin = (target / 100) * 100,
+                tint = offset,
+            )
+        }
+        send(GodoxFrame.SEND_OPCODE, frame)
     }
 }

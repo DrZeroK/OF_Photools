@@ -23,6 +23,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -44,6 +47,7 @@ import no.nordicsemi.android.mesh.transport.ConfigStatusMessage
 import no.nordicsemi.android.mesh.transport.ControlMessage
 import no.nordicsemi.android.mesh.transport.MeshMessage
 import no.nordicsemi.android.mesh.transport.ProvisionedMeshNode
+import no.nordicsemi.android.mesh.transport.VendorModelMessageStatus
 import no.nordicsemi.android.mesh.transport.VendorModelMessageUnacked
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -58,6 +62,36 @@ import java.util.concurrent.ConcurrentHashMap
 class NordicMeshStack private constructor(private val context: Context) {
 
     data class Beacon(val uuid: UUID, val name: String, val address: String, val rssi: Int)
+
+    /**
+     * 厂商模型定位。modelIdentifier 按 Nordic 的约定是 `company << 16 | model`，
+     * opcode 只放低字节（上到线上的三字节 opcode = company << 8 | opcode）。
+     */
+    data class VendorProfile(
+        val label: String,
+        val companyIdentifier: Int,
+        val modelIdentifier: Int,
+        val opcode: Int,
+    ) {
+        companion object {
+            val NANLINK = VendorProfile("NANLINK", 0x1111, 0x11111111, 0xC1)
+            val GODOX = VendorProfile("Godox", 0x0211, 0x02110211, 0xF0)
+            val AMARAN = VendorProfile("amaran", 0x0211, 0x02110211, 0x26)
+            val LUMIN = VendorProfile("Lumin", 0xAE86, 0xAE86AE86.toInt(), 0xC0)
+            val JINBEI = VendorProfile("Jinbei", 0x005D, 0x005D005D, 0xCA)
+            val VILTROX = VendorProfile("Viltrox", 0x0002, 0x00020002, 0xC0)
+        }
+    }
+
+    data class VendorMessage(
+        val source: Int,
+        val companyIdentifier: Int,
+        val opcode: Int,
+        val params: ByteArray,
+    )
+
+    private val _vendorMessages = MutableSharedFlow<VendorMessage>(extraBufferCapacity = 64)
+    val vendorMessages: SharedFlow<VendorMessage> = _vendorMessages.asSharedFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val api = MeshManagerApi(context)
@@ -189,6 +223,16 @@ class NordicMeshStack private constructor(private val context: Context) {
 
         override fun onMeshMessageReceived(src: Int, meshMessage: MeshMessage) {
             Log.i(TAG, "mesh message from $src: ${meshMessage.javaClass.simpleName}")
+            if (meshMessage is VendorModelMessageStatus) {
+                _vendorMessages.tryEmit(
+                    VendorMessage(
+                        source = src,
+                        companyIdentifier = meshMessage.companyIdentifier,
+                        opcode = meshMessage.opCode,
+                        params = meshMessage.parameters ?: ByteArray(0),
+                    ),
+                )
+            }
             val request = configRequest
             if (request != null && request.source == src && request.accepts(meshMessage)) {
                 request.reply.complete(meshMessage)
@@ -399,10 +443,17 @@ class NordicMeshStack private constructor(private val context: Context) {
 
     // ------------------------------------------------------------ provisioning
 
-    suspend fun provision(device: BluetoothDevice, uuid: UUID): ProvisionedMeshNode = setupMutex.withLock {
+    suspend fun provision(device: BluetoothDevice, uuid: UUID): ProvisionedMeshNode =
+        provisionVendor(device, uuid, VendorProfile.NANLINK)
+
+    suspend fun provisionVendor(
+        device: BluetoothDevice,
+        uuid: UUID,
+        profile: VendorProfile,
+    ): ProvisionedMeshNode = setupMutex.withLock {
         val meshNetwork = ensureNetwork()
         val saved = meshNetwork.nodes.lastOrNull { it.uuid.equals(uuid.toString(), ignoreCase = true) }
-        if (saved != null) return@withLock configureNode(device, saved.unicastAddress, meshNetwork)
+        if (saved != null) return@withLock configureNode(device, saved.unicastAddress, meshNetwork, profile)
         provisionUuid = uuid
         provisionStep = "连接灯具"
         connect(device, provisioning = true)
@@ -418,27 +469,58 @@ class NordicMeshStack private constructor(private val context: Context) {
             provisionUuid = null
             disconnect()
         }
-        configureNode(device, provisioned.unicastAddress, meshNetwork)
+        configureNode(device, provisioned.unicastAddress, meshNetwork, profile)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun remoteDevice(mac: String): BluetoothDevice {
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            ?: throw BleUnavailableException("此设备没有蓝牙")
+        return adapter.getRemoteDevice(mac)
     }
 
     suspend fun configureNanlink(device: BluetoothDevice, unicast: Int): ProvisionedMeshNode =
-        setupMutex.withLock { configureNode(device, unicast, ensureNetwork()) }
+        setupMutex.withLock { configureNode(device, unicast, ensureNetwork(), VendorProfile.NANLINK) }
+
+    suspend fun configureVendor(
+        device: BluetoothDevice,
+        unicast: Int,
+        profile: VendorProfile,
+    ): ProvisionedMeshNode = setupMutex.withLock {
+        configureNode(device, unicast, ensureNetwork(), profile)
+    }
 
     suspend fun connectNanlink(device: BluetoothDevice, unicast: Int): String =
+        connectVendor(device, unicast, VendorProfile.NANLINK)
+
+    suspend fun connectVendor(device: BluetoothDevice, unicast: Int, profile: VendorProfile): String =
         setupMutex.withLock {
             val meshNetwork = ensureNetwork()
             val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast }
                 ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
-            if (meshNetwork.appKeys.any { it.keyIndex in boundAppKeyIndexes(node) }) {
+            if (meshNetwork.appKeys.any { it.keyIndex in boundAppKeyIndexes(node, profile) }) {
                 connectProxy(device)
             } else {
-                configureNode(device, unicast, meshNetwork, keepConnected = true)
+                configureNode(device, unicast, meshNetwork, profile, keepConnected = true)
             }
             node.uuid
         }
 
-    private fun boundAppKeyIndexes(node: ProvisionedMeshNode): List<Int> =
-        node.elements.values.firstNotNullOfOrNull { it.meshModels[MODEL_ID] }?.boundAppKeyIndexes.orEmpty()
+    /** 灯具公布的厂商模型：优先找 company 相同的，找不到就退回 profile 里登记的模型。 */
+    private fun candidateModels(node: ProvisionedMeshNode, profile: VendorProfile): List<Int> {
+        val vendorModels = node.elements.values
+            .flatMap { it.meshModels.keys }
+            .filter { (it ushr 16) == profile.companyIdentifier }
+        return if (vendorModels.isNotEmpty()) vendorModels.distinct() else listOf(profile.modelIdentifier)
+    }
+
+    private fun boundAppKeyIndexes(node: ProvisionedMeshNode, profile: VendorProfile): List<Int> {
+        val models = candidateModels(node, profile)
+        return node.elements.values
+            .flatMap { element -> models.mapNotNull { element.meshModels[it] } }
+            .flatMap { it.boundAppKeyIndexes }
+            .distinct()
+    }
 
     private fun createAppKey(meshNetwork: MeshNetwork, netKeyIndex: Int): ApplicationKey =
         meshNetwork.createAppKey().apply {
@@ -451,13 +533,14 @@ class NordicMeshStack private constructor(private val context: Context) {
         device: BluetoothDevice,
         unicast: Int,
         meshNetwork: MeshNetwork,
+        profile: VendorProfile,
         keepConnected: Boolean = false,
     ): ProvisionedMeshNode {
         val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast }
             ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
         val netKey = meshNetwork.primaryNetworkKey ?: throw BleUnavailableException("Mesh 缺少网络密钥")
         val localKeys = meshNetwork.appKeys.filter { it.boundNetKeyIndex == netKey.keyIndex }
-        var appKey = localKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node) }
+        var appKey = localKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node, profile) }
             ?: localKeys.lastOrNull() ?: createAppKey(meshNetwork, netKey.keyIndex)
         var configured = false
         try {
@@ -467,9 +550,13 @@ class NordicMeshStack private constructor(private val context: Context) {
             val composition = requestConfig(unicast, ConfigCompositionDataGet()) {
                 it is ConfigCompositionDataStatus
             } as ConfigCompositionDataStatus
-            val element = composition.elements.values.firstOrNull { MODEL_ID in it.meshModels }
-                ?: throw BleUnavailableException("灯具未公布南光控制模型 0x%08X".format(MODEL_ID))
-            Log.i(TAG, "mesh: NANLINK dst=$unicast element=${element.elementAddress}")
+            val models = candidateModels(node, profile)
+            val element = composition.elements.values.firstOrNull { e -> models.any { it in e.meshModels } }
+                ?: throw BleUnavailableException(
+                    "灯具未公布 ${profile.label} 控制模型（company 0x%04X）".format(profile.companyIdentifier),
+                )
+            val bindable = models.filter { it in element.meshModels }.ifEmpty { listOf(models.first()) }
+            Log.i(TAG, "mesh: ${profile.label} dst=$unicast element=${element.elementAddress} models=${bindable.map { "0x%08X".format(it) }}")
 
             provisionStep = "分发 AppKey"
             suspend fun addKey(key: ApplicationKey) = requestConfig(unicast, ConfigAppKeyAdd(netKey, key)) {
@@ -483,12 +570,27 @@ class NordicMeshStack private constructor(private val context: Context) {
             }
             requireSuccess(keyStatus)
             provisionStep = "绑定灯具模型"
-            val bindStatus = requestConfig(unicast, ConfigModelAppBind(element.elementAddress, MODEL_ID, appKey.keyIndex)) {
-                it is ConfigModelAppStatus && it.appKeyIndex == appKey.keyIndex &&
-                    it.elementAddress == element.elementAddress && it.modelIdentifier == MODEL_ID
-            } as ConfigModelAppStatus
-            requireSuccess(bindStatus)
-            Log.i(TAG, "mesh: NANLINK ready dst=$unicast element=${element.elementAddress} appKeyIndex=${appKey.keyIndex}")
+            var bound = false
+            var lastError: Exception? = null
+            for (model in bindable) {
+                try {
+                    val status = requestConfig(
+                        unicast,
+                        ConfigModelAppBind(element.elementAddress, model, appKey.keyIndex),
+                    ) {
+                        it is ConfigModelAppStatus && it.appKeyIndex == appKey.keyIndex &&
+                            it.elementAddress == element.elementAddress && it.modelIdentifier == model
+                    } as ConfigModelAppStatus
+                    requireSuccess(status)
+                    Log.i(TAG, "mesh: ${profile.label} bound model 0x%08X".format(model))
+                    bound = true
+                } catch (e: Exception) {
+                    lastError = e
+                    Log.w(TAG, "mesh: bind model 0x%08X failed".format(model), e)
+                }
+            }
+            if (!bound) throw lastError ?: BleUnavailableException("模型绑定失败")
+            Log.i(TAG, "mesh: ${profile.label} ready dst=$unicast element=${element.elementAddress} appKeyIndex=${appKey.keyIndex}")
             provisionStep = "配网完成"
             configured = true
             return node
@@ -526,18 +628,20 @@ class NordicMeshStack private constructor(private val context: Context) {
 
     // ------------------------------------------------------------------ vendor
 
-    suspend fun sendVendor(dst: Int, payload: ByteArray) {
+    suspend fun sendVendor(dst: Int, payload: ByteArray, profile: VendorProfile = VendorProfile.NANLINK) {
         val meshNetwork = ensureNetwork()
         val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == dst }
             ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
-        val element = node.elements.values.firstOrNull { MODEL_ID in it.meshModels }
-            ?: throw BleUnavailableException("请先完成南光灯具配置")
-        val appKey = meshNetwork.appKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node) }
-            ?: throw BleUnavailableException("南光控制模型尚未绑定 AppKey")
-        Log.i(TAG, "NANLINK vendor dst=${element.elementAddress}: ${payload.toHex()}")
+        val models = candidateModels(node, profile)
+        val element = node.elements.values.firstOrNull { e -> models.any { it in e.meshModels } }
+            ?: throw BleUnavailableException("请先完成 ${profile.label} 灯具配置")
+        val model = models.firstOrNull { it in element.meshModels } ?: profile.modelIdentifier
+        val appKey = meshNetwork.appKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node, profile) }
+            ?: throw BleUnavailableException("${profile.label} 控制模型尚未绑定 AppKey")
+        Log.i(TAG, "${profile.label} vendor dst=${element.elementAddress}: ${payload.toHex()}")
         api.createMeshPdu(
             element.elementAddress,
-            VendorModelMessageUnacked(appKey, MODEL_ID, COMPANY_ID, VENDOR_OPCODE, payload),
+            VendorModelMessageUnacked(appKey, model, profile.companyIdentifier, profile.opcode, payload),
         )
     }
 

@@ -2,6 +2,7 @@ package com.zerok.lighthub
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +19,7 @@ import com.zerok.lighthub.data.HomeRepository
 import com.zerok.lighthub.driver.sjty.SjtyDriver
 import com.zerok.lighthub.ui.ControlScreen
 import com.zerok.lighthub.ui.HomeScreen
+import com.zerok.lighthub.ui.theme.GlassBackground
 import com.zerok.lighthub.ui.theme.LightHubTheme
 
 class MainActivity : ComponentActivity() {
@@ -27,7 +29,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         if (!BlePermissions.allGranted(this)) permissionLauncher.launch(BlePermissions.required())
         val repository = (application as LightHubApp).repository
         val home = (application as LightHubApp).home
@@ -40,7 +45,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             LightHubTheme {
-                LightHubAppUi(repository, home)
+                GlassBackground { LightHubAppUi(repository, home) }
             }
         }
     }
@@ -58,6 +63,10 @@ private fun LightHubAppUi(repository: DeviceRepository, home: HomeRepository) {
             home = home,
             onOpen = { selected = it },
             onAddDevice = repository::addDevice,
+            onRemoveDevice = { device ->
+                repository.removeDevice(device.id)
+                home.purgeDevice(device.id)
+            },
         )
     } else {
         ControlScreen(driver, onBack = { selected = null })

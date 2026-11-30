@@ -15,7 +15,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Text
@@ -32,6 +31,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.zerok.lighthub.ui.theme.GlassSegmented
+import com.zerok.lighthub.ui.theme.GlassThumb
+import com.zerok.lighthub.ui.theme.GlassTrack
+import com.zerok.lighthub.ui.theme.glass
+import com.zerok.lighthub.ui.theme.pressable
 import com.zerok.lighthub.driver.nanlink.BadBulb
 import com.zerok.lighthub.driver.nanlink.Explosion
 import com.zerok.lighthub.driver.nanlink.Fire
@@ -78,17 +82,9 @@ internal fun WandEffectGrid(
             Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
+                    .pressable(enabled) { onSelect(effect) }
                     .clip(shape)
-                    .background(
-                        if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
-                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                    )
-                    .border(
-                        if (active) 2.dp else 1.dp,
-                        if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
-                        shape,
-                    )
-                    .clickable(enabled = enabled) { onSelect(effect) }
+                    .glass(shape, selected = active)
                     .padding(vertical = 10.dp, horizontal = 4.dp)
                     .semantics { contentDescription = effect.label },
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -103,7 +99,7 @@ internal fun WandEffectGrid(
                 Text(
                     effect.label,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
                 )
             }
         }
@@ -354,16 +350,7 @@ private fun ExplosionControls(value: Explosion, enabled: Boolean, apply: (WandEf
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColorModeTabs(current: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(1 to "色温", 2 to "彩色").forEach { (value, label) ->
-            FilterChip(
-                selected = current == value,
-                enabled = enabled,
-                onClick = { onSelect(value) },
-                label = { Text(label) },
-            )
-        }
-    }
+    GlassSegmented(listOf("色温", "彩色"), current - 1, { onSelect(it + 1) }, enabled = enabled)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -375,17 +362,13 @@ private fun EffectSegments(
     enabled: Boolean,
     onSelect: (Int) -> Unit,
 ) {
-    Text(title, style = MaterialTheme.typography.titleSmall)
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        options.forEach { (value, label) ->
-            FilterChip(
-                selected = selected == value,
-                enabled = enabled,
-                onClick = { onSelect(value) },
-                label = { Text(label) },
-            )
-        }
-    }
+    Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    GlassSegmented(
+        options.map { it.second },
+        options.indexOfFirst { it.first == selected },
+        { onSelect(options[it].first) },
+        enabled = enabled,
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -399,27 +382,36 @@ private fun EffectRange(
     onCommit: (IntRange) -> Unit,
 ) {
     var local by remember(value) { mutableStateOf(value.first.toFloat()..value.last.toFloat()) }
-    Text(
-        "$title ${value.first} - ${value.last}",
-        style = MaterialTheme.typography.titleSmall,
-    )
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp)
-            .then(if (gradient != null) Modifier.clip(CircleShape).background(gradient) else Modifier),
-    ) {
-        RangeSlider(
-            value = local,
-            onValueChange = { local = it },
-            onValueChangeFinished = {
-                onCommit(local.start.toInt().coerceIn(range.start.toInt(), range.endInclusive.toInt())..
-                    local.endInclusive.toInt().coerceIn(range.start.toInt(), range.endInclusive.toInt()))
-            },
-            valueRange = range,
-            enabled = enabled,
+    val span = range.endInclusive - range.start
+    Row(Modifier.fillMaxWidth()) {
+        Text(
+            title,
+            Modifier.weight(1f),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Text("${value.first} – ${value.last}", style = MaterialTheme.typography.titleMedium)
     }
+    RangeSlider(
+        value = local,
+        onValueChange = { local = it },
+        onValueChangeFinished = {
+            onCommit(local.start.toInt().coerceIn(range.start.toInt(), range.endInclusive.toInt())..
+                local.endInclusive.toInt().coerceIn(range.start.toInt(), range.endInclusive.toInt()))
+        },
+        valueRange = range,
+        enabled = enabled,
+        startThumb = { GlassThumb(Color.White, enabled) },
+        endThumb = { GlassThumb(Color.White, enabled) },
+        track = {
+            GlassTrack(
+                gradient,
+                ((local.start - range.start) / span).coerceIn(0f, 1f),
+                ((local.endInclusive - range.start) / span).coerceIn(0f, 1f),
+                enabled,
+            )
+        },
+    )
 }
 
 @Composable

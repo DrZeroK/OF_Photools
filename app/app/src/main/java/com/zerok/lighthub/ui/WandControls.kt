@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,11 +28,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -64,6 +63,9 @@ import com.zerok.lighthub.core.model.PowerState
 import com.zerok.lighthub.driver.nanlink.NanlinkEffect
 import com.zerok.lighthub.driver.nanlink.NanlinkMeshDriver
 import com.zerok.lighthub.driver.nanlink.WandEffectSettings
+import com.zerok.lighthub.ui.theme.GlassCard
+import com.zerok.lighthub.ui.theme.GlassChip
+import com.zerok.lighthub.ui.theme.GlassSegmented
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -94,34 +96,40 @@ internal fun WandControls(driver: NanlinkMeshDriver, online: Boolean, run: (susp
     }
     LaunchedEffect(state.mode) { state.mode?.let { pane = it } }
 
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("灯光输出", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-        FilterChip(
-            selected = fade,
-            enabled = online,
-            onClick = { fade = !fade },
-            label = { Text(if (fade) "渐变 2 秒" else "即时") },
-        )
-        Switch(
-            checked = state.power == PowerState.ON,
-            enabled = online,
-            modifier = Modifier.semantics { contentDescription = "灯光输出" },
-            onCheckedChange = { on ->
-                run { if (fade) driver.fadePower(on) else driver.setPower(on) }
-            },
-        )
-    }
+    val on = state.power == PowerState.ON
+    GlassCard(
+        glow = if (on) lightColor(state) else null,
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("灯光输出", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+            GlassChip(
+                selected = fade,
+                enabled = online,
+                onClick = { fade = !fade },
+                label = if (fade) "渐变 2 秒" else "即时",
+                modifier = Modifier.padding(end = 10.dp),
+            )
+            Switch(
+                checked = on,
+                enabled = online,
+                modifier = Modifier.semantics { contentDescription = "灯光输出" },
+                onCheckedChange = { checked ->
+                    run { if (fade) driver.fadePower(checked) else driver.setPower(checked) }
+                },
+            )
+        }
 
-    WandSlider("亮度", (state.brightness ?: 0) / 10, 0..100, 1, "%", online, dimTrack) {
-        run { driver.setBrightness(it * 10) }
-    }
-
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        listOf(LightMode.CCT to "色温", LightMode.HSI to "彩色", LightMode.EFFECTS to "特效").forEach { (mode, label) ->
-            FilterChip(selected = pane == mode, onClick = { pane = mode }, label = { Text(label) })
+        WandSlider("亮度", (state.brightness ?: 0) / 10, 0..100, 1, "%", online, dimTrack) {
+            run { driver.setBrightness(it * 10) }
         }
     }
 
+    val panes = listOf(LightMode.CCT to "色温", LightMode.HSI to "彩色", LightMode.EFFECTS to "特效")
+    GlassSegmented(panes.map { it.second }, panes.indexOfFirst { it.first == pane }, { pane = panes[it].first })
+
+    GlassCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
     when (pane) {
         LightMode.CCT -> {
             WandSlider("色温", state.kelvin ?: 5600, 2700..7500, 100, "K", online, temperatureTrack) {
@@ -158,6 +166,7 @@ internal fun WandControls(driver: NanlinkMeshDriver, online: Boolean, run: (susp
                 },
             )
         }
+    }
     }
 }
 
@@ -214,9 +223,8 @@ private fun WandColorControls(
     if (picking) {
         WandColorPicker(channel, online, onDismiss = { picking = false }) { h, s -> apply(h, s) }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(selected = wheel, onClick = { wheel = true }, label = { Text("色轮") })
-        FilterChip(selected = !wheel, onClick = { wheel = false }, label = { Text("数值") })
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        GlassSegmented(listOf("色轮", "数值"), if (wheel) 0 else 1, { wheel = it == 0 }, Modifier.weight(1f))
         TextButton(enabled = !saving, onClick = { picking = true }) { Text("拍照取色") }
     }
     WandPresetPalette(current, pending, presets, online, onAdd = {
@@ -264,11 +272,7 @@ private fun WandPresetPalette(
         )
     } else null
 
-    Surface(
-        Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-    ) {
+    GlassCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(32.dp).background(preview.asColor(), RoundedCornerShape(10.dp)))

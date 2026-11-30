@@ -3,7 +3,6 @@ package com.zerok.lighthub.driver.sidus
 import com.zerok.lighthub.core.model.FanMode
 import com.zerok.lighthub.core.model.LightDevice
 import com.zerok.lighthub.driver.mesh.VendorMeshDriver
-import com.zerok.lighthub.mesh.MeshCredentialsProvider
 import com.zerok.lighthub.mesh.MeshTransport
 import com.zerok.lighthub.mesh.MeshVendorMessage
 
@@ -11,8 +10,7 @@ import com.zerok.lighthub.mesh.MeshVendorMessage
 class SidusMeshDriver(
     device: LightDevice,
     transport: MeshTransport,
-    credentials: MeshCredentialsProvider,
-) : VendorMeshDriver(device, transport, credentials, SidusPayload.OPCODE) {
+): VendorMeshDriver(device, transport, SidusPayload.OPCODE) {
 
     override fun onResponse(message: MeshVendorMessage) {
         val params = message.params
