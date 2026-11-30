@@ -517,9 +517,16 @@ private fun DeviceCard(driver: LightDriver, onOpen: (LightDriver) -> Unit) {
 
     GlassCard(
         onClick = {
-            if (online) onOpen(driver) else scope.launch {
-                driver.connect()
-                if (driver.connectionState.value is ConnectionState.Connected) onOpen(driver)
+            // 先开控制页、后台连灯：页面上马上就能看到「连接中…」，
+            // 不用等 GATT 建链 + 服务发现全走完才响应点击（片场灯光台就是这个手感）。
+            if (online) {
+                onOpen(driver)
+            } else if (driver.device.address.isBlank()) {
+                // 没地址的 GCSYNC 预设连不上，也没有控制页可进，保留卡面上的失败提示。
+                scope.launch { driver.connect() }
+            } else {
+                onOpen(driver)
+                scope.launch { runCatching { driver.connect() } }
             }
         },
         glow = if (on) light else null,

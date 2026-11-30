@@ -332,6 +332,9 @@ class NordicMeshStack private constructor(private val context: Context) {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             Log.i(TAG, "mesh gatt ${g.device.address} status=$status newState=$newState")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                // 控制命令是逐条 BLE 写，默认 30–50 ms 的连接间隔会把每条命令都拖慢一档；
+                // 官方 App 用 20 ms 级别的间隔，这里对齐到高优先级。
+                runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                 g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectDeferred?.takeIf { it.isActive }
@@ -426,7 +429,7 @@ class NordicMeshStack private constructor(private val context: Context) {
         val g = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             ?: throw BleUnavailableException("connectGatt 失败")
         gatt = g
-        withTimeoutOrNull(15_000) { connectDeferred?.await() }
+        withTimeoutOrNull(9_000) { connectDeferred?.await() }
             ?: throw BleUnavailableException("mesh 连接超时")
     }
 
