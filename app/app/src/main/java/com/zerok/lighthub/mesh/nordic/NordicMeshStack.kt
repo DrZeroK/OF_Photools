@@ -1,0 +1,633 @@
+package com.zerok.lighthub.mesh.nordic
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.os.Build
+import android.util.Log
+import com.zerok.lighthub.ble.BleUnavailableException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import no.nordicsemi.android.mesh.ApplicationKey
+import no.nordicsemi.android.mesh.MeshManagerApi
+import no.nordicsemi.android.mesh.MeshManagerCallbacks
+import no.nordicsemi.android.mesh.MeshNetwork
+import no.nordicsemi.android.mesh.MeshProvisioningStatusCallbacks
+import no.nordicsemi.android.mesh.MeshStatusCallbacks
+import no.nordicsemi.android.mesh.provisionerstates.ProvisioningState
+import no.nordicsemi.android.mesh.provisionerstates.UnprovisionedMeshNode
+import no.nordicsemi.android.mesh.transport.ConfigAppKeyAdd
+import no.nordicsemi.android.mesh.transport.ConfigAppKeyStatus
+import no.nordicsemi.android.mesh.transport.ConfigCompositionDataGet
+import no.nordicsemi.android.mesh.transport.ConfigCompositionDataStatus
+import no.nordicsemi.android.mesh.transport.ConfigModelAppBind
+import no.nordicsemi.android.mesh.transport.ConfigModelAppStatus
+import no.nordicsemi.android.mesh.transport.ConfigStatusMessage
+import no.nordicsemi.android.mesh.transport.ControlMessage
+import no.nordicsemi.android.mesh.transport.MeshMessage
+import no.nordicsemi.android.mesh.transport.ProvisionedMeshNode
+import no.nordicsemi.android.mesh.transport.VendorModelMessageUnacked
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Minimal SIG Mesh provisioner/proxy client on top of the Nordic mesh library.
+ *
+ * LightHub owns its own mesh network and keys,
+ * so lamps provisioned here belong to LightHub and can no longer be controlled by the
+ * vendor app unless they are reset and re-provisioned there.
+ */
+class NordicMeshStack private constructor(private val context: Context) {
+
+    data class Beacon(val uuid: UUID, val name: String, val address: String, val rssi: Int)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val api = MeshManagerApi(context)
+
+    var network: MeshNetwork? = null
+        private set
+
+    private val networkReady = CompletableDeferred<MeshNetwork>()
+
+    private var gatt: BluetoothGatt? = null
+    private var dataIn: BluetoothGattCharacteristic? = null
+    private var serviceUuid: UUID? = null
+    private var inUuid: UUID? = null
+    private var outUuid: UUID? = null
+    private var mtu = 23
+    private val writeMutex = Mutex()
+
+    private var connectDeferred: CompletableDeferred<Unit>? = null
+    private var descriptorDeferred: CompletableDeferred<Boolean>? = null
+    private var writeDeferred: CompletableDeferred<Boolean>? = null
+    private var lastWrittenPdu: ByteArray? = null
+    private var provisionDeferred: CompletableDeferred<ProvisionedMeshNode>? = null
+    private val setupMutex = Mutex()
+
+    private data class ConfigRequest(
+        val source: Int,
+        val accepts: (MeshMessage) -> Boolean,
+        val reply: CompletableDeferred<MeshMessage> = CompletableDeferred(),
+    )
+
+    @Volatile
+    private var configRequest: ConfigRequest? = null
+
+    @Volatile
+    var provisionStep: String = "空闲"
+        private set
+
+    @Volatile
+    var provisionUuid: UUID? = null
+        private set
+
+    // ---------------------------------------------------------------- network
+
+    private suspend fun ensureNetwork(): MeshNetwork {
+        network?.let { return it }
+        return withTimeoutOrNull(8_000) { networkReady.await() }
+            ?: network
+            ?: throw BleUnavailableException("mesh 网络未就绪")
+    }
+
+    private val managerCallbacks = object : MeshManagerCallbacks {
+        override fun onNetworkLoaded(network: MeshNetwork) {
+            this@NordicMeshStack.network = network
+            if (!networkReady.isCompleted) networkReady.complete(network)
+            Log.i(TAG, "mesh: network loaded (nodes=${network.nodes.size}, appKeys=${network.appKeys.size})")
+        }
+
+        override fun onNetworkUpdated(network: MeshNetwork) {
+            this@NordicMeshStack.network = network
+        }
+
+        override fun onNetworkLoadFailed(error: String) {
+            Log.w(TAG, "mesh: load failed: $error")
+        }
+
+        override fun onNetworkImported(network: MeshNetwork) {
+            this@NordicMeshStack.network = network
+            if (!networkReady.isCompleted) networkReady.complete(network)
+        }
+
+        override fun onNetworkImportFailed(error: String) {
+            Log.w(TAG, "mesh: import failed: $error")
+        }
+
+        override fun sendProvisioningPdu(node: UnprovisionedMeshNode, pdu: ByteArray) {
+            enqueueWrite(pdu)
+        }
+
+        override fun onMeshPduCreated(pdu: ByteArray) {
+            enqueueWrite(pdu)
+        }
+
+        override fun getMtu(): Int = this@NordicMeshStack.mtu
+    }
+
+    private val provisioningCallbacks = object : MeshProvisioningStatusCallbacks {
+        override fun onProvisioningStateChanged(node: UnprovisionedMeshNode, state: ProvisioningState.States, data: ByteArray?) {
+            provisionStep = state.name
+            Log.i(TAG, "mesh provisioning: $state")
+            if (state == ProvisioningState.States.PROVISIONING_CAPABILITIES) {
+                // The library requires identifyNode() first; once capabilities are in we continue.
+                runCatching { api.startProvisioning(node) }
+                    .onFailure { provisionDeferred?.takeIf { d -> d.isActive }?.completeExceptionally(it) }
+            }
+        }
+
+        override fun onProvisioningFailed(node: UnprovisionedMeshNode, state: ProvisioningState.States, data: ByteArray?) {
+            val code = data?.getOrNull(2)?.toInt()?.and(0xFF)
+            Log.w(TAG, "mesh provisioning failed at $state (code=$code)")
+            provisionDeferred?.takeIf { it.isActive }?.completeExceptionally(
+                BleUnavailableException("配网失败：$state（灯具错误码 ${code ?: "未知"}）"),
+            )
+        }
+
+        override fun onProvisioningCompleted(node: ProvisionedMeshNode, state: ProvisioningState.States, data: ByteArray?) {
+            Log.i(TAG, "mesh provisioned, unicast=${node.unicastAddress}")
+            provisionDeferred?.takeIf { it.isActive }?.complete(node)
+        }
+    }
+
+    private val statusCallbacks = object : MeshStatusCallbacks {
+        override fun onTransactionFailed(dst: Int, hasIncompleteTimerExpired: Boolean) {
+            Log.w(TAG, "mesh transaction failed dst=$dst timerExpired=$hasIncompleteTimerExpired")
+        }
+
+        override fun onUnknownPduReceived(src: Int, accessPayload: ByteArray) {
+            Log.i(TAG, "mesh unknown pdu from $src: ${accessPayload.toHex()}")
+        }
+
+        override fun onBlockAcknowledgementProcessed(dst: Int, message: ControlMessage) = Unit
+
+        override fun onBlockAcknowledgementReceived(src: Int, message: ControlMessage) = Unit
+
+        override fun onHeartbeatMessageReceived(src: Int, message: ControlMessage) = Unit
+
+        override fun onMeshMessageProcessed(dst: Int, meshMessage: MeshMessage) {
+            Log.i(TAG, "mesh message processed dst=$dst ${meshMessage.javaClass.simpleName}")
+        }
+
+        override fun onMeshMessageReceived(src: Int, meshMessage: MeshMessage) {
+            Log.i(TAG, "mesh message from $src: ${meshMessage.javaClass.simpleName}")
+            val request = configRequest
+            if (request != null && request.source == src && request.accepts(meshMessage)) {
+                request.reply.complete(meshMessage)
+            }
+        }
+
+        override fun onMessageDecryptionFailed(meshLayer: String?, errorMessage: String?) {
+            Log.w(TAG, "mesh decrypt failed [$meshLayer] $errorMessage")
+        }
+    }
+
+    // ---------------------------------------------------------------- scanning
+
+    data class Provisioned(val name: String, val address: String, val rssi: Int, val unicast: Int)
+
+    data class MeshScan(val unprovisioned: List<Beacon>, val provisioned: List<Provisioned>)
+
+    @SuppressLint("MissingPermission")
+    suspend fun scan(timeoutMs: Long = 8_000): MeshScan {
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            ?: throw BleUnavailableException("此设备没有蓝牙")
+        if (!adapter.isEnabled) throw BleUnavailableException("请先打开蓝牙")
+        val scanner = adapter.bluetoothLeScanner ?: throw BleUnavailableException("无法启动 BLE 扫描")
+        val found = ConcurrentHashMap<String, Beacon>()
+        val provisioned = ConcurrentHashMap<String, Provisioned>()
+        val callback = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                val record = result.scanRecord ?: return
+                val services = record.serviceData
+                val proxyData = services?.entries?.firstOrNull { it.key.uuid == PROXY_SERVICE }?.value
+                if (proxyData != null) {
+                    val meshNetwork = network ?: return
+                    try {
+                        val node = when {
+                            api.isAdvertisedWithNodeIdentity(proxyData) ->
+                                meshNetwork.nodes.firstOrNull { api.nodeIdentityMatches(it, proxyData) }
+                            api.isAdvertisingWithNetworkIdentity(proxyData) && api.networkIdMatches(proxyData) -> {
+                                // Feasycom puts the lamp's BLE address in the first six bytes of its UUID.
+                                val mac = result.device.address.replace(":", "")
+                                meshNetwork.nodes.lastOrNull {
+                                    it.uuid.replace("-", "").startsWith(mac, ignoreCase = true)
+                                }
+                            }
+                            else -> null
+                        }
+                        if (node != null) {
+                            provisioned[result.device.address] = Provisioned(
+                                name = record.deviceName ?: result.device.name ?: "Mesh 灯",
+                                address = result.device.address,
+                                rssi = result.rssi,
+                                unicast = node.unicastAddress,
+                            )
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "mesh identity match failed", e)
+                    }
+                    return
+                }
+                val sd = services?.entries
+                    ?.firstOrNull { it.key.uuid == PROV_SERVICE }?.value ?: return
+                // Some Feasycom modules broadcast an 18-byte payload without the leading
+                // 0x00 beacon-type byte; the UUID is only a local identifier, so parse
+                // either shape ourselves instead of relying on the library's strict parser.
+                val offset = if (sd.size >= 19 && sd[0] == 0.toByte()) 1 else 0
+                if (sd.size < offset + 16) return
+                try {
+                    val buffer = java.nio.ByteBuffer.wrap(sd, offset, 16)
+                    val uuid = UUID(buffer.long, buffer.long)
+                    val name = record.deviceName ?: result.device.name ?: "Mesh 灯"
+                    val address = result.device.address
+                    val saved = network?.nodes?.lastOrNull { it.uuid.equals(uuid.toString(), ignoreCase = true) }
+                    if (saved != null) {
+                        provisioned.putIfAbsent(address, Provisioned(name, address, result.rssi, saved.unicastAddress))
+                    } else {
+                        found[address] = Beacon(uuid, name, address, result.rssi)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "mesh beacon parse failed", e)
+                }
+            }
+        }
+        scanner.startScan(null, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
+        try {
+            delay(timeoutMs)
+        } finally {
+            scanner.stopScan(callback)
+        }
+        return MeshScan(
+            unprovisioned = found.values.filterNot { it.address in provisioned.keys }.sortedByDescending { it.rssi },
+            provisioned = provisioned.values.sortedByDescending { it.rssi },
+        )
+    }
+
+    // ------------------------------------------------------------- connection
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            Log.i(TAG, "mesh gatt ${g.device.address} status=$status newState=$newState")
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                connectDeferred?.takeIf { it.isActive }
+                    ?.completeExceptionally(BleUnavailableException("mesh 断开 ($status)"))
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val service = serviceUuid?.let { g.getService(it) }
+            val out = outUuid?.let { service?.getCharacteristic(it) }
+            if (service == null || out == null) {
+                connectDeferred?.takeIf { it.isActive }?.completeExceptionally(
+                    BleUnavailableException("未找到 mesh 服务"),
+                )
+                return
+            }
+            dataIn = inUuid?.let { service.getCharacteristic(it) }
+            if (!g.setCharacteristicNotification(out, true)) {
+                connectDeferred?.takeIf { it.isActive }?.completeExceptionally(
+                    BleUnavailableException("无法订阅 mesh 通知"),
+                )
+                return
+            }
+            val ccc = out.getDescriptor(CCC_DESCRIPTOR_UUID)
+            if (ccc == null) {
+                connectDeferred?.takeIf { it.isActive }?.complete(Unit)
+                return
+            }
+            descriptorDeferred = CompletableDeferred()
+            @Suppress("DEPRECATION")
+            ccc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            val ok = g.writeDescriptor(ccc)
+            if (!ok) {
+                connectDeferred?.takeIf { it.isActive }?.completeExceptionally(
+                    BleUnavailableException("写入 mesh CCC 失败"),
+                )
+            }
+            g.requestMtu(247)
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            descriptorDeferred?.takeIf { it.isActive }?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                connectDeferred?.takeIf { it.isActive }?.complete(Unit)
+            } else {
+                connectDeferred?.takeIf { it.isActive }?.completeExceptionally(
+                    BleUnavailableException("订阅 mesh 通知失败 ($status)"),
+                )
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            this@NordicMeshStack.mtu = mtu
+            Log.i(TAG, "mesh mtu=$mtu")
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            val pdu = lastWrittenPdu
+            if (status == BluetoothGatt.GATT_SUCCESS && pdu != null) {
+                // The library's provisioning state machine only advances on write callbacks.
+                runCatching { api.handleWriteCallbacks(this@NordicMeshStack.mtu, pdu) }
+                    .onFailure { Log.w(TAG, "mesh write callback failed", it) }
+            }
+            writeDeferred?.takeIf { it.isActive }?.complete(status == BluetoothGatt.GATT_SUCCESS)
+        }
+
+        @Deprecated("Pre-API 33 signature")
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            @Suppress("DEPRECATION")
+            enqueueNotification(characteristic.value ?: return)
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+            enqueueNotification(value)
+        }
+    }
+
+    private fun enqueueNotification(value: ByteArray) {
+        Log.i(TAG, "mesh rx ${value.size}B: " + value.toHex())
+        api.handleNotifications(mtu, value)
+    }
+
+    private suspend fun connect(device: BluetoothDevice, provisioning: Boolean) {
+        disconnect()
+        serviceUuid = if (provisioning) PROV_SERVICE else PROXY_SERVICE
+        inUuid = if (provisioning) PROV_DATA_IN else PROXY_DATA_IN
+        outUuid = if (provisioning) PROV_DATA_OUT else PROXY_DATA_OUT
+        mtu = 23
+        connectDeferred = CompletableDeferred()
+        val g = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            ?: throw BleUnavailableException("connectGatt 失败")
+        gatt = g
+        withTimeoutOrNull(15_000) { connectDeferred?.await() }
+            ?: throw BleUnavailableException("mesh 连接超时")
+    }
+
+    suspend fun connectProxy(device: BluetoothDevice) = connect(device, provisioning = false)
+
+    fun disconnect() {
+        gatt?.let {
+            runCatching { it.disconnect() }
+            runCatching { it.close() }
+        }
+        gatt = null
+        dataIn = null
+    }
+
+    // ------------------------------------------------------------ provisioning
+
+    suspend fun provision(device: BluetoothDevice, uuid: UUID): ProvisionedMeshNode = setupMutex.withLock {
+        val meshNetwork = ensureNetwork()
+        val saved = meshNetwork.nodes.lastOrNull { it.uuid.equals(uuid.toString(), ignoreCase = true) }
+        if (saved != null) return@withLock configureNode(device, saved.unicastAddress, meshNetwork)
+        provisionUuid = uuid
+        provisionStep = "连接灯具"
+        connect(device, provisioning = true)
+        val result = CompletableDeferred<ProvisionedMeshNode>()
+        provisionDeferred = result
+        provisionStep = "发送配网邀请"
+        val provisioned = try {
+            api.identifyNode(uuid)
+            withTimeoutOrNull(90_000) { result.await() }
+                ?: throw BleUnavailableException("配网超时（$provisionStep）")
+        } finally {
+            provisionDeferred = null
+            provisionUuid = null
+            disconnect()
+        }
+        configureNode(device, provisioned.unicastAddress, meshNetwork)
+    }
+
+    suspend fun configureNanlink(device: BluetoothDevice, unicast: Int): ProvisionedMeshNode =
+        setupMutex.withLock { configureNode(device, unicast, ensureNetwork()) }
+
+    suspend fun connectNanlink(device: BluetoothDevice, unicast: Int): String =
+        setupMutex.withLock {
+            val meshNetwork = ensureNetwork()
+            val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast }
+                ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
+            if (meshNetwork.appKeys.any { it.keyIndex in boundAppKeyIndexes(node) }) {
+                connectProxy(device)
+            } else {
+                configureNode(device, unicast, meshNetwork, keepConnected = true)
+            }
+            node.uuid
+        }
+
+    private fun boundAppKeyIndexes(node: ProvisionedMeshNode): List<Int> =
+        node.elements.values.firstNotNullOfOrNull { it.meshModels[MODEL_ID] }?.boundAppKeyIndexes.orEmpty()
+
+    private fun createAppKey(meshNetwork: MeshNetwork, netKeyIndex: Int): ApplicationKey =
+        meshNetwork.createAppKey().apply {
+            boundNetKeyIndex = netKeyIndex
+            check(meshNetwork.addAppKey(this)) { "无法保存南光 AppKey" }
+            Log.i(TAG, "mesh: created local AppKey index=$keyIndex")
+        }
+
+    private suspend fun configureNode(
+        device: BluetoothDevice,
+        unicast: Int,
+        meshNetwork: MeshNetwork,
+        keepConnected: Boolean = false,
+    ): ProvisionedMeshNode {
+        val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast }
+            ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
+        val netKey = meshNetwork.primaryNetworkKey ?: throw BleUnavailableException("Mesh 缺少网络密钥")
+        val localKeys = meshNetwork.appKeys.filter { it.boundNetKeyIndex == netKey.keyIndex }
+        var appKey = localKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node) }
+            ?: localKeys.lastOrNull() ?: createAppKey(meshNetwork, netKey.keyIndex)
+        var configured = false
+        try {
+            provisionStep = "连接 Mesh 代理"
+            connectProxy(device)
+            provisionStep = "读取灯具模型"
+            val composition = requestConfig(unicast, ConfigCompositionDataGet()) {
+                it is ConfigCompositionDataStatus
+            } as ConfigCompositionDataStatus
+            val element = composition.elements.values.firstOrNull { MODEL_ID in it.meshModels }
+                ?: throw BleUnavailableException("灯具未公布南光控制模型 0x%08X".format(MODEL_ID))
+            Log.i(TAG, "mesh: NANLINK dst=$unicast element=${element.elementAddress}")
+
+            provisionStep = "分发 AppKey"
+            suspend fun addKey(key: ApplicationKey) = requestConfig(unicast, ConfigAppKeyAdd(netKey, key)) {
+                it is ConfigAppKeyStatus && it.netKeyIndex == netKey.keyIndex && it.appKeyIndex == key.keyIndex
+            } as ConfigAppKeyStatus
+            var keyStatus = addKey(appKey)
+            if (keyStatus.statusCode == KEY_INDEX_ALREADY_STORED) {
+                Log.i(TAG, "mesh: lamp already uses AppKey index=${appKey.keyIndex}, trying a new index")
+                appKey = createAppKey(meshNetwork, netKey.keyIndex)
+                keyStatus = addKey(appKey)
+            }
+            requireSuccess(keyStatus)
+            provisionStep = "绑定灯具模型"
+            val bindStatus = requestConfig(unicast, ConfigModelAppBind(element.elementAddress, MODEL_ID, appKey.keyIndex)) {
+                it is ConfigModelAppStatus && it.appKeyIndex == appKey.keyIndex &&
+                    it.elementAddress == element.elementAddress && it.modelIdentifier == MODEL_ID
+            } as ConfigModelAppStatus
+            requireSuccess(bindStatus)
+            Log.i(TAG, "mesh: NANLINK ready dst=$unicast element=${element.elementAddress} appKeyIndex=${appKey.keyIndex}")
+            provisionStep = "配网完成"
+            configured = true
+            return node
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "mesh: node $unicast configuration failed at $provisionStep", e)
+            throw BleUnavailableException("灯具已入网，$provisionStep 失败：${e.message ?: "未知错误"}。可扫描后继续配置。")
+        } finally {
+            if (!configured || !keepConnected) disconnect()
+        }
+    }
+
+    private fun requireSuccess(status: ConfigStatusMessage) {
+        if (status.statusCode != 0) {
+            throw BleUnavailableException("${status.statusCodeName}（${status.statusCode}）")
+        }
+    }
+
+    private suspend fun requestConfig(
+        source: Int,
+        command: MeshMessage,
+        accepts: (MeshMessage) -> Boolean,
+    ): MeshMessage {
+        val request = ConfigRequest(source, accepts)
+        configRequest = request
+        try {
+            api.createMeshPdu(source, command)
+            return withTimeoutOrNull(6_000) { request.reply.await() }
+                ?: throw BleUnavailableException("等待灯具响应超时")
+        } finally {
+            configRequest = null
+        }
+    }
+
+    // ------------------------------------------------------------------ vendor
+
+    suspend fun sendVendor(dst: Int, payload: ByteArray) {
+        val meshNetwork = ensureNetwork()
+        val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == dst }
+            ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
+        val element = node.elements.values.firstOrNull { MODEL_ID in it.meshModels }
+            ?: throw BleUnavailableException("请先完成南光灯具配置")
+        val appKey = meshNetwork.appKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node) }
+            ?: throw BleUnavailableException("南光控制模型尚未绑定 AppKey")
+        Log.i(TAG, "NANLINK vendor dst=${element.elementAddress}: ${payload.toHex()}")
+        api.createMeshPdu(
+            element.elementAddress,
+            VendorModelMessageUnacked(appKey, MODEL_ID, COMPANY_ID, VENDOR_OPCODE, payload),
+        )
+    }
+
+    private fun enqueueWrite(pdu: ByteArray) {
+        scope.launch {
+            writeMutex.withLock {
+                try {
+                    writeChunk(pdu)
+                } catch (e: Exception) {
+                    Log.w(TAG, "mesh write failed", e)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun writeChunk(pdu: ByteArray) {
+        val g = gatt ?: return
+        val c = dataIn ?: return
+        lastWrittenPdu = pdu
+        writeDeferred = CompletableDeferred()
+        val noResponse = (c.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val status = g.writeCharacteristic(
+                c,
+                pdu,
+                if (noResponse) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                },
+            )
+            status == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            run {
+                c.writeType = if (noResponse) {
+                    BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                } else {
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                }
+                c.value = pdu
+                g.writeCharacteristic(c)
+            }
+        }
+        if (!ok) {
+            Log.w(TAG, "mesh write rejected")
+            return
+        }
+        Log.i(TAG, "mesh tx ${pdu.size}B: " + pdu.toHex())
+        withTimeoutOrNull(3_000) { writeDeferred?.await() }
+    }
+
+    private fun ByteArray.toHex(): String = joinToString(" ") { "%02X".format(it) }
+
+    init {
+        api.setMeshManagerCallbacks(managerCallbacks)
+        api.setProvisioningStatusCallbacks(provisioningCallbacks)
+        api.setMeshStatusCallbacks(statusCallbacks)
+        api.loadMeshNetwork()
+        scope.launch {
+            delay(1_000)
+            if (api.meshNetwork == null) {
+                Log.i(TAG, "mesh: creating a new network")
+                api.createMeshNetwork()
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "LightHub"
+        private const val COMPANY_ID = 0x1111
+        private const val MODEL_ID = 0x11111111
+        private const val VENDOR_OPCODE = 0xC1
+        private const val KEY_INDEX_ALREADY_STORED = 0x06
+
+        private val PROV_SERVICE: UUID = UUID.fromString("00001827-0000-1000-8000-00805f9b34fb")
+        private val PROV_DATA_IN: UUID = UUID.fromString("00002adb-0000-1000-8000-00805f9b34fb")
+        private val PROV_DATA_OUT: UUID = UUID.fromString("00002adc-0000-1000-8000-00805f9b34fb")
+        private val PROXY_SERVICE: UUID = UUID.fromString("00001828-0000-1000-8000-00805f9b34fb")
+        private val PROXY_DATA_IN: UUID = UUID.fromString("00002add-0000-1000-8000-00805f9b34fb")
+        private val PROXY_DATA_OUT: UUID = UUID.fromString("00002ade-0000-1000-8000-00805f9b34fb")
+        private val CCC_DESCRIPTOR_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        @Volatile
+        private var instance: NordicMeshStack? = null
+
+        fun get(context: Context): NordicMeshStack =
+            instance ?: synchronized(this) {
+                instance ?: NordicMeshStack(context.applicationContext).also { instance = it }
+            }
+    }
+}

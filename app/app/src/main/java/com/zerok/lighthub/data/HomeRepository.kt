@@ -1,0 +1,93 @@
+package com.zerok.lighthub.data
+
+import android.content.Context
+import com.zerok.lighthub.core.driver.LightDriver
+import com.zerok.lighthub.core.model.Capability
+import com.zerok.lighthub.core.model.ConnectionState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+
+/** Groups, scenes and shortcuts, persisted in SharedPreferences. */
+class HomeRepository(context: Context) {
+    private val prefs = context.getSharedPreferences("lighthub_home", Context.MODE_PRIVATE)
+
+    private val _groups = MutableStateFlow(loadGroups())
+    private val _scenes = MutableStateFlow(loadScenes())
+    private val _shortcuts = MutableStateFlow(loadShortcuts())
+
+    val groups: StateFlow<List<DeviceGroup>> = _groups.asStateFlow()
+    val scenes: StateFlow<List<Scene>> = _scenes.asStateFlow()
+    val shortcuts: StateFlow<List<Shortcut>> = _shortcuts.asStateFlow()
+
+    fun addGroup(group: DeviceGroup) = update(_groups, "groups") { it + group }
+    fun removeGroup(id: String) = update(_groups, "groups") { list -> list.filterNot { it.id == id } }
+    fun addScene(scene: Scene) = update(_scenes, "scenes") { it + scene }
+    fun removeScene(id: String) = update(_scenes, "scenes") { list -> list.filterNot { it.id == id } }
+    fun addShortcut(shortcut: Shortcut) = update(_shortcuts, "shortcuts") { it + shortcut }
+    fun removeShortcut(id: String) = update(_shortcuts, "shortcuts") { list -> list.filterNot { it.id == id } }
+
+    /** Applies [actions] to the matching drivers, connecting them first if needed. */
+    suspend fun apply(actions: List<DeviceAction>, drivers: List<LightDriver>): Int {
+        val byId = drivers.associateBy { it.device.id }
+        var applied = 0
+        for (action in actions) {
+            val driver = byId[action.deviceId] ?: continue
+            try {
+                if (driver.connectionState.value !is ConnectionState.Connected) driver.connect()
+                if (!action.power) {
+                    driver.setPower(false)
+                } else {
+                    driver.setPower(true)
+                    action.brightness?.let { driver.setBrightness(it.coerceIn(0, 1000)) }
+                    action.kelvin?.takeIf { driver.device.supports(Capability.CCT) }?.let {
+                        driver.setCct(it.coerceIn(driver.device.minKelvin, driver.device.maxKelvin), 100)
+                    }
+                    action.effect?.takeIf { driver.device.supports(Capability.EFFECTS) }?.let {
+                        driver.setEffect(it)
+                    }
+                }
+                applied++
+            } catch (_: Exception) {
+            }
+        }
+        return applied
+    }
+
+    private fun <T> update(flow: MutableStateFlow<List<T>>, key: String, transform: (List<T>) -> List<T>) {
+        val next = transform(flow.value)
+        flow.value = next
+        prefs.edit().putString(key, toJson(next)).apply()
+    }
+
+    private fun toJson(list: List<*>): String {
+        val array = JSONArray()
+        list.forEach { item ->
+            when (item) {
+                is DeviceGroup -> array.put(item.toJson())
+                is Scene -> array.put(item.toJson())
+                is Shortcut -> array.put(item.toJson())
+            }
+        }
+        return array.toString()
+    }
+
+    private fun loadGroups(): List<DeviceGroup> = runCatching {
+        val raw = prefs.getString("groups", null) ?: return emptyList()
+        val array = JSONArray(raw)
+        (0 until array.length()).map { DeviceGroup.fromJson(array.getJSONObject(it)) }
+    }.getOrDefault(emptyList())
+
+    private fun loadScenes(): List<Scene> = runCatching {
+        val raw = prefs.getString("scenes", null) ?: return emptyList()
+        val array = JSONArray(raw)
+        (0 until array.length()).map { Scene.fromJson(array.getJSONObject(it)) }
+    }.getOrDefault(emptyList())
+
+    private fun loadShortcuts(): List<Shortcut> = runCatching {
+        val raw = prefs.getString("shortcuts", null) ?: return emptyList()
+        val array = JSONArray(raw)
+        (0 until array.length()).map { Shortcut.fromJson(array.getJSONObject(it)) }
+    }.getOrDefault(emptyList())
+}
