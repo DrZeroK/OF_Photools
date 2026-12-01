@@ -90,21 +90,18 @@ class HomeRepository(context: Context) {
         return array.toString()
     }
 
-    private fun loadGroups(): List<DeviceGroup> = runCatching {
-        val raw = prefs.getString("groups", null) ?: return emptyList()
+    private fun loadGroups(): List<DeviceGroup> = prefs.readOrBackup("groups", emptyList()) { raw ->
         val array = JSONArray(raw)
         (0 until array.length()).map { DeviceGroup.fromJson(array.getJSONObject(it)) }
-    }.getOrDefault(emptyList())
+    }
 
-    private fun loadScenes(): List<Scene> = runCatching {
-        val raw = prefs.getString("scenes", null) ?: return emptyList()
+    private fun loadScenes(): List<Scene> = prefs.readOrBackup("scenes", emptyList()) { raw ->
         val array = JSONArray(raw)
         (0 until array.length()).map { Scene.fromJson(array.getJSONObject(it)) }
-    }.getOrDefault(emptyList())
+    }
 
-    private fun loadShortcuts(): List<Shortcut> = runCatching {
-        val raw = prefs.getString("shortcuts", null) ?: return emptyList()
+    private fun loadShortcuts(): List<Shortcut> = prefs.readOrBackup("shortcuts", emptyList()) { raw ->
         val array = JSONArray(raw)
         (0 until array.length()).map { Shortcut.fromJson(array.getJSONObject(it)) }
-    }.getOrDefault(emptyList())
+    }
 }

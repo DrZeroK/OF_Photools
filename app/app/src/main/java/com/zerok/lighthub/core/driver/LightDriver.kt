@@ -81,6 +81,12 @@ interface LightDriver {
 
     /** Re-read the current state from the light, if the protocol supports it. */
     suspend fun refresh()
+
+    /**
+     * Releases the driver for good: cancels its background work. Call [disconnect] first.
+     * [disconnect] alone must leave the driver reusable, because the repository reconnects the same instance.
+     */
+    fun close() = Unit
 }
 
 abstract class BaseLightDriver(final override val device: LightDevice) : LightDriver {

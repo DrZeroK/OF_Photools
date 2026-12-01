@@ -7,6 +7,7 @@ import com.zerok.lighthub.mesh.MeshVendorMessage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -73,6 +74,8 @@ class NordicVendorTransport(
         stack.releaseProxy(this)
         _state.value = ConnectionState.Disconnected
     }
+
+    override fun close() = scope.cancel()
 
     override suspend fun sendVendor(destination: Int, params: ByteArray, ttl: Int) {
         stack.sendVendor(destination, params, profile)

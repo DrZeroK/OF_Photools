@@ -139,20 +139,22 @@ class DeviceRepository(context: Context) {
         val order = prefs.getString("order", null)?.split(',').orEmpty()
         val existing = current.associateBy { it.device.id }
         // Devices missing from the saved order (newly added) go last; sortedBy is stable.
-        return (DeviceCatalog.devices.filterNot { it.id in hidden } + custom.value)
+        val devices = (DeviceCatalog.devices.filterNot { it.id in hidden } + custom.value)
             .sortedBy { order.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i } }
-            .map { d -> existing[d.id]?.takeIf { it.device == d } ?: factory.create(d) }
+        return reuseDrivers(current, devices, factory::create)
     }
 
-    /** Publishes [next] and disconnects every old driver it no longer holds, so no GATT link or broadcast is orphaned. */
+    /** Publishes [next] and retires every old driver it no longer holds, so no GATT link, broadcast or scope is orphaned. */
     private fun setDrivers(next: List<LightDriver>) {
-        val kept = next.toSet()
-        val dropped = _drivers.value.filterNot { it in kept }
+        val dropped = droppedDrivers(_drivers.value, next)
         _drivers.value = next
         dropped.forEach { old ->
             // A MODE2 broadcast may still be inside its 1.6s window; stop it before the replacement advertises.
             (old as? LydBroadcastDriver)?.shutdown()
-            scope.launch { runCatching { old.disconnect() } }
+            scope.launch {
+                runCatching { old.disconnect() }
+                old.close()
+            }
         }
     }
 
@@ -188,8 +190,7 @@ class DeviceRepository(context: Context) {
             ?.toSet()
             .orEmpty()
 
-    private fun loadCustom(): List<LightDevice> = runCatching {
-        val raw = prefs.getString("custom", null) ?: return emptyList()
+    private fun loadCustom(): List<LightDevice> = prefs.readOrBackup("custom", emptyList()) { raw ->
         val array = JSONArray(raw)
         (0 until array.length()).map { i ->
             val o = array.getJSONObject(i)
@@ -227,7 +228,23 @@ class DeviceRepository(context: Context) {
                 if (d.lydAddress != null && d.model != null) d.withLydModel(d.currentLydModel()) else d
             }
         }
-    }.getOrDefault(emptyList())
+    }
+}
+
+/** One driver per device, in [devices] order; a device equal to its current driver's keeps that driver (and its connection). */
+internal fun reuseDrivers(
+    current: List<LightDriver>,
+    devices: List<LightDevice>,
+    create: (LightDevice) -> LightDriver,
+): List<LightDriver> {
+    val existing = current.associateBy { it.device.id }
+    return devices.map { d -> existing[d.id]?.takeIf { it.device == d } ?: create(d) }
+}
+
+/** Drivers in [old] that [next] no longer holds (by identity): they must be disconnected and closed. */
+internal fun droppedDrivers(old: List<LightDriver>, next: List<LightDriver>): List<LightDriver> {
+    val kept = next.toSet()
+    return old.filterNot { it in kept }
 }
 
 internal fun nanlinkMeshAddress(stored: Int, deviceId: String): Int? =
