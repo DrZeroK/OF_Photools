@@ -111,6 +111,11 @@ import com.zerok.lighthub.map.GeoUtils
 import com.zerok.lighthub.core.sun.SunCalc
 import com.zerok.lighthub.core.model.PoiLogic
 import com.zerok.lighthub.core.model.SpotRules
+import com.zerok.lighthub.core.model.SpotOrigin
+import com.zerok.lighthub.core.model.SpotQuery
+import com.zerok.lighthub.core.model.SpotSort
+import com.zerok.lighthub.core.model.SPOT_TIME_PRESETS
+import com.zerok.lighthub.ui.theme.ChoiceChip
 import java.time.ZonedDateTime
 import com.zerok.lighthub.map.LocationFix
 import com.zerok.lighthub.map.LocationFollow
@@ -162,8 +167,9 @@ fun PlacesScreen(
     var mode by remember { mutableStateOf(PlaceMode.SPOT) }
     var listOpen by remember { mutableStateOf(!mapEngine.available) }
     var selectedId by remember { mutableStateOf(PlaceMapSession.selectedId) }
-    var kindFilter by remember { mutableStateOf<SpotKind?>(null) }
-    var onlyStar by remember { mutableStateOf(false) }
+    // 地图与列表共用一套筛选；排序只作用于列表
+    var query by remember { mutableStateOf(SpotQuery()) }
+    var sort by remember { mutableStateOf(SpotSort.DISTANCE) }
     var pinning by remember { mutableStateOf(false) }
     var pinnedPoint by remember { mutableStateOf<GeoPoint?>(null) }
     // 准星模式下为非空 = 给这个已有点位重新对位，而不是新建
@@ -260,8 +266,8 @@ fun PlacesScreen(
         onDispose { PlaceMapSession.selectedId = selectedId }
     }
 
-    val visibleSpots = remember(spots, kindFilter, onlyStar) {
-        spots.filter { (kindFilter == null || it.kind == kindFilter) && (!onlyStar || it.star) }
+    val visibleSpots = remember(spots, query) {
+        spots.filter(query::matches)
     }
     val selected = visibleSpots.firstOrNull { it.id == selectedId }
 
@@ -384,8 +390,7 @@ fun PlacesScreen(
                 onDismiss = { searchOpen = false },
                 onSpot = { spot ->
                     searchOpen = false
-                    onlyStar = false
-                    kindFilter = null
+                    query = SpotQuery()
                     openSpot(spot, fromList = true)
                 },
                 onPlace = { result ->
@@ -496,15 +501,14 @@ fun PlacesScreen(
         }
 
         if (listOpen && mode == PlaceMode.SPOT) {
-            val ordered = remember(visibleSpots, myLocation) {
-                val location = myLocation
-                if (location == null) visibleSpots.sortedByDescending { it.updatedAt }
-                else visibleSpots.sortedBy { GeoUtils.distanceMeters(location, GeoPoint(it.lat, it.lng)) }
-            }
+            val ordered = remember(visibleSpots, myLocation, sort) { SpotSort.apply(visibleSpots, sort, myLocation) }
             SpotListOverlay(
                 spots = ordered,
                 myLocation = myLocation,
-                filtered = onlyStar || kindFilter != null,
+                query = query,
+                sort = sort,
+                onQuery = { query = it },
+                onSort = { sort = it },
                 mapAvailable = mapEngine.available,
                 onOpen = { openSpot(it, fromList = true) },
                 onEdit = onEditSpot,
@@ -550,11 +554,9 @@ fun PlacesScreen(
                 }
                 if (!pinning) add {
                     PlaceFilter(
-                        onlyStar = onlyStar,
-                        kind = kindFilter,
-                        onSelect = { star, kind ->
-                            onlyStar = star
-                            kindFilter = kind
+                        query = query,
+                        onSelect = {
+                            query = it
                             selectedId = null
                         },
                     )
@@ -705,9 +707,17 @@ private fun MapCompass(bearingState: FloatState, onNorth: () -> Unit) {
 }
 
 @Composable
-private fun PlaceFilter(onlyStar: Boolean, kind: SpotKind?, onSelect: (Boolean, SpotKind?) -> Unit) {
+private fun PlaceFilter(query: SpotQuery, onSelect: (SpotQuery) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
-    val label = if (onlyStar) "收藏" else kind?.label
+    // 地图上的快捷单选；组合筛选在列表顶部的 chips 里
+    val onlyStar = query == SpotQuery(starOnly = true)
+    val kind = query.kinds.singleOrNull()?.takeIf { query == SpotQuery(kinds = query.kinds) }
+    val label = when {
+        !query.active -> null
+        onlyStar -> "收藏"
+        kind != null -> kind.label
+        else -> "组合筛选"
+    }
     Box {
         MapRoundButton(
             Lucide.SlidersHorizontal,
@@ -717,7 +727,7 @@ private fun PlaceFilter(onlyStar: Boolean, kind: SpotKind?, onSelect: (Boolean, 
         ) { expanded = true }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             fun select(star: Boolean, type: SpotKind?) {
-                onSelect(star, type)
+                onSelect(SpotQuery(starOnly = star, kinds = setOfNotNull(type)))
                 expanded = false
             }
             DropdownMenuItem(
@@ -883,12 +893,16 @@ private fun Modifier.blockMapTouches(): Modifier = pointerInput(Unit) {
 private fun SpotListOverlay(
     spots: List<Spot>,
     myLocation: GeoPoint?,
-    filtered: Boolean,
+    query: SpotQuery,
+    sort: SpotSort,
+    onQuery: (SpotQuery) -> Unit,
+    onSort: (SpotSort) -> Unit,
     mapAvailable: Boolean,
     onOpen: (Spot) -> Unit,
     onEdit: (Spot) -> Unit,
     onDelete: (Spot) -> Unit,
 ) {
+    val filtered = query.active
     Box(
         Modifier
             .fillMaxSize()
@@ -896,39 +910,97 @@ private fun SpotListOverlay(
             .blockMapTouches(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        if (spots.isEmpty()) {
-            Column(
-                Modifier.fillMaxSize(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Icon(Lucide.MapPin, null, Modifier.size(34.dp), tint = SecondaryLabel)
-                Spacer(Modifier.height(12.dp))
-                Text(if (filtered) "没有符合筛选的点位" else "还没有拍摄点位", style = MaterialTheme.typography.titleMedium)
-                if (!filtered) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        if (mapAvailable) "回到地图，轻点 ＋ 标注机位" else "地图暂不可用",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MapMuted,
-                    )
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 580.dp).fillMaxSize().navigationBarsPadding(),
+            contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 72.dp, bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            // 筛选为空时也要留着 chips，否则筛到 0 条就没地方取消
+            item(key = "controls") {
+                SpotListControls(query, sort, sortByDistanceAvailable = myLocation != null, onQuery, onSort)
+            }
+            if (spots.isEmpty()) item(key = "empty") {
+                Column(
+                    Modifier.fillMaxWidth().padding(top = 60.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(Lucide.MapPin, null, Modifier.size(34.dp), tint = SecondaryLabel)
+                    Spacer(Modifier.height(12.dp))
+                    Text(if (filtered) "没有符合筛选的点位" else "还没有拍摄点位", style = MaterialTheme.typography.titleMedium)
+                    if (!filtered) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            if (mapAvailable) "回到地图，轻点 ＋ 标注机位" else "地图暂不可用",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MapMuted,
+                        )
+                    }
                 }
             }
-        } else {
-            LazyColumn(
-                modifier = Modifier.widthIn(max = 580.dp).fillMaxSize().navigationBarsPadding(),
-                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 72.dp, bottom = 88.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                items(spots, key = { it.id }) { spot ->
-                    SpotRow(
-                        spot = spot,
-                        distance = myLocation?.let { GeoUtils.distanceMeters(it, GeoPoint(spot.lat, spot.lng)) },
-                        onOpen = { onOpen(spot) },
-                        onEdit = { onEdit(spot) },
-                        onDelete = { onDelete(spot) },
-                    )
-                }
+            items(spots, key = { it.id }) { spot ->
+                SpotRow(
+                    spot = spot,
+                    distance = myLocation?.let { GeoUtils.distanceMeters(it, GeoPoint(spot.lat, spot.lng)) },
+                    onOpen = { onOpen(spot) },
+                    onEdit = { onEdit(spot) },
+                    onDelete = { onDelete(spot) },
+                )
+            }
+        }
+    }
+}
+
+/** 列表顶部：一行排序（单选）+ 三行筛选（可组合）。每行横向滚动，右侧让出地图按钮列。 */
+@Composable
+private fun SpotListControls(
+    query: SpotQuery,
+    sort: SpotSort,
+    sortByDistanceAvailable: Boolean,
+    onQuery: (SpotQuery) -> Unit,
+    onSort: (SpotSort) -> Unit,
+) {
+    @Composable
+    fun ChipRow(title: String, content: @Composable () -> Unit) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, style = MaterialTheme.typography.labelMedium, color = SecondaryLabel, modifier = Modifier.width(36.dp))
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) { content() }
+        }
+    }
+    fun <T> Set<T>.toggle(value: T) = if (value in this) this - value else this + value
+
+    Column(Modifier.padding(end = 64.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        ChipRow("排序") {
+            SpotSort.entries.forEach { option ->
+                ChoiceChip(
+                    selected = sort == option,
+                    onClick = { onSort(option) },
+                    // 没定位时「距离」实际按最近更新排，标出来免得误会
+                    label = if (option == SpotSort.DISTANCE && !sortByDistanceAvailable) "距离（待定位）" else option.label,
+                )
+            }
+        }
+        ChipRow("筛选") {
+            ChoiceChip(selected = !query.active, onClick = { onQuery(SpotQuery()) }, label = "全部")
+            ChoiceChip(selected = query.starOnly, onClick = { onQuery(query.copy(starOnly = !query.starOnly)) }, label = "收藏")
+            SpotOrigin.entries.forEach { origin ->
+                ChoiceChip(
+                    selected = query.origin == origin,
+                    onClick = { onQuery(query.copy(origin = if (query.origin == origin) null else origin)) },
+                    label = origin.label,
+                )
+            }
+        }
+        ChipRow("类型") {
+            SpotKind.entries.forEach { kind ->
+                ChoiceChip(selected = kind in query.kinds, onClick = { onQuery(query.copy(kinds = query.kinds.toggle(kind))) }, label = kind.label)
+            }
+        }
+        ChipRow("时段") {
+            SPOT_TIME_PRESETS.forEach { time ->
+                ChoiceChip(selected = time in query.times, onClick = { onQuery(query.copy(times = query.times.toggle(time))) }, label = time)
             }
         }
     }
