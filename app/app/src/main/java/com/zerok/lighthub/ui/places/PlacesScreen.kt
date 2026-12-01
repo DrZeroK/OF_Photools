@@ -13,6 +13,7 @@ import com.composables.icons.lucide.Navigation2
 import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Search
+import com.composables.icons.lucide.Sunset
 import com.composables.icons.lucide.SlidersHorizontal
 import com.composables.icons.lucide.Star
 import com.composables.icons.lucide.Trash2
@@ -106,6 +107,8 @@ import com.zerok.lighthub.data.Scene
 import com.zerok.lighthub.data.places.PlaceRepository
 import com.zerok.lighthub.map.GeoPoint
 import com.zerok.lighthub.map.GeoUtils
+import com.zerok.lighthub.core.sun.SunCalc
+import java.time.ZonedDateTime
 import com.zerok.lighthub.map.LocationFix
 import com.zerok.lighthub.map.LocationFollow
 import com.zerok.lighthub.map.MapEngine
@@ -1009,6 +1012,17 @@ private fun SpotSummaryCard(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
+            }
+
+            // 只展示，不写回 Spot.bestTime（R1：时段仍由用户/合集档案提供）
+            val sunLine = remember(spot.lat, spot.lng, spot.facing) {
+                SunCalc.brief(spot.lat, spot.lng, spot.facing, ZonedDateTime.now())
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Lucide.Sunset, null, Modifier.size(14.dp), tint = SecondaryLabel)
+                Spacer(Modifier.width(6.dp))
+                Text(sunLine, style = MaterialTheme.typography.bodySmall, color = SecondaryLabel)
             }
 
             if (spot.tags.isNotEmpty()) {
