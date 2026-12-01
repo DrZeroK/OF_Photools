@@ -1,10 +1,18 @@
 package com.zerok.lighthub.driver.sjty
 
+import com.zerok.lighthub.driver.rust
+import com.zerok.lighthub.protocol.ffi.sjtyBrightness
+import com.zerok.lighthub.protocol.ffi.sjtyBuild
+import com.zerok.lighthub.protocol.ffi.sjtyCct
+import com.zerok.lighthub.protocol.ffi.sjtyGreenMagenta
+import com.zerok.lighthub.protocol.ffi.sjtyPower
+import com.zerok.lighthub.protocol.ffi.sjtyQuery
 import java.util.UUID
 
 /**
  * LEDLYD / BSC Link GATT frame: CC cmd + 8 param bytes (zero padded) + FF. No CRC.
  * Reconstructed from com.sjty.bs_lamp1.ble.SjtyBleDevice / SendData.
+ * Encoding lives in the Rust protocol core (protocol/src/sjty.rs).
  */
 object SjtyFrame {
     val SERVICE_UUID: UUID = uuid(0xFFF0)
@@ -32,24 +40,20 @@ object SjtyFrame {
     const val CMD_QUERY = 0xFD
     const val CMD_PAGE = 0xFE
 
-    fun build(cmd: Int, vararg params: Int): ByteArray {
-        require(params.size <= 8) { "at most 8 parameter bytes" }
-        val out = ByteArray(11)
-        out[0] = HEADER.toByte()
-        out[1] = cmd.toByte()
-        for (i in params.indices) out[2 + i] = params[i].toByte()
-        out[10] = TAIL.toByte()
-        return out
-    }
+    fun build(cmd: Int, vararg params: Int): ByteArray = rust { sjtyBuild(cmd, params.toList()) }
 
-    fun power(on: Boolean) = build(CMD_POWER, if (on) 1 else 0)
+    fun power(on: Boolean) = sjtyPower(on)
+
     /** @param value 0..100 */
-    fun brightness(value: Int) = build(CMD_BRIGHTNESS, value)
+    fun brightness(value: Int) = sjtyBrightness(value)
+
     /** @param progress 0..100, mapped to the lamp's 0..1 range */
-    fun cct(progress: Int) = build(CMD_CCT, progress)
+    fun cct(progress: Int) = sjtyCct(progress)
+
     /** @param value 0..100 → sent as value + 50 */
-    fun greenMagenta(value: Int) = build(CMD_GM, value + 50)
-    fun query() = build(CMD_QUERY)
+    fun greenMagenta(value: Int) = sjtyGreenMagenta(value)
+
+    fun query() = sjtyQuery()
 
     private fun uuid(short: Int): UUID =
         UUID.fromString(String.format("%08x-0000-1000-8000-00805f9b34fb", short))

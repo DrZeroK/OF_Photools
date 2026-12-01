@@ -1,0 +1,17 @@
+[package]
+name = "lighthub-protocol-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "UniFFI bindings of lighthub-protocol for Kotlin (Android) and, later, Swift."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dependencies]
+lighthub-protocol = { path = ".." }
+uniffi = { version = "0.33", features = ["cli"] }

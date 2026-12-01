@@ -40,9 +40,10 @@ import kotlin.random.Random
 /**
  * Golden vectors shared with the Rust protocol crate (`protocol/tests/golden.txt`).
  *
- * Each line is `case|args|output`. This test regenerates the vectors from the Kotlin encoders and
- * requires them to equal the committed file; `cargo test` in `protocol/` checks the Rust port against
- * the same file. After an intended protocol change, copy `build/protocol-golden.txt` over it.
+ * Each line is `case|args|output`. The file was first generated from the original Kotlin encoders and is
+ * now the frozen reference: this test runs the Kotlin `*Frame` APIs (which call the Rust core through
+ * UniFFI) and requires them to equal it, and `cargo test` in `protocol/` checks the Rust core directly.
+ * After an intended protocol change, copy `build/protocol-golden.txt` over it.
  */
 class ProtocolGoldenTest {
     private val lines = mutableListOf<String>()

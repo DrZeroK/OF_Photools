@@ -1,14 +1,20 @@
 package com.zerok.lighthub.driver.nanlink
 
+import com.zerok.lighthub.protocol.ffi.WandSettings
+import com.zerok.lighthub.protocol.ffi.wandSettingsEncode
+
 /**
  * Editable parameters for the wand effects shown in the NANLINK app.
  *
  * Each effect owns a different subset of the parameter block stored in
  * assets/002006.json. Defaults below are decoded from those blocks, so
  * [encode] of [defaults] reproduces the official frame byte for byte.
+ * The byte layout lives in the Rust protocol core (protocol/src/nanlink.rs).
  */
 internal sealed interface WandEffectSettings {
-    fun encode(): ByteArray
+    fun toFfi(): WandSettings
+
+    fun encode(): ByteArray = wandSettingsEncode(toFfi())
 
     companion object {
         fun defaults(effect: NanlinkEffect): WandEffectSettings = when (effect) {
@@ -41,17 +47,6 @@ internal sealed interface WandEffectSettings {
     }
 }
 
-private fun u16(value: Int): ByteArray = byteArrayOf((value shr 8).toByte(), value.toByte())
-private fun bytes(vararg parts: Any): ByteArray = buildList {
-    parts.forEach { part ->
-        when (part) {
-            is Int -> add(part.toByte())
-            is Byte -> add(part)
-            is ByteArray -> addAll(part.asList())
-        }
-    }
-}.toByteArray()
-
 /** Color loop: hue range, saturation, speed, cycle direction and add-on effect. */
 internal data class HueLoop(
     val hues: List<Int>,
@@ -60,10 +55,7 @@ internal data class HueLoop(
     val direction: Int,
     val addOn: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        u16(hues[0]), u16(hues[1]), saturation, seconds, direction, addOn,
-        u16(1000), 50, 40, 50,
-    )
+    override fun toFfi() = WandSettings.HueLoop(hues[0], hues[1], saturation, seconds, direction, addOn)
 }
 
 /** Flash: interval, duty ratio, play state and temperature/color channel. */
@@ -77,10 +69,7 @@ internal data class Flash(
     val ratio: Int,
     val pause: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        colorMode, u16(kelvin), u16(greenMagenta and 0xFFFF), u16(hue), saturation,
-        u16(intervalMs), ratio, pause,
-    )
+    override fun toFfi() = WandSettings.Flash(colorMode, kelvin, greenMagenta, hue, saturation, intervalMs, ratio, pause)
 }
 
 /** Pulse: pulses per minute with the shared temperature/color header. */
@@ -92,9 +81,7 @@ internal data class Pulse(
     val saturation: Int,
     val rate: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        colorMode, u16(kelvin), u16(greenMagenta and 0xFFFF), u16(hue), saturation, rate,
-    )
+    override fun toFfi() = WandSettings.Pulse(colorMode, kelvin, greenMagenta, hue, saturation, rate)
 }
 
 /** Storm: trigger, temperature and randomized interval/flash-count ranges. */
@@ -105,9 +92,8 @@ internal data class Storm(
     val flashes: IntRange,
     val pause: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        trigger, u16(kelvin), interval.first, interval.last, flashes.first, flashes.last, pause,
-    )
+    override fun toFfi() =
+        WandSettings.Storm(trigger, kelvin, interval.first, interval.last, flashes.first, flashes.last, pause)
 }
 
 /** Police: preset color, flash pattern and speed. */
@@ -116,7 +102,7 @@ internal data class Police(
     val flashes: Int,
     val speed: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(color, flashes, speed)
+    override fun toFfi() = WandSettings.Police(color, flashes, speed)
 }
 
 /** TV simulation: brightness range, speed, color and temperature/hue offsets. */
@@ -131,9 +117,9 @@ internal data class Tv(
     val speed: Int,
     val brightness: IntRange,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        colorMode, u16(kelvin), u16(greenMagenta and 0xFFFF), u16(hue), saturation,
-        u16(kelvinOffset), u16(hueOffset), speed, brightness.first, brightness.last,
+    override fun toFfi() = WandSettings.Tv(
+        colorMode, kelvin, greenMagenta, hue, saturation, kelvinOffset, hueOffset, speed,
+        brightness.first, brightness.last,
     )
 }
 
@@ -143,7 +129,7 @@ internal data class Paparazzi(
     val greenMagenta: Int = 0,
     val speed: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(u16(kelvin), u16(greenMagenta and 0xFFFF), speed)
+    override fun toFfi() = WandSettings.Paparazzi(kelvin, greenMagenta, speed)
 }
 
 /** Candle / flame: brightness range, speed, flicker and color channels. */
@@ -159,9 +145,9 @@ internal data class Fire(
     val brightness: IntRange,
     val flicker: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        colorMode, u16(kelvin), u16(greenMagenta and 0xFFFF), u16(hue), saturation,
-        u16(kelvinOffset), u16(hueOffset), speed, brightness.first, brightness.last, flicker,
+    override fun toFfi() = WandSettings.Fire(
+        colorMode, kelvin, greenMagenta, hue, saturation, kelvinOffset, hueOffset, speed,
+        brightness.first, brightness.last, flicker,
     )
 }
 
@@ -174,11 +160,7 @@ internal data class Party(
     val hues: List<Int>,
     val saturations: List<Int>,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        source, count, 3, speed,
-        *hues.take(6).map { u16(it).asList() }.flatten().toTypedArray(),
-        *saturations.take(7).toTypedArray(),
-    )
+    override fun toFfi() = WandSettings.Party(source, count, speed, saturation, hues, saturations)
 }
 
 /** Bulb failure: intensity, speed and color channels. */
@@ -191,9 +173,7 @@ internal data class BadBulb(
     val intensity: Int,
     val speed: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        colorMode, u16(kelvin), u16(greenMagenta and 0xFFFF), u16(hue), saturation, intensity, speed,
-    )
+    override fun toFfi() = WandSettings.BadBulb(colorMode, kelvin, greenMagenta, hue, saturation, intensity, speed)
 }
 
 /** Firework: afterglow, color source and optional temperature mode. */
@@ -209,10 +189,8 @@ internal data class Firework(
     val hues: List<Int>,
     val saturations: List<Int>,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        source, count, 3, speed, afterglow, u16(kelvin), u16(greenMagenta and 0xFFFF),
-        u16(kelvinOffset), *hues.take(6).map { u16(it).asList() }.flatten().toTypedArray(),
-        *saturations.take(7).toTypedArray(),
+    override fun toFfi() = WandSettings.Firework(
+        source, count, speed, afterglow, kelvin, greenMagenta, kelvinOffset, saturation, hues, saturations,
     )
 }
 
@@ -227,8 +205,5 @@ internal data class Explosion(
     val speed: Int,
     val afterglow: Int,
 ) : WandEffectSettings {
-    override fun encode(): ByteArray = bytes(
-        trigger, colorMode, u16(kelvin), u16(greenMagenta and 0xFFFF), u16(hue),
-        saturation, speed, afterglow,
-    )
+    override fun toFfi() = WandSettings.Explosion(trigger, colorMode, kelvin, greenMagenta, hue, saturation, speed, afterglow)
 }

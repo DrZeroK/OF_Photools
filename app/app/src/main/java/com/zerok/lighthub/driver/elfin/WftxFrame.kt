@@ -1,7 +1,11 @@
 package com.zerok.lighthub.driver.elfin
 
+import com.zerok.lighthub.driver.rust
+import com.zerok.lighthub.protocol.ffi.wftxCctPercent
+import com.zerok.lighthub.protocol.ffi.wftxEncode
+import com.zerok.lighthub.protocol.ffi.wftxPidFromHex
+import com.zerok.lighthub.protocol.ffi.wftxPidToHex
 import java.util.UUID
-import kotlin.math.roundToInt
 import kotlin.random.Random
 
 /**
@@ -23,10 +27,10 @@ import kotlin.random.Random
  * 本项目尚未抓官方 App 空口复核，见 docs/reference-app-lightlink-6.0.1.md。
  *
  * 承载：字节 0..15 作 128 位 Service UUID，16..17 作 16 位 Service Data UUID，18..23 为其内容。
+ * 编码在 Rust 协议核心（protocol/src/wftx.rs）；随机填充由这里的 [Random] 生成后传入。
  */
 object WftxFrame {
     const val FRAME_SIZE = 24
-    private val MAGIC = byteArrayOf(0x57, 0x46, 0x54, 0x58)
 
     /** LightLink 内置的 PID（`9B7E` 型号）。 */
     const val DEFAULT_PID = 0x2E2A00
@@ -51,25 +55,9 @@ object WftxFrame {
         productId: ByteArray = PRODUCT_ID_9B7E,
         random: Random = Random.Default,
     ): ByteArray {
-        require(value.size <= 8) { "VALUE 最多 8 字节" }
-        require(productId.size == 4) { "PRODUCT_ID 必须 4 字节" }
-        val out = ByteArray(FRAME_SIZE)
-        MAGIC.copyInto(out)
-        out[4] = (pid shr 16).toByte()
-        out[5] = (pid shr 8).toByte()
-        out[6] = pid.toByte()
-        out[7] = seq.toByte()
-        productId.copyInto(out, 8)
-        out[12] = (tag shr 8).toByte()
-        out[13] = tag.toByte()
-        out[14] = value.size.toByte()
-        value.copyInto(out, 15)
-        val sum = (4..6).sumOf { out[it].toInt() and 0xFF } +
-            (12..14).sumOf { out[it].toInt() and 0xFF } +
-            value.sumOf { it.toInt() and 0xFF }
-        out[15 + value.size] = sum.toByte()
-        for (i in 16 + value.size until FRAME_SIZE) out[i] = random.nextInt(256).toByte()
-        return out
+        // Same draws in the same order as before: one nextInt(256) per padding byte, none for an invalid VALUE.
+        val padding = ByteArray(if (value.size <= 8) FRAME_SIZE - 16 - value.size else 0) { random.nextInt(256).toByte() }
+        return rust { wftxEncode(pid, seq, tag, value, productId, padding) }
     }
 
     fun power(pid: Int, seq: Int, on: Boolean) = encode(pid, seq, TAG_SWITCH, byteArrayOf(if (on) 1 else 0))
@@ -82,8 +70,7 @@ object WftxFrame {
 
     fun pair(pid: Int, seq: Int) = encode(pid, seq, TAG_PAIR, byteArrayOf(PAIR_VALUE.toByte()))
 
-    fun cctPercent(kelvin: Int): Int =
-        ((kelvin.coerceIn(MIN_KELVIN, MAX_KELVIN) - MIN_KELVIN) * 100f / (MAX_KELVIN - MIN_KELVIN)).roundToInt()
+    fun cctPercent(kelvin: Int): Int = wftxCctPercent(kelvin)
 
     /** 字节 0..15 按大端拼成 UUID，与 LightLink 一致；Android 上空口会按小端写出（待抓包确认官方同样如此）。 */
     fun serviceUuid(frame: ByteArray): UUID = UUID(long(frame, 0), long(frame, 8))
@@ -95,10 +82,9 @@ object WftxFrame {
 
     fun serviceData(frame: ByteArray): ByteArray = frame.copyOfRange(18, FRAME_SIZE)
 
-    fun pidFromHex(text: String): Int? =
-        text.trim().takeIf { it.length == 6 }?.toIntOrNull(16)
+    fun pidFromHex(text: String): Int? = wftxPidFromHex(text)
 
-    fun pidToHex(pid: Int): String = "%06X".format(pid and 0xFFFFFF)
+    fun pidToHex(pid: Int): String = wftxPidToHex(pid)
 
     private fun long(b: ByteArray, from: Int): Long =
         (from until from + 8).fold(0L) { acc, i -> (acc shl 8) or (b[i].toLong() and 0xFF) }

@@ -6,3 +6,6 @@ description = "Byte-exact LightHub light-control frame encoders/decoders, shared
 publish = false
 
 [dependencies]
+
+[workspace]
+members = ["ffi"]

@@ -1,6 +1,24 @@
 package com.zerok.lighthub.driver.ltf
 
 import com.zerok.lighthub.core.model.EffectType
+import com.zerok.lighthub.driver.rust
+import com.zerok.lighthub.driver.toModel
+import com.zerok.lighthub.driver.toProtocol
+import com.zerok.lighthub.protocol.ffi.LtfSnapshot
+import com.zerok.lighthub.protocol.ffi.ltfBrightnessFrame
+import com.zerok.lighthub.protocol.ffi.ltfCheck
+import com.zerok.lighthub.protocol.ffi.ltfClose
+import com.zerok.lighthub.protocol.ffi.ltfDeviceSwitch
+import com.zerok.lighthub.protocol.ffi.ltfEffectFromModsub
+import com.zerok.lighthub.protocol.ffi.ltfEffectModsub
+import com.zerok.lighthub.protocol.ffi.ltfLight
+import com.zerok.lighthub.protocol.ffi.ltfMic
+import com.zerok.lighthub.protocol.ffi.ltfOpen
+import com.zerok.lighthub.protocol.ffi.ltfPalette
+import com.zerok.lighthub.protocol.ffi.ltfParse
+import com.zerok.lighthub.protocol.ffi.ltfRgbSwitch
+import com.zerok.lighthub.protocol.ffi.ltfSpeed
+import com.zerok.lighthub.protocol.ffi.ltfStateFrame
 import java.util.UUID
 
 /**
@@ -9,15 +27,16 @@ import java.util.UUID
  * GATT FFF0, write FFF3 (no response), notify FFF4. The lamp broadcasts a 10-byte state
  * frame periodically; the same frame (without header/checksum) is written to change
  * mode/kelvin/hue. Brightness from the CCT page uses the 6-byte LIGHT frame instead.
+ * Encoding lives in the Rust protocol core (protocol/src/ltf.rs).
  */
 object LtfFrame {
     val SERVICE_UUID: UUID = uuid(0xFFF0)
     val WRITE_UUID: UUID = uuid(0xFFF3)
     val NOTIFY_UUID: UUID = uuid(0xFFF4)
-
     val NAME_PREFIXES = listOf("LTF_MWRGB", "LYD_MWRGB")
 
     const val HEADER = 0xAA
+
     const val CMD_LIGHT = 1
     const val CMD_SPEED = 2
     const val CMD_FIXED_MODE = 3
@@ -40,19 +59,9 @@ object LtfFrame {
      * [1,2,3,6,10,11,7,8,9,12,13,14,4,15,5,16,...,24] onto Flash…Wave2, so
      * Flash=1, Flash2=2, TV=3, Strobe1=12, Strobe2=13, Strobe3=14.
      */
-    fun effectModsub(effect: EffectType): Int = when (effect) {
-        EffectType.FLASH -> 1
-        EffectType.FLASH_FAST -> 2
-        EffectType.TV_SCREEN -> 3
-        EffectType.STROBE_1 -> 12
-        EffectType.STROBE_2 -> 13
-        EffectType.STROBE_3 -> 14
-        // 影器特效不会传给 LTF 驱动，兜底避免枚举扩展后 when 不穷举。
-        else -> 1
-    }
+    fun effectModsub(effect: EffectType): Int = ltfEffectModsub(effect.toProtocol())
 
-    fun effectFromModsub(modsub: Int): EffectType? =
-        EffectType.LEGACY.firstOrNull { effectModsub(it) == modsub }
+    fun effectFromModsub(modsub: Int): EffectType? = ltfEffectFromModsub(modsub)?.toModel()
 
     data class Snapshot(
         val mode: Int,
@@ -67,38 +76,25 @@ object LtfFrame {
     )
 
     /** sum = (0xAA + cmd + len + data…) & 0xFF */
-    fun check(cmd: Int, vararg data: Int): Int {
-        var sum = HEADER + cmd + data.size
-        data.forEach { sum += it }
-        return sum and 0xFF
-    }
+    fun check(cmd: Int, vararg data: Int): Int = ltfCheck(cmd, data.toList())
 
     /** @param area 0 = all, 1/2 = zones; [brightness] 0..100 */
-    fun light(area: Int, brightness: Int): ByteArray {
-        require(area in 0..2) { "area must be 0..2" }
-        require(brightness in 0..100) { "brightness must be 0..100" }
-        return bytes(HEADER, CMD_LIGHT, 2, area, brightness, check(CMD_LIGHT, area, brightness))
-    }
+    fun light(area: Int, brightness: Int): ByteArray = rust { ltfLight(area, brightness) }
 
     /** RGB channel switch, the HSI page uses this instead of the state frame. */
-    fun rgbSwitch(area: Int, on: Int): ByteArray =
-        bytes(HEADER, CMD_RGB_SWITCH, 2, area, on, check(CMD_RGB_SWITCH, area, on))
+    fun rgbSwitch(area: Int, on: Int): ByteArray = ltfRgbSwitch(area, on)
 
-    fun deviceSwitch(area: Int, on: Int): ByteArray =
-        bytes(HEADER, CMD_DEVICE_SWITCH, 2, area, on, check(CMD_DEVICE_SWITCH, area, on))
+    fun deviceSwitch(area: Int, on: Int): ByteArray = ltfDeviceSwitch(area, on)
 
-    fun palette(area: Int, r: Int, g: Int, b: Int): ByteArray =
-        bytes(HEADER, CMD_PALETTE, 4, area, r, g, b, check(CMD_PALETTE, area, r, g, b))
+    fun palette(area: Int, r: Int, g: Int, b: Int): ByteArray = ltfPalette(area, r, g, b)
 
-    fun speed(area: Int, value: Int): ByteArray =
-        bytes(HEADER, CMD_SPEED, 2, area, value, check(CMD_SPEED, area, value))
+    fun speed(area: Int, value: Int): ByteArray = ltfSpeed(area, value)
 
-    fun mic(area: Int, value: Int): ByteArray =
-        bytes(HEADER, CMD_MIC, 2, area, value, check(CMD_MIC, area, value))
+    fun mic(area: Int, value: Int): ByteArray = ltfMic(area, value)
 
-    fun open(): ByteArray = bytes(HEADER, CMD_OPEN, 1, 0, check(CMD_OPEN, 0))
+    fun open(): ByteArray = ltfOpen()
 
-    fun close(): ByteArray = bytes(HEADER, CMD_CLOSE, 1, 0, check(CMD_CLOSE, 0))
+    fun close(): ByteArray = ltfClose()
 
     /** @param kelvin100 kelvin / 100 (25..99) */
     fun stateFrame(
@@ -111,22 +107,12 @@ object LtfFrame {
         flashmod: Int,
         tnum: Int,
         freq: Int,
-    ): ByteArray = bytes(
-        mode, modsub, brightness, kelvin100, hue and 0xFF, (hue shr 8) and 0xFF,
-        saturation, flashmod, tnum, freq,
+    ): ByteArray = ltfStateFrame(
+        LtfSnapshot(mode, modsub, brightness, kelvin100 * 100, hue, saturation, flashmod, tnum, freq),
+        mode,
     )
 
-    fun stateFrame(snapshot: Snapshot, mode: Int = snapshot.mode): ByteArray = stateFrame(
-        mode = mode,
-        modsub = snapshot.modsub,
-        brightness = snapshot.brightness,
-        kelvin100 = snapshot.kelvin / 100,
-        hue = snapshot.hue,
-        saturation = snapshot.saturation,
-        flashmod = snapshot.flashmod,
-        tnum = snapshot.tnum,
-        freq = snapshot.freq,
-    )
+    fun stateFrame(snapshot: Snapshot, mode: Int = snapshot.mode): ByteArray = ltfStateFrame(snapshot.toFfi(), mode)
 
     /**
      * 亮度控制帧。150W 灯接 60W 电源时，"开机 + P=0" 组合会触发电源保护重启：
@@ -136,36 +122,15 @@ object LtfFrame {
      * @param value 用户亮度 0..1000
      * @param activeMode 最近一次有效的开机模式
      */
-    fun brightnessFrame(snapshot: Snapshot, value: Int, activeMode: Int): ByteArray {
-        require(value in 0..1000) { "brightness must be 0..1000" }
-        if (value <= 0) {
-            return stateFrame(
-                snapshot.copy(brightness = snapshot.brightness.coerceAtLeast(1)),
-                mode = MODE_OFF,
-            )
-        }
-        val percent = ((value + 5) / 10).coerceIn(1, 100)
-        val mode = if (activeMode > 0) activeMode else MODE_CCT
-        return stateFrame(snapshot.copy(brightness = percent), mode = mode)
+    fun brightnessFrame(snapshot: Snapshot, value: Int, activeMode: Int): ByteArray =
+        rust { ltfBrightnessFrame(snapshot.toFfi(), value, activeMode) }
+
+    fun parse(bytes: ByteArray): Snapshot? = ltfParse(bytes)?.let {
+        Snapshot(it.mode, it.modsub, it.brightness, it.kelvin, it.hue, it.saturation, it.flashmod, it.tnum, it.freq)
     }
 
-    fun parse(bytes: ByteArray): Snapshot? {
-        if (bytes.size < 10) return null
-        return Snapshot(
-            mode = bytes[0].toInt() and 0xFF,
-            modsub = bytes[1].toInt() and 0xFF,
-            brightness = bytes[2].toInt() and 0xFF,
-            kelvin = (bytes[3].toInt() and 0xFF) * 100,
-            hue = (bytes[4].toInt() and 0xFF) or ((bytes[5].toInt() and 0xFF) shl 8),
-            saturation = bytes[6].toInt() and 0xFF,
-            flashmod = bytes[7].toInt() and 0xFF,
-            tnum = bytes[8].toInt() and 0xFF,
-            freq = bytes[9].toInt() and 0xFF,
-        )
-    }
+    private fun Snapshot.toFfi() = LtfSnapshot(mode, modsub, brightness, kelvin, hue, saturation, flashmod, tnum, freq)
 
     private fun uuid(short: Int): UUID =
         UUID.fromString(String.format("%08x-0000-1000-8000-00805f9b34fb", short))
-
-    private fun bytes(vararg values: Int): ByteArray = ByteArray(values.size) { values[it].toByte() }
 }

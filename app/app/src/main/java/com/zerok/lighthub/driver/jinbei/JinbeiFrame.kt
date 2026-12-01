@@ -1,5 +1,12 @@
 package com.zerok.lighthub.driver.jinbei
 
+import com.zerok.lighthub.protocol.ffi.jinbeiBrightness
+import com.zerok.lighthub.protocol.ffi.jinbeiCct
+import com.zerok.lighthub.protocol.ffi.jinbeiHsi
+import com.zerok.lighthub.protocol.ffi.jinbeiMode
+import com.zerok.lighthub.protocol.ffi.jinbeiPower
+import com.zerok.lighthub.protocol.ffi.jinbeiTint
+
 /**
  * 金贝 Jinbei LED 常亮灯（SIG Mesh，vendor opcode 0x005DCA）。
  *
@@ -13,6 +20,8 @@ package com.zerok.lighthub.driver.jinbei
  * | 0x13 | 绿品红 | `tint+10`（0..20） |
  * | 0x0D | 彩色 | `hue 高, hue 低, 饱和度` |
  * | 0x3D | 模式 | `0` 色温 / `1` 彩色 / `2` 特效 |
+ *
+ * 编码在 Rust 协议核心（protocol/src/jinbei.rs）。
  */
 object JinbeiFrame {
     const val SEND_OPCODE = 0x005DCA
@@ -22,25 +31,17 @@ object JinbeiFrame {
     const val MODE_CCT = 0
     const val MODE_HSI = 1
 
-    private fun packet(command: Int, vararg data: Int): ByteArray {
-        val bytes = mutableListOf(0x7E, command, data.size + 2)
-        bytes += data.toList()
-        bytes += 0x7E
-        return ByteArray(bytes.size) { bytes[it].toByte() }
-    }
-
-    fun power(on: Boolean): ByteArray = if (on) packet(0x01, 1) else packet(0x03, 1)
+    fun power(on: Boolean): ByteArray = jinbeiPower(on)
 
     /** @param percent 0..100 */
-    fun brightness(percent: Int): ByteArray = packet(0x0F, percent.coerceIn(0, 100))
+    fun brightness(percent: Int): ByteArray = jinbeiBrightness(percent)
 
-    fun cct(kelvin: Int): ByteArray = packet(0x0B, (kelvin.coerceIn(1000, 20000) / 100))
+    fun cct(kelvin: Int): ByteArray = jinbeiCct(kelvin)
 
     /** @param tint −10..10 */
-    fun tint(tint: Int): ByteArray = packet(0x13, (tint.coerceIn(-10, 10) + 10))
+    fun tint(tint: Int): ByteArray = jinbeiTint(tint)
 
-    fun hsi(hue: Int, saturation: Int): ByteArray =
-        packet(0x0D, (hue shr 8) and 0xFF, hue and 0xFF, saturation.coerceIn(0, 100))
+    fun hsi(hue: Int, saturation: Int): ByteArray = jinbeiHsi(hue, saturation)
 
-    fun mode(mode: Int): ByteArray = packet(0x3D, mode)
+    fun mode(mode: Int): ByteArray = jinbeiMode(mode)
 }

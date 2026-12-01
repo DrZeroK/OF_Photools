@@ -1,5 +1,7 @@
 package com.zerok.lighthub.driver.nanlink
 
+import com.zerok.lighthub.protocol.ffi.nanlinkEffectValues
+
 /** Standard wand presets in assets/002006.json, in the app's display order. */
 internal enum class NanlinkEffect(val label: String, code: Int, private val parameters: String) {
     HUE_LOOP("颜色循环", 0x04, "0000 0168 64 08 02 01 03E8 32 28 32"),
@@ -19,8 +21,6 @@ internal enum class NanlinkEffect(val label: String, code: Int, private val para
 
     fun values(percent: Int): ByteArray = values(percent, WandEffectSettings.defaults(this))
 
-    fun values(percent: Int, settings: WandEffectSettings): ByteArray {
-        val suffix = settings.encode()
-        return byteArrayOf((suffix.size + 5).toByte(), 0, percent.toByte(), 7, mode.toByte()) + suffix
-    }
+    /** Encoded in protocol/src/nanlink.rs. */
+    fun values(percent: Int, settings: WandEffectSettings): ByteArray = nanlinkEffectValues(toFfi(), percent, settings.toFfi())
 }

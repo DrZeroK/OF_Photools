@@ -1,5 +1,16 @@
 package com.zerok.lighthub.driver.ulanzi
 
+import com.zerok.lighthub.protocol.ffi.ulanziBrightness
+import com.zerok.lighthub.protocol.ffi.ulanziCct
+import com.zerok.lighthub.protocol.ffi.ulanziFrame
+import com.zerok.lighthub.protocol.ffi.ulanziHsi
+import com.zerok.lighthub.protocol.ffi.ulanziMode
+import com.zerok.lighthub.protocol.ffi.ulanziModeOf
+import com.zerok.lighthub.protocol.ffi.ulanziParseStatus
+import com.zerok.lighthub.protocol.ffi.ulanziPower
+import com.zerok.lighthub.protocol.ffi.ulanziQuery
+import com.zerok.lighthub.protocol.ffi.ulanziTint
+
 /**
  * 优篮子 Ulanzi（Creator 3.0.4）的蓝牙帧。
  *
@@ -13,6 +24,8 @@ package com.zerok.lighthub.driver.ulanzi
  * | A3 | 色温 | 大端 2 字节，K |
  * | A4 | 彩色 | hue 大端 2 字节 + 饱和度 |
  * | A5 | 绿品红 | `tint+10`（0..20） |
+ *
+ * 编解码在 Rust 协议核心（protocol/src/ulanzi.rs）。
  */
 object UlanziFrame {
     const val NAME_TOKEN = "ulanzi"
@@ -28,62 +41,39 @@ object UlanziFrame {
     const val POWER_ON = 0x00
     const val POWER_OFF = 0x01
 
-    fun frame(opcode: Int, vararg payload: Int): ByteArray {
-        val body = ByteArray(payload.size) { payload[it].toByte() }
-        val sum = body.sumOf { it.toInt() and 0xFF } and 0xFF
-        return byteArrayOf(0xFF.toByte(), opcode.toByte(), body.size.toByte()) +
-            body + byteArrayOf(sum.toByte(), 0xAA.toByte())
-    }
+    fun frame(opcode: Int, vararg payload: Int): ByteArray = ulanziFrame(opcode, payload.toList())
 
     /** 连上后先问一次状态：`FF A1 01 30 30 AA`。 */
-    fun query(): ByteArray = frame(SETTINGS, 0x30)
+    fun query(): ByteArray = ulanziQuery()
 
-    fun power(on: Boolean): ByteArray = frame(SETTINGS, if (on) POWER_ON else POWER_OFF)
+    fun power(on: Boolean): ByteArray = ulanziPower(on)
 
-    fun mode(mode: Int): ByteArray = frame(SETTINGS, mode)
+    fun mode(mode: Int): ByteArray = ulanziMode(mode)
 
     /** @param percent 0..100 */
-    fun brightness(percent: Int): ByteArray = frame(BRIGHTNESS, percent.coerceIn(0, 100))
+    fun brightness(percent: Int): ByteArray = ulanziBrightness(percent)
 
-    fun cct(kelvin: Int): ByteArray {
-        val k = kelvin.coerceIn(1000, 20000)
-        return frame(CCT, k shr 8, k and 0xFF)
-    }
+    fun cct(kelvin: Int): ByteArray = ulanziCct(kelvin)
 
-    fun hsi(hue: Int, saturation: Int): ByteArray {
-        val h = ((hue % 360) + 360) % 360
-        return frame(HSI, h shr 8, h and 0xFF, saturation.coerceIn(0, 100))
-    }
+    fun hsi(hue: Int, saturation: Int): ByteArray = ulanziHsi(hue, saturation)
 
     /** @param tint −10..10 */
-    fun tint(tint: Int): ByteArray = frame(TINT, (tint.coerceIn(-10, 10) + 10) and 0xFF)
+    fun tint(tint: Int): ByteArray = ulanziTint(tint)
 
     /** 状态回包（`FF B1 <总长 19> ...`），解析失败返回 null。 */
-    fun parseStatus(data: ByteArray): UlanziStatus? {
-        if (data.size < 19) return null
-        if (data[0] != 0xFF.toByte() || data[1] != 0xB1.toByte()) return null
-        if ((data[2].toInt() and 0xFF) != data.size) return null
-        val power = data[11].toInt()
-        if (power != 0 && power != 1) return null
-        fun u(i: Int) = data[i].toInt() and 0xFF
-        fun word(i: Int) = (u(i) shl 8) or u(i + 1)
-        val kelvin = word(4)
-        val hue = word(6)
-        val sat = u(8)
-        val rangeLow = word(12)
-        val rangeHigh = word(14)
-        return UlanziStatus(
-            power = power == 1,
-            brightness = u(3).takeIf { it <= 100 },
-            kelvin = kelvin.takeIf { it in 1000..20000 },
-            hue = hue.takeIf { it <= 360 }?.let { it % 360 },
-            saturation = sat.takeIf { it <= 100 },
-            effectCode = u(10),
-            supportsTint = u(16) == 1,
-            tint = if (u(16) == 1 && u(9) <= 20) u(9) - 10 else null,
-            minKelvin = rangeLow.takeIf { rangeLow in 1000..20000 && rangeLow <= rangeHigh },
-            maxKelvin = rangeHigh.takeIf { rangeHigh in 1000..20000 && rangeLow <= rangeHigh },
-            brightnessMax = u(18).takeIf { it in 1..100 },
+    fun parseStatus(data: ByteArray): UlanziStatus? = ulanziParseStatus(data)?.let {
+        UlanziStatus(
+            power = it.power,
+            brightness = it.brightness,
+            kelvin = it.kelvin,
+            hue = it.hue,
+            saturation = it.saturation,
+            effectCode = it.effectCode,
+            supportsTint = it.supportsTint,
+            tint = it.tint,
+            minKelvin = it.minKelvin,
+            maxKelvin = it.maxKelvin,
+            brightnessMax = it.brightnessMax,
         )
     }
 }
@@ -102,10 +92,5 @@ data class UlanziStatus(
     val brightnessMax: Int?,
 ) {
     /** 状态里的特效码 2/3 分别代表色温与彩色模式。 */
-    val mode: Int? get() = when (effectCode) {
-        UlanziFrame.MODE_CCT -> UlanziFrame.MODE_CCT
-        UlanziFrame.MODE_HSI -> UlanziFrame.MODE_HSI
-        in 4..46 -> 0x04
-        else -> null
-    }
+    val mode: Int? get() = ulanziModeOf(effectCode)
 }
