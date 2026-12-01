@@ -1,5 +1,10 @@
 package com.zerok.lighthub.ui.places
 
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.ChevronLeft
+import com.composables.icons.lucide.Images
+import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.X
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -24,11 +29,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBackIosNew
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -127,7 +127,7 @@ fun SpotEditorScreen(
                 colors = transparentTopBarColors(),
                 title = { Text(if (isNew) "标注点位" else "编辑点位") },
                 navigationIcon = {
-                    NavIconButton(Icons.Rounded.ArrowBackIosNew, "返回", ::cancel, Modifier.padding(start = 4.dp))
+                    NavIconButton(Lucide.ChevronLeft, "返回", ::cancel, Modifier.padding(start = 4.dp))
                 },
                 actions = {
                     TextButton(
@@ -328,7 +328,7 @@ fun SpotEditorScreen(
                                     },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                Icon(Icons.Rounded.Close, "删除图片", Modifier.size(13.dp), tint = Color.White)
+                                Icon(Lucide.X, "删除图片", Modifier.size(13.dp), tint = Color.White)
                             }
                         }
                     }
@@ -347,7 +347,7 @@ fun SpotEditorScreen(
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Icon(
-                                    if (importing) Icons.Rounded.PhotoLibrary else Icons.Rounded.Add,
+                                    if (importing) Lucide.Images else Lucide.Plus,
                                     "添加参考图",
                                     Modifier.size(22.dp),
                                     tint = Accent,

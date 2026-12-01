@@ -1,5 +1,29 @@
 package com.zerok.lighthub.ui
 
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.ArrowUpDown
+import com.composables.icons.lucide.Boxes
+import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.ChevronLeft
+import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.CopyPlus
+import com.composables.icons.lucide.EllipsisVertical
+import com.composables.icons.lucide.Gamepad2
+import com.composables.icons.lucide.LayoutGrid
+import com.composables.icons.lucide.LayoutList
+import com.composables.icons.lucide.Lightbulb
+import com.composables.icons.lucide.Link
+import com.composables.icons.lucide.MapPin
+import com.composables.icons.lucide.Nfc
+import com.composables.icons.lucide.Pencil
+import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.RefreshCw
+import com.composables.icons.lucide.SlidersHorizontal
+import com.composables.icons.lucide.Sparkles
+import com.composables.icons.lucide.Trash2
+import com.composables.icons.lucide.Unlink
+import com.composables.icons.lucide.User
+import com.composables.icons.lucide.Zap
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.verticalScroll
@@ -26,8 +50,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Place
 import com.zerok.lighthub.R
 import com.zerok.lighthub.ui.theme.AppearanceMode
 import com.zerok.lighthub.ui.theme.LocalDarkAppearance
@@ -36,15 +58,6 @@ import com.zerok.lighthub.ui.theme.Fill1
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.material.icons.automirrored.rounded.ViewList
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.GridView
-import androidx.compose.material.icons.rounded.Link
-import androidx.compose.material.icons.rounded.LinkOff
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.SwapVert
-import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.runtime.key
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.font.FontWeight
@@ -58,25 +71,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.GroupAdd
-import androidx.compose.material.icons.filled.Nfc
-import androidx.compose.material.icons.filled.SettingsRemote
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.ArrowBackIosNew
-import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Lightbulb
-import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
@@ -100,6 +98,36 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import com.zerok.lighthub.ui.theme.PushHost
+import com.zerok.lighthub.ui.theme.iosBouncy
+import com.zerok.lighthub.ui.theme.iosSpring
+import com.zerok.lighthub.ui.theme.siblingTransition
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -220,6 +248,15 @@ private fun LightDriver.snapshot(): DeviceAction {
     )
 }
 
+/** Navigation depth, so going from 产品型号 back to 品牌 plays as a pop, not a push. */
+private val Overlay?.depth: Int
+    get() = when (this) {
+        null -> 0
+        is Overlay.AddProduct -> 2
+        is Overlay.AddBrand -> 3
+        else -> 1
+    }
+
 private data class BrandOption(val label: String, val brand: Brand, val hint: String)
 
 private val BRAND_OPTIONS = listOf(
@@ -272,580 +309,614 @@ fun HomeScreen(
         }
     }
 
-    val current = overlay
-    if (current != null) {
-        val back = { overlay = null }
-        // Fallback for overlays without OverlayScaffold (spot editor); OverlayScaffold's own handler wins.
-        BackHandler(onBack = back)
-        when (current) {
-            Overlay.NewGroup -> NewGroupScreen(
-                drivers = drivers,
-                onBack = back,
-                onSave = { name, ids ->
-                    home.addGroup(DeviceGroup(name = name, deviceIds = ids))
-                    overlay = null
-                },
-            )
-
-            is Overlay.EditScene -> NewSceneScreen(
-                drivers = drivers,
-                groups = groups,
-                initial = current.scene,
-                onBack = back,
-                onSave = { name, ids ->
-                    // Kept devices keep their captured settings; newly added ones capture what they show now.
-                    val kept = current.scene?.actions.orEmpty().filter { it.deviceId in ids }
-                    val added = drivers.filter { d -> d.device.id in ids && kept.none { it.deviceId == d.device.id } }
-                    val actions = kept + added.map { it.snapshot() }
-                    if (current.scene == null) {
-                        home.addScene(Scene(name = name, actions = actions))
-                    } else {
-                        home.updateScene(current.scene.copy(name = name, actions = actions))
-                    }
-                    overlay = null
-                },
-            )
-
-            is Overlay.EditShortcut -> NewShortcutScreen(
-                drivers = current.sceneId?.let { id -> sceneDrivers(scenes.firstOrNull { it.id == id }, drivers) } ?: drivers,
-                initial = current.shortcut,
-                onBack = back,
-                onSave = { name, actions ->
-                    if (current.shortcut == null) {
-                        home.addShortcut(Shortcut(name = name, actions = actions, sceneId = current.sceneId))
-                    } else {
-                        home.updateShortcut(current.shortcut.copy(name = name, actions = actions))
-                    }
-                    overlay = null
-                },
-            )
-
-            is Overlay.EditSpot -> SpotEditorScreen(
-                spot = current.draft,
-                places = places,
-                scenes = scenes,
-                isNew = current.isNew,
-                onBack = back,
-                onSave = { spot ->
-                    places.upsert(spot)
-                    // 回来时直接选中刚存下的点位，省得在地图上再找一遍
-                    PlaceMapSession.selectedId = spot.id
-                    overlay = null
-                    message = if (current.isNew) "已标注 ${spot.name}" else "已更新 ${spot.name}"
-                },
-            )
-
-            Overlay.ManageDevices -> ManageDevicesScreen(
-                drivers = drivers,
-                onBack = back,
-                onRemove = { device ->
-                    onRemoveDevice(device)
-                    message = "已删除 ${device.name}"
-                },
-            )
-
-            Overlay.AddDevice -> BrandPickerScreen(
-                onBack = back,
-                onPick = { option ->
-                    // LTF 必须进「选择产品型号」页：MODE2 的 CH/Gr 入口挂在那里。
-                    overlay = if (option.brand == Brand.LTF || ProductCatalog.of(option.brand).size > 1) {
-                        Overlay.AddProduct(option)
-                    } else {
-                        Overlay.AddBrand(option, ProductCatalog.single(option.brand))
-                    }
-                },
-            )
-
-            is Overlay.AddProduct -> ProductPickerScreen(
-                option = current.option,
-                existing = drivers.map { it.device },
-                onBack = { overlay = Overlay.AddDevice },
-                onPick = { product -> overlay = Overlay.AddBrand(current.option, product) },
-                onAddMode2 = { addr ->
-                    onAddDevice(
-                        LightDevice(
-                            id = "custom:ltf:mode2:${addr.label}",
-                            name = "轻装时代 ${addr.label}",
-                            brand = Brand.LTF,
-                            address = "",
-                            lydAddress = addr,
-                            // MODE2 帧支持 CCT / HSI / 特效三种模式，色温 2500–9900K。
-                            capabilities = setOf(
-                                Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS,
-                            ),
-                            minKelvin = LydFrame.MIN_KELVIN,
-                            maxKelvin = LydFrame.MAX_KELVIN,
-                        ),
-                    )
-                    message = "已添加 轻装时代 ${addr.label}"
-                    overlay = null
-                },
-            )
-
-            is Overlay.AddBrand -> when (current.option.brand) {
-                Brand.LTF, Brand.SJTY, Brand.ULANZI, Brand.YONGNUO, Brand.ZHIYUN -> ScanAddScreen(
-                    option = current.option,
-                    product = current.product,
-                    existing = drivers.map { it.device },
-                    onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已添加 ${device.name}"
-                        overlay = null
-                    },
-                )
-
-                Brand.GCSYNC -> AddGcsyncScreen(
-                    product = current.product,
-                    existing = drivers.map { it.device },
-                    onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已添加 ${device.name}"
-                        overlay = null
-                    },
-                )
-
-                Brand.NANLINK -> NanlinkProvisionScreen(
-                    product = current.product,
+    // iOS push / pop between the home page and its sub-pages.
+    PushHost(
+        target = overlay,
+        isForward = { from, to -> to.depth >= from.depth },
+        label = "overlay",
+    ) { current ->
+        if (current != null) {
+            val back = { overlay = null }
+            // Fallback for overlays without OverlayScaffold (spot editor); OverlayScaffold's own handler wins.
+            BackHandler(onBack = back)
+            when (current) {
+                Overlay.NewGroup -> NewGroupScreen(
                     drivers = drivers,
-                    onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已配网并添加 ${device.name}"
+                    onBack = back,
+                    onSave = { name, ids ->
+                        home.addGroup(DeviceGroup(name = name, deviceIds = ids))
                         overlay = null
                     },
                 )
 
-                Brand.GODOX -> VendorProvisionScreen(
-                    label = "神牛（配网到 元火摄影箱）",
-                    profile = NordicMeshStack.VendorProfile.GODOX,
-                    brand = Brand.GODOX,
-                    namePrefix = "神牛",
-                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
-                    onBack = { overlay = Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已配网并添加 ${device.name}"
+                is Overlay.EditScene -> NewSceneScreen(
+                    drivers = drivers,
+                    groups = groups,
+                    initial = current.scene,
+                    onBack = back,
+                    onSave = { name, ids ->
+                        // Kept devices keep their captured settings; newly added ones capture what they show now.
+                        val kept = current.scene?.actions.orEmpty().filter { it.deviceId in ids }
+                        val added = drivers.filter { d -> d.device.id in ids && kept.none { it.deviceId == d.device.id } }
+                        val actions = kept + added.map { it.snapshot() }
+                        if (current.scene == null) {
+                            home.addScene(Scene(name = name, actions = actions))
+                        } else {
+                            home.updateScene(current.scene.copy(name = name, actions = actions))
+                        }
                         overlay = null
                     },
                 )
 
-                Brand.AMARAN -> VendorProvisionScreen(
-                    label = "amaran（配网到 元火摄影箱）",
-                    profile = NordicMeshStack.VendorProfile.AMARAN,
-                    brand = Brand.AMARAN,
-                    namePrefix = "amaran",
-                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
-                    onBack = { overlay = Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已配网并添加 ${device.name}"
+                is Overlay.EditShortcut -> NewShortcutScreen(
+                    drivers = current.sceneId?.let { id -> sceneDrivers(scenes.firstOrNull { it.id == id }, drivers) } ?: drivers,
+                    initial = current.shortcut,
+                    onBack = back,
+                    onSave = { name, actions ->
+                        if (current.shortcut == null) {
+                            home.addShortcut(Shortcut(name = name, actions = actions, sceneId = current.sceneId))
+                        } else {
+                            home.updateShortcut(current.shortcut.copy(name = name, actions = actions))
+                        }
                         overlay = null
                     },
                 )
 
-                Brand.LUMIN -> VendorProvisionScreen(
-                    label = "印迹（配网到 元火摄影箱）",
-                    profile = NordicMeshStack.VendorProfile.LUMIN,
-                    brand = Brand.LUMIN,
-                    namePrefix = "印迹",
-                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
-                    onBack = { overlay = Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已配网并添加 ${device.name}"
-                        overlay = null
-                    },
-                )
-
-                Brand.JINBEI -> VendorProvisionScreen(
-                    label = "金贝（配网到 元火摄影箱）",
-                    profile = NordicMeshStack.VendorProfile.JINBEI,
-                    brand = Brand.JINBEI,
-                    namePrefix = "金贝",
-                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
-                    onBack = { overlay = Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已配网并添加 ${device.name}"
-                        overlay = null
-                    },
-                )
-
-                Brand.VILTROX -> VendorProvisionScreen(
-                    label = "唯卓仕（配网到 元火摄影箱）",
-                    profile = NordicMeshStack.VendorProfile.VILTROX,
-                    brand = Brand.VILTROX,
-                    namePrefix = "唯卓仕",
-                    capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
-                    onBack = { overlay = Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已配网并添加 ${device.name}"
-                        overlay = null
-                    },
-                )
-
-                Brand.ELFIN -> AddElfinScreen(
-                    existing = drivers.map { it.device },
-                    onBack = { overlay = Overlay.AddDevice },
-                    onAdd = { device ->
-                        onAddDevice(device)
-                        message = "已添加 ${device.name}"
-                        overlay = null
-                    },
-                )
-
-                else -> MeshAddInfoScreen(
-                    option = current.option,
-                    onBack = { overlay = Overlay.AddDevice },
-                )
-            }
-        }
-        return
-    }
-
-    val context = LocalContext.current
-    val prefs = remember(context) { context.getSharedPreferences("home_ui", android.content.Context.MODE_PRIVATE) }
-    var sort by remember { mutableStateOf(DeviceSort.entries.getOrElse(prefs.getInt("sort", 0)) { DeviceSort.ADDED }) }
-    var grid by remember { mutableStateOf(prefs.getBoolean("grid", false)) }
-    var sortOpen by remember { mutableStateOf(false) }
-    // Current name + what to do with the new one; shared by devices, scenes and shortcuts.
-    var renaming by remember { mutableStateOf<Pair<String, (String) -> Unit>?>(null) }
-    var deleting by remember { mutableStateOf<LightDevice?>(null) }
-    val applyActions: (List<DeviceAction>) -> Unit = { actions -> scope.launch { home.apply(actions, drivers) } }
-    // Back walks to 灯光控制 › 设备 first; from there the activity sends the app to the background.
-    BackHandler(enabled = section != 0 || tab != 0) { if (section != 0) section = 0 else tab = 0 }
-
-    val openScene = scenes.firstOrNull { it.id == SceneSession.sceneId }?.takeIf { section == 0 }
-    // 0 设备, 1 场景, 2 快捷操作, 4 我的; the scene page shows only 设备 / 快捷操作.
-    val page = if (openScene != null) (if (SceneSession.tab == 0) 0 else 2) else if (section == 0) tab else section + 2
-    BackHandler(enabled = openScene != null) { SceneSession.sceneId = null }
-    val shownDrivers = remember(openScene, drivers) { if (openScene == null) drivers else sceneDrivers(openScene, drivers) }
-    val shownShortcuts = remember(openScene, shortcuts) { shortcuts.filter { it.sceneId == openScene?.id } }
-    val useCustomOrder = {
-        if (sort != DeviceSort.ADDED) {
-            sort = DeviceSort.ADDED
-            prefs.edit().putInt("sort", sort.ordinal).apply()
-        }
-    }
-    val applyScene: (Scene) -> Unit = { scene ->
-        scope.launch {
-            val applied = home.apply(scene.actions, drivers)
-            message = "已应用场景：${scene.name}（$applied 台）"
-        }
-    }
-    val deleteScene: (Scene) -> Unit = { scene ->
-        home.removeScene(scene.id)
-        places.clearSceneRef(scene.id)
-        message = "已删除场景 ${scene.name}"
-    }
-
-    val background = if (section == 0) Modifier.homeBackground(LocalDarkAppearance.current) else Modifier
-    Column(Modifier.fillMaxSize().then(background).statusBarsPadding()) {
-        // The bottom bar owns the navigation-bar inset; screens below must not pad for it again.
-        Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
-            if (placesOpened) {
-                PlacesScreen(
+                is Overlay.EditSpot -> SpotEditorScreen(
+                    spot = current.draft,
                     places = places,
                     scenes = scenes,
-                    active = section == 1,
-                    onNewSpot = { draft -> overlay = Overlay.EditSpot(draft, isNew = true) },
-                    onEditSpot = { spot -> overlay = Overlay.EditSpot(spot, isNew = false) },
-                    onApplyScene = { scene ->
-                        scope.launch {
-                            val applied = home.apply(scene.actions, drivers)
-                            message = "已按点位布光：${scene.name}（$applied 台）"
+                    isNew = current.isNew,
+                    onBack = back,
+                    onSave = { spot ->
+                        places.upsert(spot)
+                        // 回来时直接选中刚存下的点位，省得在地图上再找一遍
+                        PlaceMapSession.selectedId = spot.id
+                        overlay = null
+                        message = if (current.isNew) "已标注 ${spot.name}" else "已更新 ${spot.name}"
+                    },
+                )
+
+                Overlay.ManageDevices -> ManageDevicesScreen(
+                    drivers = drivers,
+                    onBack = back,
+                    onRemove = { device ->
+                        onRemoveDevice(device)
+                        message = "已删除 ${device.name}"
+                    },
+                )
+
+                Overlay.AddDevice -> BrandPickerScreen(
+                    onBack = back,
+                    onPick = { option ->
+                        // LTF 必须进「选择产品型号」页：MODE2 的 CH/Gr 入口挂在那里。
+                        overlay = if (option.brand == Brand.LTF || ProductCatalog.of(option.brand).size > 1) {
+                            Overlay.AddProduct(option)
+                        } else {
+                            Overlay.AddBrand(option, ProductCatalog.single(option.brand))
                         }
                     },
                 )
+
+                is Overlay.AddProduct -> ProductPickerScreen(
+                    option = current.option,
+                    existing = drivers.map { it.device },
+                    onBack = { overlay = Overlay.AddDevice },
+                    onPick = { product -> overlay = Overlay.AddBrand(current.option, product) },
+                    onAddMode2 = { addr ->
+                        onAddDevice(
+                            LightDevice(
+                                id = "custom:ltf:mode2:${addr.label}",
+                                name = "轻装时代 ${addr.label}",
+                                brand = Brand.LTF,
+                                address = "",
+                                lydAddress = addr,
+                                // MODE2 帧支持 CCT / HSI / 特效三种模式，色温 2500–9900K。
+                                capabilities = setOf(
+                                    Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS,
+                                ),
+                                minKelvin = LydFrame.MIN_KELVIN,
+                                maxKelvin = LydFrame.MAX_KELVIN,
+                            ),
+                        )
+                        message = "已添加 轻装时代 ${addr.label}"
+                        overlay = null
+                    },
+                )
+
+                is Overlay.AddBrand -> when (current.option.brand) {
+                    Brand.LTF, Brand.SJTY, Brand.ULANZI, Brand.YONGNUO, Brand.ZHIYUN -> ScanAddScreen(
+                        option = current.option,
+                        product = current.product,
+                        existing = drivers.map { it.device },
+                        onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.GCSYNC -> AddGcsyncScreen(
+                        product = current.product,
+                        existing = drivers.map { it.device },
+                        onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.NANLINK -> NanlinkProvisionScreen(
+                        product = current.product,
+                        drivers = drivers,
+                        onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已配网并添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.GODOX -> VendorProvisionScreen(
+                        label = "神牛（配网到 元火摄影箱）",
+                        profile = NordicMeshStack.VendorProfile.GODOX,
+                        brand = Brand.GODOX,
+                        namePrefix = "神牛",
+                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
+                        onBack = { overlay = Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已配网并添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.AMARAN -> VendorProvisionScreen(
+                        label = "amaran（配网到 元火摄影箱）",
+                        profile = NordicMeshStack.VendorProfile.AMARAN,
+                        brand = Brand.AMARAN,
+                        namePrefix = "amaran",
+                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                        onBack = { overlay = Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已配网并添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.LUMIN -> VendorProvisionScreen(
+                        label = "印迹（配网到 元火摄影箱）",
+                        profile = NordicMeshStack.VendorProfile.LUMIN,
+                        brand = Brand.LUMIN,
+                        namePrefix = "印迹",
+                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                        onBack = { overlay = Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已配网并添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.JINBEI -> VendorProvisionScreen(
+                        label = "金贝（配网到 元火摄影箱）",
+                        profile = NordicMeshStack.VendorProfile.JINBEI,
+                        brand = Brand.JINBEI,
+                        namePrefix = "金贝",
+                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                        onBack = { overlay = Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已配网并添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.VILTROX -> VendorProvisionScreen(
+                        label = "唯卓仕（配网到 元火摄影箱）",
+                        profile = NordicMeshStack.VendorProfile.VILTROX,
+                        brand = Brand.VILTROX,
+                        namePrefix = "唯卓仕",
+                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
+                        onBack = { overlay = Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已配网并添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    Brand.ELFIN -> AddElfinScreen(
+                        existing = drivers.map { it.device },
+                        onBack = { overlay = Overlay.AddDevice },
+                        onAdd = { device ->
+                            onAddDevice(device)
+                            message = "已添加 ${device.name}"
+                            overlay = null
+                        },
+                    )
+
+                    else -> MeshAddInfoScreen(
+                        option = current.option,
+                        onBack = { overlay = Overlay.AddDevice },
+                    )
+                }
             }
-            if (section != 1) {
-                Column(Modifier.fillMaxSize()) {
-                    if (openScene != null) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            NavIconButton(Icons.Rounded.ArrowBackIosNew, "返回", { SceneSession.sceneId = null })
-                            Text(
-                                openScene.name,
-                                style = MaterialTheme.typography.headlineSmall.copy(fontSize = 32.sp, lineHeight = 40.sp),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
-                            )
-                            CardMenu { close ->
-                                DropdownMenuItem(
-                                    text = { Text("应用场景") },
-                                    leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null) },
-                                    onClick = { close(); applyScene(openScene) },
+            return@PushHost
+        }
+
+        val context = LocalContext.current
+        val prefs = remember(context) { context.getSharedPreferences("home_ui", android.content.Context.MODE_PRIVATE) }
+        var sort by remember { mutableStateOf(DeviceSort.entries.getOrElse(prefs.getInt("sort", 0)) { DeviceSort.ADDED }) }
+        var grid by remember { mutableStateOf(prefs.getBoolean("grid", false)) }
+        var sortOpen by remember { mutableStateOf(false) }
+        // Current name + what to do with the new one; shared by devices, scenes and shortcuts.
+        var renaming by remember { mutableStateOf<Pair<String, (String) -> Unit>?>(null) }
+        var deleting by remember { mutableStateOf<LightDevice?>(null) }
+        val applyActions: (List<DeviceAction>) -> Unit = { actions -> scope.launch { home.apply(actions, drivers) } }
+        // Back walks to 灯光控制 › 设备 first; from there the activity sends the app to the background.
+        BackHandler(enabled = section != 0 || tab != 0) { if (section != 0) section = 0 else tab = 0 }
+
+        val openScene = scenes.firstOrNull { it.id == SceneSession.sceneId }?.takeIf { section == 0 }
+        BackHandler(enabled = openScene != null) { SceneSession.sceneId = null }
+        val useCustomOrder = {
+            if (sort != DeviceSort.ADDED) {
+                sort = DeviceSort.ADDED
+                prefs.edit().putInt("sort", sort.ordinal).apply()
+            }
+        }
+        val applyScene: (Scene) -> Unit = { scene ->
+            scope.launch {
+                val applied = home.apply(scene.actions, drivers)
+                message = "已应用场景：${scene.name}（$applied 台）"
+            }
+        }
+        val deleteScene: (Scene) -> Unit = { scene ->
+            home.removeScene(scene.id)
+            places.clearSceneRef(scene.id)
+            message = "已删除场景 ${scene.name}"
+        }
+
+        val dark = LocalDarkAppearance.current
+        // Measured tab-bar height: the places map lives under every page and must end where the bar starts.
+        var barHeight by remember { mutableStateOf(0.dp) }
+        val density = LocalDensity.current
+        Box(Modifier.fillMaxSize()) {
+        if (placesOpened) {
+            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
+                    PlacesScreen(
+                        places = places,
+                        scenes = scenes,
+                        active = section == 1,
+                        onNewSpot = { draft -> overlay = Overlay.EditSpot(draft, isNew = true) },
+                        onEditSpot = { spot -> overlay = Overlay.EditSpot(spot, isNew = false) },
+                        onApplyScene = { scene ->
+                            scope.launch {
+                                val applied = home.apply(scene.actions, drivers)
+                                message = "已按点位布光：${scene.name}（$applied 台）"
+                            }
+                        },
+                    )
+                }
+                Spacer(Modifier.height(barHeight))
+            }
+        }
+        // iOS push into a scene: like hidesBottomBarWhenPushed, the scene page covers the tab bar too.
+        PushHost(
+            target = openScene?.id,
+            isForward = { _, to -> to != null },
+            label = "scene",
+        ) { sceneId ->
+                    // Re-derived from the animated state so the outgoing page keeps showing what it showed.
+                    @Suppress("NAME_SHADOWING")
+                    val openScene = scenes.firstOrNull { it.id == sceneId }
+                    // 0 设备, 1 场景, 2 快捷操作, 4 我的; the scene page shows only 设备 / 快捷操作.
+                    val page = if (openScene != null) (if (SceneSession.tab == 0) 0 else 2) else if (section == 0) tab else section + 2
+                    val shownDrivers = remember(openScene, drivers) { if (openScene == null) drivers else sceneDrivers(openScene, drivers) }
+                    val shownShortcuts = remember(openScene, shortcuts) { shortcuts.filter { it.sceneId == openScene?.id } }
+                    val pageBackground = if (section == 0 || openScene != null) Modifier.homeBackground(dark) else Modifier
+                    Column(Modifier.fillMaxSize().then(pageBackground).statusBarsPadding()) {
+                    // The bottom bar owns the navigation-bar inset; screens below must not pad for it again.
+                    Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
+                    if (section != 1 || openScene != null) {
+                    Column(Modifier.fillMaxSize()) {
+                        if (openScene != null) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                NavIconButton(Lucide.ChevronLeft, "返回", { SceneSession.sceneId = null })
+                                Text(
+                                    openScene.name,
+                                    style = MaterialTheme.typography.headlineSmall.copy(fontSize = 32.sp, lineHeight = 40.sp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("保存当前灯光到场景") },
-                                    leadingIcon = { Icon(Icons.Rounded.Check, null) },
-                                    onClick = {
-                                        close()
-                                        val now = openScene.actions.map { a ->
-                                            drivers.firstOrNull { it.device.id == a.deviceId }?.snapshot() ?: a
+                                CardMenu { close ->
+                                    DropdownMenuItem(
+                                        text = { Text("应用场景") },
+                                        leadingIcon = { Icon(Lucide.Sparkles, null) },
+                                        onClick = { close(); applyScene(openScene) },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("保存当前灯光到场景") },
+                                        leadingIcon = { Icon(Lucide.Check, null) },
+                                        onClick = {
+                                            close()
+                                            val now = openScene.actions.map { a ->
+                                                drivers.firstOrNull { it.device.id == a.deviceId }?.snapshot() ?: a
+                                            }
+                                            home.updateScene(openScene.copy(actions = now))
+                                            message = "已保存 ${openScene.name} 的当前灯光"
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("重命名") },
+                                        leadingIcon = { Icon(Lucide.Pencil, null) },
+                                        onClick = {
+                                            close()
+                                            renaming = openScene.name to { n -> home.updateScene(openScene.copy(name = n)) }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        if (section == 0) {
+                            if (openScene == null) {
+                                Text(
+                                    "元火摄影箱",
+                                    style = MaterialTheme.typography.headlineSmall.copy(fontSize = 32.sp, lineHeight = 40.sp),
+                                    modifier = Modifier.padding(start = HomeGutter, end = HomeGutter, top = 16.dp, bottom = 8.dp),
+                                )
+                            }
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = HomeGutter, end = 12.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (openScene != null) {
+                                    TopTabs(
+                                        listOf(TITLE_DEVICES, TITLE_SHORTCUTS),
+                                        SceneSession.tab,
+                                        { SceneSession.tab = it },
+                                        Modifier.weight(1f),
+                                    )
+                                } else {
+                                    TopTabs(
+                                        listOf(TITLE_DEVICES, TITLE_SCENES, TITLE_SHORTCUTS),
+                                        tab,
+                                        { tab = it },
+                                        Modifier.weight(1f),
+                                    )
+                                }
+                                if (page == 0) {
+                                    Box {
+                                        NavIconButton(Lucide.ArrowUpDown, "排序", { sortOpen = true }, size = 48.dp, tint = MaterialTheme.colorScheme.onSurface)
+                                        DropdownMenu(
+                                            expanded = sortOpen,
+                                            onDismissRequest = { sortOpen = false },
+                                            shape = RoundedCornerShape(14.dp),
+                                            containerColor = Fill2,
+                                        ) {
+                                            DeviceSort.entries.forEach { option ->
+                                                DropdownMenuItem(
+                                                    text = { Text(option.label) },
+                                                    trailingIcon = { if (option == sort) Icon(Lucide.Check, null, tint = Accent) },
+                                                    onClick = {
+                                                        sort = option
+                                                        prefs.edit().putInt("sort", option.ordinal).apply()
+                                                        sortOpen = false
+                                                    },
+                                                )
+                                            }
                                         }
-                                        home.updateScene(openScene.copy(actions = now))
-                                        message = "已保存 ${openScene.name} 的当前灯光"
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("重命名") },
-                                    leadingIcon = { Icon(Icons.Rounded.Edit, null) },
-                                    onClick = {
-                                        close()
-                                        renaming = openScene.name to { n -> home.updateScene(openScene.copy(name = n)) }
-                                    },
-                                )
-                            }
-                        }
-                    }
-                    if (section == 0) {
-                        if (openScene == null) {
-                            Text(
-                                "元火摄影箱",
-                                style = MaterialTheme.typography.headlineSmall.copy(fontSize = 32.sp, lineHeight = 40.sp),
-                                modifier = Modifier.padding(start = HomeGutter, end = HomeGutter, top = 16.dp, bottom = 8.dp),
-                            )
-                        }
-                        Row(
-                            Modifier.fillMaxWidth().padding(start = HomeGutter, end = 12.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (openScene != null) {
-                                TopTabs(
-                                    listOf(TITLE_DEVICES, TITLE_SHORTCUTS),
-                                    SceneSession.tab,
-                                    { SceneSession.tab = it },
-                                    Modifier.weight(1f),
-                                )
-                            } else {
-                                TopTabs(
-                                    listOf(TITLE_DEVICES, TITLE_SCENES, TITLE_SHORTCUTS),
-                                    tab,
-                                    { tab = it },
-                                    Modifier.weight(1f),
-                                )
-                            }
-                            if (page == 0) {
+                                    }
+                                    NavIconButton(
+                                        if (grid) Lucide.LayoutGrid else Lucide.LayoutList,
+                                        if (grid) "切换为列表" else "切换为方块",
+                                        {
+                                            grid = !grid
+                                            prefs.edit().putBoolean("grid", grid).apply()
+                                        },
+                                        size = 48.dp,
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
                                 Box {
-                                    NavIconButton(Icons.Rounded.SwapVert, "排序", { sortOpen = true }, size = 48.dp, tint = MaterialTheme.colorScheme.onSurface)
+                                    Box(
+                                        Modifier
+                                            .size(48.dp)
+                                            .pressable {
+                                                when {
+                                                    openScene != null && page == 0 -> overlay = Overlay.EditScene(openScene)
+                                                    page == 0 -> menuOpen = true
+                                                    page == 1 -> overlay = Overlay.EditScene(null)
+                                                    else -> overlay = Overlay.EditShortcut(null, openScene?.id)
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Box(Modifier.size(38.dp).background(Accent, CircleShape), contentAlignment = Alignment.Center) {
+                                            Icon(Lucide.Plus, "添加", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onPrimary)
+                                        }
+                                    }
                                     DropdownMenu(
-                                        expanded = sortOpen,
-                                        onDismissRequest = { sortOpen = false },
+                                        expanded = menuOpen,
+                                        onDismissRequest = { menuOpen = false },
                                         shape = RoundedCornerShape(14.dp),
                                         containerColor = Fill2,
                                     ) {
-                                        DeviceSort.entries.forEach { option ->
-                                            DropdownMenuItem(
-                                                text = { Text(option.label) },
-                                                trailingIcon = { if (option == sort) Icon(Icons.Rounded.Check, null, tint = Accent) },
-                                                onClick = {
-                                                    sort = option
-                                                    prefs.edit().putInt("sort", option.ordinal).apply()
-                                                    sortOpen = false
-                                                },
-                                            )
-                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("添加新设备") },
+                                            leadingIcon = { Icon(Lucide.Plus, null) },
+                                            onClick = { menuOpen = false; overlay = Overlay.AddDevice },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("新增控制器") },
+                                            leadingIcon = { Icon(Lucide.Gamepad2, null) },
+                                            onClick = { menuOpen = false; message = "控制器导入暂未实现" },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("设备管理") },
+                                            leadingIcon = { Icon(Lucide.Trash2, null) },
+                                            onClick = { menuOpen = false; overlay = Overlay.ManageDevices },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("NFC 添加设备") },
+                                            leadingIcon = { Icon(Lucide.Nfc, null) },
+                                            onClick = { menuOpen = false; message = "NFC 配对暂未实现" },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("创建群组") },
+                                            leadingIcon = { Icon(Lucide.CopyPlus, null) },
+                                            onClick = { menuOpen = false; overlay = Overlay.NewGroup },
+                                        )
                                     }
                                 }
-                                NavIconButton(
-                                    if (grid) Icons.Rounded.GridView else Icons.AutoMirrored.Rounded.ViewList,
-                                    if (grid) "切换为列表" else "切换为方块",
-                                    {
-                                        grid = !grid
-                                        prefs.edit().putBoolean("grid", grid).apply()
+                            }
+                        }
+                        AnimatedContent(
+                            targetState = page,
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            transitionSpec = {
+                                if (initialState <= 2 && targetState <= 2) {
+                                    siblingTransition<Int> { from, to -> to > from }.invoke(this)
+                                } else {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                }
+                            },
+                            label = "tab",
+                        ) { page ->
+                            when (page) {
+                                0 -> DevicesTab(
+                                    drivers = shownDrivers,
+                                    groups = if (openScene == null) groups else emptyList(),
+                                    grid = grid,
+                                    sort = sort,
+                                    empty = if (openScene == null) "还没有设备，点右上角 + 添加" else "场景里还没有设备，点右上角 + 选择",
+                                    onOpen = onOpen,
+                                    applyActions = applyActions,
+                                    onRename = { device -> renaming = device.name to { n -> onRenameDevice(device, n) } },
+                                    onDelete = { deleting = it },
+                                    onDeleteGroup = { group ->
+                                        home.removeGroup(group.id)
+                                        message = "已删除群组 ${group.name}"
                                     },
-                                    size = 48.dp,
-                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    onReorderDevices = { ids ->
+                                        useCustomOrder()
+                                        if (openScene == null) {
+                                            onReorderDevices(ids)
+                                        } else {
+                                            home.updateScene(openScene.copy(actions = openScene.actions.reorderedBy(ids) { it.deviceId }))
+                                        }
+                                    },
+                                    onReorderGroups = { ids -> useCustomOrder(); home.reorderGroups(ids) },
                                 )
-                            }
-                            Box {
-                                Box(
-                                    Modifier
-                                        .size(48.dp)
-                                        .pressable {
-                                            when {
-                                                openScene != null && page == 0 -> overlay = Overlay.EditScene(openScene)
-                                                page == 0 -> menuOpen = true
-                                                page == 1 -> overlay = Overlay.EditScene(null)
-                                                else -> overlay = Overlay.EditShortcut(null, openScene?.id)
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Box(Modifier.size(38.dp).background(Accent, CircleShape), contentAlignment = Alignment.Center) {
-                                        Icon(Icons.Rounded.Add, "添加", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onPrimary)
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = menuOpen,
-                                    onDismissRequest = { menuOpen = false },
-                                    shape = RoundedCornerShape(14.dp),
-                                    containerColor = Fill2,
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("添加新设备") },
-                                        leadingIcon = { Icon(Icons.Rounded.Add, null) },
-                                        onClick = { menuOpen = false; overlay = Overlay.AddDevice },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("新增控制器") },
-                                        leadingIcon = { Icon(Icons.Default.SettingsRemote, null) },
-                                        onClick = { menuOpen = false; message = "控制器导入暂未实现" },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("设备管理") },
-                                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null) },
-                                        onClick = { menuOpen = false; overlay = Overlay.ManageDevices },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("NFC 添加设备") },
-                                        leadingIcon = { Icon(Icons.Default.Nfc, null) },
-                                        onClick = { menuOpen = false; message = "NFC 配对暂未实现" },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("创建群组") },
-                                        leadingIcon = { Icon(Icons.Default.GroupAdd, null) },
-                                        onClick = { menuOpen = false; overlay = Overlay.NewGroup },
-                                    )
-                                }
+
+                                1 -> PlansTab(
+                                    icon = Lucide.Sparkles,
+                                    empty = "还没有场景，点右上角 + 新建",
+                                    hint = "轻点打开",
+                                    plans = scenes,
+                                    onClick = { scene ->
+                                        SceneSession.sceneId = scene.id
+                                        SceneSession.tab = 0
+                                    },
+                                    onApply = applyScene,
+                                    onEdit = { overlay = Overlay.EditScene(it) },
+                                    onRename = { scene -> renaming = scene.name to { n -> home.updateScene(scene.copy(name = n)) } },
+                                    onDelete = deleteScene,
+                                    onReorder = home::reorderScenes,
+                                )
+
+                                2 -> PlansTab(
+                                    icon = Lucide.Zap,
+                                    empty = "还没有快捷操作，点右上角 + 新建",
+                                    hint = "轻点执行",
+                                    plans = shownShortcuts,
+                                    onClick = { shortcut ->
+                                        scope.launch {
+                                            val applied = home.apply(shortcut.actions, drivers)
+                                            message = "已执行：${shortcut.name}（$applied 台）"
+                                        }
+                                    },
+                                    onEdit = { overlay = Overlay.EditShortcut(it, it.sceneId) },
+                                    onRename = { s -> renaming = s.name to { n -> home.updateShortcut(s.copy(name = n)) } },
+                                    onDelete = { home.removeShortcut(it.id) },
+                                    onReorder = home::reorderShortcuts,
+                                )
+
+                                4 -> MineTab(
+                                    deviceCount = drivers.size,
+                                    onlineCount = drivers.count { it.connectionState.value is ConnectionState.Connected },
+                                    appearance = appearance,
+                                    onAppearanceChange = onAppearanceChange,
+                                    onManageDevices = { overlay = Overlay.ManageDevices },
+                                )
+
+                                else -> Unit
                             }
                         }
                     }
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        when (page) {
-                            0 -> DevicesTab(
-                                drivers = shownDrivers,
-                                groups = if (openScene == null) groups else emptyList(),
-                                grid = grid,
-                                sort = sort,
-                                empty = if (openScene == null) "还没有设备，点右上角 + 添加" else "场景里还没有设备，点右上角 + 选择",
-                                onOpen = onOpen,
-                                applyActions = applyActions,
-                                onRename = { device -> renaming = device.name to { n -> onRenameDevice(device, n) } },
-                                onDelete = { deleting = it },
-                                onDeleteGroup = { group ->
-                                    home.removeGroup(group.id)
-                                    message = "已删除群组 ${group.name}"
-                                },
-                                onReorderDevices = { ids ->
-                                    useCustomOrder()
-                                    if (openScene == null) {
-                                        onReorderDevices(ids)
-                                    } else {
-                                        home.updateScene(openScene.copy(actions = openScene.actions.reorderedBy(ids) { it.deviceId }))
-                                    }
-                                },
-                                onReorderGroups = { ids -> useCustomOrder(); home.reorderGroups(ids) },
-                            )
-
-                            1 -> PlansTab(
-                                icon = Icons.Rounded.AutoAwesome,
-                                empty = "还没有场景，点右上角 + 新建",
-                                hint = "轻点打开",
-                                plans = scenes,
-                                onClick = { scene ->
-                                    SceneSession.sceneId = scene.id
-                                    SceneSession.tab = 0
-                                },
-                                onApply = applyScene,
-                                onEdit = { overlay = Overlay.EditScene(it) },
-                                onRename = { scene -> renaming = scene.name to { n -> home.updateScene(scene.copy(name = n)) } },
-                                onDelete = deleteScene,
-                                onReorder = home::reorderScenes,
-                            )
-
-                            2 -> PlansTab(
-                                icon = Icons.Rounded.Bolt,
-                                empty = "还没有快捷操作，点右上角 + 新建",
-                                hint = "轻点执行",
-                                plans = shownShortcuts,
-                                onClick = { shortcut ->
-                                    scope.launch {
-                                        val applied = home.apply(shortcut.actions, drivers)
-                                        message = "已执行：${shortcut.name}（$applied 台）"
-                                    }
-                                },
-                                onEdit = { overlay = Overlay.EditShortcut(it, it.sceneId) },
-                                onRename = { s -> renaming = s.name to { n -> home.updateShortcut(s.copy(name = n)) } },
-                                onDelete = { home.removeShortcut(it.id) },
-                                onReorder = home::reorderShortcuts,
-                            )
-
-                            4 -> MineTab(
-                                deviceCount = drivers.size,
-                                onlineCount = drivers.count { it.connectionState.value is ConnectionState.Connected },
-                                appearance = appearance,
-                                onAppearanceChange = onAppearanceChange,
-                                onManageDevices = { overlay = Overlay.ManageDevices },
-                            )
-
-                            else -> Unit
+                    }
+                    }
+                    if (openScene == null) {
+                        BottomBar(
+                            selected = section,
+                            modifier = Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } },
+                        ) {
+                            if (it == 1) placesOpened = true
+                            section = it
                         }
                     }
-                }
-            }
-
-            message?.let {
-                Text(
-                    text = it,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 24.dp, start = 16.dp, end = 16.dp)
-                        .clip(CircleShape)
-                        .background(Fill2)
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
-                    color = MaterialTheme.colorScheme.onSurface,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
+                    }
         }
 
-        if (openScene == null) {
-            BottomBar(section) {
-                if (it == 1) placesOpened = true
-                section = it
-            }
+        Toast(
+            message = message,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = (if (openScene == null) barHeight else 0.dp) + 24.dp, start = 16.dp, end = 16.dp)
+                .navigationBarsPadding(),
+        )
         }
-    }
 
-    renaming?.let { target ->
-        val (name, apply) = target
-        var text by remember(target) { mutableStateOf(name) }
-        AlertDialog(
-            onDismissRequest = { renaming = null },
-            title = { Text("重命名") },
-            text = { IosTextField(text, { text = it.take(24) }, Modifier.fillMaxWidth()) },
-            confirmButton = {
-                TextButton(
-                    enabled = text.isNotBlank(),
-                    onClick = {
-                        apply(text.trim())
-                        renaming = null
-                    },
-                ) { Text("完成") }
-            },
-            dismissButton = { TextButton(onClick = { renaming = null }) { Text("取消") } },
-        )
-    }
+        renaming?.let { target ->
+            val (name, apply) = target
+            var text by remember(target) { mutableStateOf(name) }
+            AlertDialog(
+                onDismissRequest = { renaming = null },
+                title = { Text("重命名") },
+                text = { IosTextField(text, { text = it.take(24) }, Modifier.fillMaxWidth()) },
+                confirmButton = {
+                    TextButton(
+                        enabled = text.isNotBlank(),
+                        onClick = {
+                            apply(text.trim())
+                            renaming = null
+                        },
+                    ) { Text("完成") }
+                },
+                dismissButton = { TextButton(onClick = { renaming = null }) { Text("取消") } },
+            )
+        }
 
-    deleting?.let { device ->
-        DeleteDeviceDialog(
-            target = device,
-            drivers = drivers,
-            scope = scope,
-            busy = false,
-            onDismiss = { deleting = null },
-            onBusy = {},
-            onRemove = onRemoveDevice,
-            onResult = { message = it },
-        )
+        deleting?.let { device ->
+            DeleteDeviceDialog(
+                target = device,
+                drivers = drivers,
+                scope = scope,
+                busy = false,
+                onDismiss = { deleting = null },
+                onBusy = {},
+                onRemove = onRemoveDevice,
+                onResult = { message = it },
+            )
+        }
     }
 }
 
@@ -875,15 +946,15 @@ private fun Modifier.homeBackground(dark: Boolean) = drawWithCache {
 }
 
 private val BOTTOM_ITEMS = listOf(
-    "灯光控制" to Icons.Rounded.Lightbulb,
-    "地点推荐" to Icons.Rounded.Place,
-    "我的" to Icons.Rounded.Person,
+    "灯光控制" to Lucide.Lightbulb,
+    "地点推荐" to Lucide.MapPin,
+    "我的" to Lucide.User,
 )
 
 @Composable
-private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
+private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .background(Fill1)
             .navigationBarsPadding()
@@ -891,7 +962,17 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
     ) {
         BOTTOM_ITEMS.forEachIndexed { index, (label, icon) ->
             val active = index == selected
-            val color = if (active) Accent else SecondaryLabel
+            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(120), label = "barColor")
+            // iOS 17+ tab bar: the picked symbol does a quick bounce; nothing else animates.
+            val bounce = remember { Animatable(1f) }
+            var shown by remember { mutableStateOf(false) }
+            LaunchedEffect(active) {
+                if (active && shown) {
+                    bounce.snapTo(0.8f)
+                    bounce.animateTo(1f, spring(dampingRatio = 0.42f, stiffness = 700f))
+                }
+                shown = true
+            }
             Column(
                 Modifier
                     .weight(1f)
@@ -901,7 +982,15 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             ) {
-                Icon(icon, null, Modifier.size(24.dp), tint = color)
+                Icon(
+                    icon,
+                    null,
+                    Modifier.size(24.dp).graphicsLayer {
+                        scaleX = bounce.value
+                        scaleY = bounce.value
+                    },
+                    tint = color,
+                )
                 Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp, lineHeight = 17.sp), color = color)
             }
         }
@@ -980,17 +1069,36 @@ private fun MineRow(title: String, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-        Icon(Icons.Rounded.ChevronRight, null, tint = SecondaryLabel)
+        Icon(Lucide.ChevronRight, null, tint = SecondaryLabel)
     }
 }
 
 /** Underlined text tabs (amaran): selected is white and bold, the rest grey. */
 @Composable
 private fun TopTabs(titles: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    // Where each tab's underline sits (relative to the tab row); one shared underline glides between them.
+    val slots = remember { mutableStateMapOf<Int, Offset>() }
+    // Plain holders, not state: the row and each underline slot; whichever callback fires last fills [slots].
+    val row = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val marks = remember { HashMap<Int, LayoutCoordinates>() }
+    fun measure() {
+        val r = row[0]?.takeIf { it.isAttached } ?: return
+        marks.forEach { (i, c) -> if (c.isAttached) slots[i] = r.localPositionOf(c, Offset.Zero) }
+    }
+    val target = slots[selected]
+    val underline = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    var placed by remember { mutableStateOf(false) }
+    LaunchedEffect(target) {
+        if (target == null) return@LaunchedEffect
+        if (!placed) underline.snapTo(target) else underline.animateTo(target, iosBouncy())
+        placed = true
+    }
     // Scrolls instead of clipping when large font scale + narrow screen leave too little room.
-    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Box(modifier.horizontalScroll(rememberScrollState()).onGloballyPositioned { row[0] = it; measure() }) {
+    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         titles.forEachIndexed { index, title ->
             val active = index == selected
+            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(180), label = "tabColor")
             Column(
                 Modifier
                     .pressable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(index) }
@@ -1006,18 +1114,30 @@ private fun TopTabs(titles: List<String>, selected: Int, onSelect: (Int) -> Unit
                         lineHeight = 26.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                     ),
-                    color = if (active) Accent else SecondaryLabel,
+                    color = color,
                     maxLines = 1,
                 )
-                Box(
+                Spacer(
                     Modifier
                         .padding(top = 5.dp)
                         .size(width = 18.dp, height = 3.dp)
-                        .clip(CircleShape)
-                        .background(if (active) Accent else Color.Transparent),
+                        .onGloballyPositioned { coords ->
+                            marks[index] = coords
+                            measure()
+                        },
                 )
             }
         }
+    }
+    if (placed) {
+        Box(
+            Modifier
+                .offset { IntOffset(underline.value.x.roundToInt(), underline.value.y.roundToInt()) }
+                .size(width = 18.dp, height = 3.dp)
+                .clip(CircleShape)
+                .background(Accent),
+        )
+    }
     }
 }
 
@@ -1037,7 +1157,7 @@ private fun DevicesTab(
     onReorderGroups: (List<String>) -> Unit,
 ) {
     if (drivers.isEmpty() && groups.isEmpty()) {
-        EmptyState(Icons.Rounded.Lightbulb, empty)
+        EmptyState(Lucide.Lightbulb, empty)
         return
     }
     val visible = remember(drivers) {
@@ -1077,12 +1197,12 @@ private fun DevicesTab(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         items(deviceOrder.items, key = { it.device.id }) { driver ->
-            Box(Modifier.reorderable(deviceOrder, driver.device.id)) {
+            Box(reorderable(deviceOrder, driver.device.id)) {
                 DeviceCard(driver, grid, onOpen, onRename, onDelete)
             }
         }
         items(groupOrder.items, key = { "group:" + it.id }) { group ->
-            Box(Modifier.reorderable(groupOrder, "group:" + group.id)) {
+            Box(reorderable(groupOrder, "group:" + group.id)) {
                 GroupCard(group, drivers, grid, applyActions, onDeleteGroup)
             }
         }
@@ -1140,7 +1260,7 @@ private fun DeviceCard(
             if (device.hasStateFeedback) {
                 DropdownMenuItem(
                     text = { Text(if (online) "断开连接" else "连接") },
-                    leadingIcon = { Icon(if (online) Icons.Rounded.LinkOff else Icons.Rounded.Link, null) },
+                    leadingIcon = { Icon(if (online) Lucide.Unlink else Lucide.Link, null) },
                     enabled = connection !is ConnectionState.Connecting,
                     onClick = {
                         close()
@@ -1150,12 +1270,12 @@ private fun DeviceCard(
             }
             DropdownMenuItem(
                 text = { Text("重命名") },
-                leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                leadingIcon = { Icon(Lucide.Pencil, null) },
                 onClick = { close(); onRename(device) },
             )
             DropdownMenuItem(
                 text = { Text("删除", color = MaterialTheme.colorScheme.error) },
-                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                leadingIcon = { Icon(Lucide.Trash2, null, tint = MaterialTheme.colorScheme.error) },
                 onClick = { close(); onDelete(device) },
             )
         },
@@ -1208,7 +1328,7 @@ private fun GroupCard(
     HomeCard(
         grid = grid,
         onClick = null,
-        thumb = { h -> LightBadge(Icons.Rounded.Workspaces, if (anyOn) Color(0xFFFFB37A) else null, h) },
+        thumb = { h -> LightBadge(Lucide.Boxes, if (anyOn) Color(0xFFFFB37A) else null, h) },
         title = group.name,
         subtitle = "${group.deviceIds.size} 设备",
         subtitleError = false,
@@ -1216,7 +1336,7 @@ private fun GroupCard(
         menu = { close ->
             DropdownMenuItem(
                 text = { Text("删除群组", color = MaterialTheme.colorScheme.error) },
-                leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                leadingIcon = { Icon(Lucide.Trash2, null, tint = MaterialTheme.colorScheme.error) },
                 onClick = { close(); onDelete(group) },
             )
         },
@@ -1304,7 +1424,7 @@ private fun HomeCard(
 private fun CardMenu(items: @Composable ColumnScope.(close: () -> Unit) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        NavIconButton(Icons.Rounded.MoreVert, "更多", { open = true }, size = 51.dp, tint = MaterialTheme.colorScheme.onSurface)
+        NavIconButton(Lucide.EllipsisVertical, "更多", { open = true }, size = 51.dp, tint = MaterialTheme.colorScheme.onSurface)
         DropdownMenu(
             expanded = open,
             onDismissRequest = { open = false },
@@ -1317,9 +1437,9 @@ private fun CardMenu(items: @Composable ColumnScope.(close: () -> Unit) -> Unit)
 @Composable
 private fun ConnectionIcon(connection: ConnectionState) {
     val (icon, tint, label) = when (connection) {
-        is ConnectionState.Connected -> Triple(Icons.Rounded.Link, IosGreen, "已连接")
-        is ConnectionState.Connecting -> Triple(Icons.Rounded.Sync, Accent, "连接中")
-        else -> Triple(Icons.Rounded.LinkOff, MaterialTheme.colorScheme.error, "未连接")
+        is ConnectionState.Connected -> Triple(Lucide.Link, IosGreen, "已连接")
+        is ConnectionState.Connecting -> Triple(Lucide.RefreshCw, Accent, "连接中")
+        else -> Triple(Lucide.Unlink, MaterialTheme.colorScheme.error, "未连接")
     }
     Icon(icon, label, Modifier.padding(horizontal = 4.dp).size(22.dp), tint = tint)
 }
@@ -1356,6 +1476,30 @@ private fun LightBadge(icon: ImageVector, light: Color?, size: androidx.compose.
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, null, Modifier.size(size * 0.55f), tint = light ?: SecondaryLabel)
+    }
+}
+
+/** HUD pill: springs up and in, fades and shrinks away; keeps showing the last text while leaving. */
+@Composable
+private fun Toast(message: String?, modifier: Modifier = Modifier) {
+    var last by remember { mutableStateOf(message) }
+    if (message != null) last = message
+    AnimatedVisibility(
+        visible = message != null,
+        modifier = modifier,
+        enter = fadeIn(iosSpring()) + scaleIn(iosBouncy(), initialScale = 0.85f) +
+            slideInVertically(iosBouncy(IntOffset.VisibilityThreshold)) { it / 2 },
+        exit = fadeOut(iosSpring()) + scaleOut(iosSpring(), targetScale = 0.92f),
+    ) {
+        Text(
+            text = last.orEmpty(),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Fill2)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }
 
@@ -1400,7 +1544,7 @@ private fun <T : Plan> PlansTab(
     ) {
         items(reorder.items, key = { it.id }) { plan ->
             SurfaceCard(
-                modifier = Modifier.reorderable(reorder, plan.id),
+                modifier = reorderable(reorder, plan.id),
                 onClick = { onClick(plan) },
                 shape = HomeCardShape,
                 contentPadding = PaddingValues(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
@@ -1415,23 +1559,23 @@ private fun <T : Plan> PlansTab(
                         if (onApply != null) {
                             DropdownMenuItem(
                                 text = { Text("应用") },
-                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null) },
+                                leadingIcon = { Icon(Lucide.Sparkles, null) },
                                 onClick = { close(); onApply(plan) },
                             )
                         }
                         DropdownMenuItem(
                             text = { Text("编辑") },
-                            leadingIcon = { Icon(Icons.Rounded.Tune, null) },
+                            leadingIcon = { Icon(Lucide.SlidersHorizontal, null) },
                             onClick = { close(); onEdit(plan) },
                         )
                         DropdownMenuItem(
                             text = { Text("重命名") },
-                            leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                            leadingIcon = { Icon(Lucide.Pencil, null) },
                             onClick = { close(); onRename(plan) },
                         )
                         DropdownMenuItem(
                             text = { Text("删除", color = MaterialTheme.colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = MaterialTheme.colorScheme.error) },
+                            leadingIcon = { Icon(Lucide.Trash2, null, tint = MaterialTheme.colorScheme.error) },
                             onClick = { close(); onDelete(plan) },
                         )
                     }
@@ -1452,7 +1596,7 @@ private fun OverlayScaffold(title: String, onBack: () -> Unit, content: @Composa
                 colors = transparentTopBarColors(),
                 title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    NavIconButton(Icons.Rounded.ArrowBackIosNew, "返回", onBack, Modifier.padding(start = 4.dp))
+                    NavIconButton(Lucide.ChevronLeft, "返回", onBack, Modifier.padding(start = 4.dp))
                 },
             )
         },
@@ -1492,7 +1636,7 @@ private fun SelectableDeviceCard(
                         .background(if (selected) MaterialTheme.colorScheme.primary else Fill2),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (selected) Icon(Icons.Default.Check, null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
+                    if (selected) Icon(Lucide.Check, null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -1764,7 +1908,7 @@ private fun BrandPickerScreen(onBack: () -> Unit, onPick: (BrandOption) -> Unit)
                             Text(option.label, style = MaterialTheme.typography.titleMedium)
                             Text(option.hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(Lucide.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -1830,7 +1974,7 @@ private fun ProductPickerScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Icon(Icons.Rounded.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(Lucide.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -2398,7 +2542,7 @@ private fun ManageDevicesScreen(
             }
             Spacer(Modifier.height(10.dp))
             if (drivers.isEmpty()) {
-                EmptyState(Icons.Rounded.Lightbulb, "清单里还没有设备")
+                EmptyState(Lucide.Lightbulb, "清单里还没有设备")
             } else {
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(drivers, key = { it.device.id }) { driver ->
@@ -2438,7 +2582,7 @@ private fun ManageDevicesScreen(
                                 } else {
                                     IconButton(onClick = { note = null; pending = device }) {
                                         Icon(
-                                            Icons.Rounded.DeleteOutline,
+                                            Lucide.Trash2,
                                             "删除",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )

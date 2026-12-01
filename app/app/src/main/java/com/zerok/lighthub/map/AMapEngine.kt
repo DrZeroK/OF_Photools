@@ -1,6 +1,7 @@
 package com.zerok.lighthub.map
 
 import android.content.Context
+import android.location.Location
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -11,8 +12,11 @@ import android.graphics.Shader
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import com.amap.api.location.AMapLocationClient
+import com.amap.api.location.AMapLocationClientOption
 import com.amap.api.maps.AMap
 import com.amap.api.maps.AMapOptions
+import com.amap.api.maps.LocationSource
 import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapsInitializer
 import com.amap.api.maps.TextureMapView
@@ -26,6 +30,7 @@ import com.amap.api.maps.model.MyLocationStyle
 import com.amap.api.services.core.LatLonPoint
 import com.amap.api.services.core.ServiceSettings
 import com.amap.api.services.poisearch.PoiSearchV2
+import com.zerok.lighthub.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -56,10 +61,30 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     private var bearingChanged: (Float) -> Unit = {}
     private var mapGesture: () -> Unit = {}
     private var resumed = false
+    private var visible = true
+    private var running = false
     private var locationEnabled = false
     private var locationFollow = LocationFollow.FREE
     private var locationIcon: BitmapDescriptor? = null
+    private var externalLocationClient: AMapLocationClient? = null
+    private var sourceListener: LocationSource.OnLocationChangedListener? = null
     private var configuredFollow: LocationFollow? = null
+
+    /**
+     * 高德地图图层按 Location.accuracy 画精度圆，误差几十米时就会盖住半屏。
+     * 自定义定位源向图层提供 accuracy 接近 0 的副本，真实误差仍通过 [locationChanged] 上报。
+     */
+    private val locationSource = object : LocationSource {
+        override fun activate(listener: LocationSource.OnLocationChangedListener) {
+            sourceListener = listener
+            startExternalLocationClient()
+        }
+
+        override fun deactivate() {
+            sourceListener = null
+            stopExternalLocationClient()
+        }
+    }
 
     /** 待恢复的相机位置。attach 时从 [PlaceMapSession] 取，地图加载完成后贴回去。 */
     private var pendingCamera: CameraPosition? = null
@@ -73,6 +98,9 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
         runCatching {
             MapsInitializer.updatePrivacyShow(context, true, true)
             MapsInitializer.updatePrivacyAgree(context, true)
+            // 只要平面：关掉地形起伏与等高线，既符合「不用 3D」的诉求，也少一层渲染。
+            MapsInitializer.setTerrainEnable(false)
+            MapsInitializer.setContourLIneEnable(false)
         }
         val initialCamera = pendingCamera ?: PlaceMapSession.camera?.let { camera(it, PlaceMapSession.zoom) }
             ?: PlaceMapSession.recentFix()?.let { camera(it, PlaceMapSession.DEFAULT_ZOOM) }
@@ -96,17 +124,12 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
             setRenderFps(60)
             uiSettings.isMyLocationButtonEnabled = false
             uiSettings.isIndoorSwitchEnabled = false
+            // 只做平面图：双指上下拖不再抬相机，同时关掉 3D 楼块（省 GPU，也更像一张平面地图）。
+            uiSettings.isTiltGesturesEnabled = false
             showBuildings(false)
             showIndoorMap(false)
-            setOnMyLocationChangeListener { location ->
-                if (locationEnabled && location != null && location.latitude.isFinite() && location.longitude.isFinite()) {
-                    locationChanged(LocationFix(
-                        GeoPoint(location.latitude, location.longitude),
-                        location.accuracy,
-                        location.extras?.getString("address"),
-                    ))
-                }
-            }
+            // 替换 SDK 内部定位源：只喂给它极小 accuracy，从根源上消除巨型精度盘。
+            setLocationSource(locationSource)
             val slop = ViewConfiguration.get(container.context).scaledTouchSlop.toFloat()
             var downX = 0f
             var downY = 0f
@@ -145,18 +168,24 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
                     // 加载完 + 恢复完之前的变化都是 SDK 自己的默认视角，报出去只会污染缓存。
                     if (!mapReady || pendingCamera != null) return
                     position ?: return
+                    // 平面模式的兜底：任何来源（手势残留、saved state）产生的俯仰都压回 0。
+                    if (position.tilt > 0.01f) {
+                        runCatching { aMap?.moveCamera(CameraUpdateFactory.changeTilt(0f)) }
+                    }
                     bearingChanged(position.bearing)
                     centerChanged(GeoPoint(position.target.latitude, position.target.longitude), position.zoom)
                 }
             })
-            // 地图加载完再把上次的相机贴回去。attach 时直接 moveCamera 会被首帧的默认视角覆盖。
+            // 地图加载完再把待恢复的相机贴回去。attach 时直接 moveCamera 会被首帧的默认视角覆盖。
+            // 注意必须直接操作 aMap：走 moveCamera() 时 mapReady 还是 false，会把相机又塞回
+            // pendingCamera 然后原样返回 —— 底图就永远停在 SDK 默认的全城视角。
             setOnMapLoadedListener {
                 val requested = pendingCamera
                 pendingCamera = null
-                if (requested != null && requested != initialCamera) {
-                    moveCamera(CameraUpdateFactory.newCameraPosition(requested))
-                }
                 mapReady = true
+                requested?.let { position ->
+                    aMap?.moveCamera(CameraUpdateFactory.newCameraPosition(position))
+                }
                 (requested ?: initialCamera)?.let { position ->
                     centerChanged(GeoPoint(position.target.latitude, position.target.longitude), position.zoom)
                     bearingChanged(position.bearing)
@@ -167,27 +196,42 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     }
 
     override fun resume() {
-        if (resumed || mapView == null) return
-        mapView?.onResume()
         resumed = true
-        applyLocationStyle()
+        syncRender()
     }
 
     override fun pause() {
-        if (!resumed) return
         resumed = false
+        syncRender()
+    }
+
+    override fun setVisible(visible: Boolean) {
+        if (this.visible == visible) return
+        this.visible = visible
+        syncRender()
+    }
+
+    /** 只有「页面可见 + Activity 在前台」时才让 MapView 跑渲染循环。 */
+    private fun syncRender() {
+        if (mapView == null) return
+        val shouldRun = resumed && visible
+        if (shouldRun == running) return
+        running = shouldRun
+        if (shouldRun) mapView?.onResume() else mapView?.onPause()
         applyLocationStyle()
-        mapView?.onPause()
     }
 
     override fun destroy() {
         pause()
+        stopExternalLocationClient()
+        sourceListener = null
         markers.clear()
         iconCache.clear()
         locationIcon = null
         configuredFollow = null
         mapReady = false
         pendingCamera = null
+        running = false
         mapView?.onDestroy()
         mapView = null
         aMap = null
@@ -199,7 +243,7 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     }
 
     private fun camera(target: GeoPoint, zoom: Float, bearing: Float = 0f) =
-        CameraPosition.builder().target(LatLng(target.lat, target.lng)).zoom(zoom).bearing(bearing).build()
+        CameraPosition.builder().target(LatLng(target.lat, target.lng)).zoom(zoom).bearing(bearing).tilt(0f).build()
 
     override fun moveCamera(target: GeoPoint, zoom: Float, animate: Boolean, northUp: Boolean) {
         val position = camera(target, zoom, if (northUp) 0f else aMap?.cameraPosition?.bearing ?: 0f)
@@ -252,24 +296,75 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
 
     private fun applyLocationStyle() {
         val map = aMap ?: return
-        val enabled = locationEnabled && resumed
-        if (enabled && configuredFollow != locationFollow) {
-            val type = when (locationFollow) {
-                LocationFollow.FREE -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE_NO_CENTER
-                LocationFollow.NORTH_UP -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE
-                LocationFollow.HEADING_UP -> MyLocationStyle.LOCATION_TYPE_MAP_ROTATE
-            }
-            val icon = locationIcon ?: BitmapDescriptorFactory.fromBitmap(locationDot()).also { locationIcon = it }
-            map.myLocationStyle = MyLocationStyle()
-                .myLocationType(type)
-                .myLocationIcon(icon)
-                .anchor(0.5f, 0.5f)
-                .strokeColor(android.graphics.Color.TRANSPARENT)
-                .radiusFillColor(android.graphics.Color.TRANSPARENT)
-                .strokeWidth(0f)
-            configuredFollow = locationFollow
-        }
+        val enabled = locationEnabled && running
+        // 先切换图层状态：这会触发自定义 LocationSource 的 activate/deactivate。
         if (map.isMyLocationEnabled != enabled) map.isMyLocationEnabled = enabled
+        if (!enabled) {
+            configuredFollow = null
+            return
+        }
+        // 启用定位图层可能重置样式，因此放在 isMyLocationEnabled 之后重新设置。
+        if (configuredFollow == locationFollow) return
+        val type = when (locationFollow) {
+            LocationFollow.FREE -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE_NO_CENTER
+            LocationFollow.NORTH_UP -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE
+            LocationFollow.HEADING_UP -> MyLocationStyle.LOCATION_TYPE_MAP_ROTATE
+        }
+        val icon = locationIcon ?: BitmapDescriptorFactory.fromBitmap(locationDot()).also { locationIcon = it }
+        map.myLocationStyle = MyLocationStyle()
+            .myLocationType(type)
+            .myLocationIcon(icon)
+            .anchor(0.5f, 0.5f)
+            .strokeColor(0x01000000)
+            .radiusFillColor(0x01000000)
+            .strokeWidth(0f)
+        configuredFollow = locationFollow
+    }
+
+    private fun startExternalLocationClient() {
+        stopExternalLocationClient()
+        if (BuildConfig.AMAP_KEY.isBlank()) return
+        runCatching {
+            AMapLocationClient.updatePrivacyShow(context, true, true)
+            AMapLocationClient.updatePrivacyAgree(context, true)
+            AMapLocationClient.setApiKey(BuildConfig.AMAP_KEY)
+            val client = AMapLocationClient(context.applicationContext)
+            val option = AMapLocationClientOption().apply {
+                setLocationMode(AMapLocationClientOption.AMapLocationMode.Hight_Accuracy)
+                setOnceLocation(false)
+                setNeedAddress(true)
+                setSensorEnable(true)
+                setHttpTimeOut(10_000L)
+                setInterval(2_000L)
+            }
+            client.setLocationOption(option)
+            client.setLocationListener { fix ->
+                if (externalLocationClient !== client || fix == null || fix.errorCode != 0) return@setLocationListener
+                val lat = fix.latitude
+                val lng = fix.longitude
+                if (!lat.isFinite() || !lng.isFinite() || (lat == 0.0 && lng == 0.0)) return@setLocationListener
+                // 业务层用真实误差和地址；地图图层用 0.1m 的副本，精度圆就只有一个像素。
+                locationChanged(LocationFix(GeoPoint(lat, lng), fix.accuracy, fix.address ?: fix.poiName))
+                val displayFix = Location(fix.provider ?: "lighthub").apply {
+                    setLatitude(lat)
+                    setLongitude(lng)
+                    setAccuracy(0.1f)
+                    setBearing(fix.bearing)
+                    setTime(fix.time)
+                    fix.extras?.let { setExtras(android.os.Bundle(it)) }
+                }
+                sourceListener?.onLocationChanged(displayFix)
+            }
+            externalLocationClient = client
+            client.startLocation()
+        }
+    }
+
+    private fun stopExternalLocationClient() {
+        val client = externalLocationClient ?: return
+        externalLocationClient = null
+        runCatching { client.stopLocation() }
+        runCatching { client.onDestroy() }
     }
 
     private fun locationDot(): Bitmap {

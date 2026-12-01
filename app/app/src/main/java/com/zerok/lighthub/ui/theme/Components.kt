@@ -88,14 +88,22 @@ val CardShape = RoundedCornerShape(16.dp)
 fun Modifier.subtleFill(shape: Shape = CardShape, selected: Boolean = false): Modifier =
     background(if (selected) Accent else Fill2, shape)
 
-/** Clickable with the iOS press feedback (dim) instead of a ripple. */
+/** Clickable with iOS-style press feedback (soft dim + spring shrink) instead of a ripple. */
 @Composable
 fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClick: () -> Unit): Modifier {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
-    val dim by animateFloatAsState(if (pressed) 0.55f else 1f, tween(if (pressed) 0 else 180), label = "press")
-    return graphicsLayer { alpha = dim }
-        .clickable(source, indication = null, enabled = enabled, role = role, onClick = onClick)
+    val dim by animateFloatAsState(if (pressed) 0.7f else 1f, tween(if (pressed) 90 else 220), label = "pressDim")
+    val scale by animateFloatAsState(
+        if (pressed) 0.97f else 1f,
+        spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        label = "pressScale",
+    )
+    return graphicsLayer {
+        alpha = dim
+        scaleX = scale
+        scaleY = scale
+    }.clickable(source, indication = null, enabled = enabled, role = role, onClick = onClick)
 }
 
 @Composable
@@ -375,10 +383,10 @@ fun IosSwitch(
 ) {
     // 开关「开」用主题强调色（元火红），与分段控件 / 按钮的选中态保持同一个视觉语言；
     // 系统绿只在状态指示（如「已连接」）里用，避免和可操作控件的强调色混淆。
-    val track by animateColorAsState(if (checked) Accent else Fill3, label = "switchTrack")
+    val track by animateColorAsState(if (checked) Accent else Fill3, tween(250), label = "switchTrack")
     val knob by animateDpAsState(
         if (checked) 22.dp else 2.dp,
-        spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
+        spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
         label = "switchKnob",
     )
     Box(

@@ -95,7 +95,7 @@ class NanlinkMeshDriver(context: Context, device: LightDevice) : BaseLightDriver
         wanted = false
         recovery?.cancel()
         watcher?.cancel()
-        stack.disconnect()
+        stack.releaseProxy(this)
         setConnection(ConnectionState.Disconnected)
     }
 
@@ -103,6 +103,7 @@ class NanlinkMeshDriver(context: Context, device: LightDevice) : BaseLightDriver
         if (device.address.isBlank()) throw BleUnavailableException("缺少蓝牙地址，请重新添加设备")
         val dst = device.meshAddress ?: throw BleUnavailableException("缺少 Mesh 地址，请在南光扫描页恢复")
         protocol = NanlinkProtocol.fromUuid(stack.connectNanlink(ble.device(device.address), dst))
+        stack.acquireProxy(this)
         activeMode = null
     }
 

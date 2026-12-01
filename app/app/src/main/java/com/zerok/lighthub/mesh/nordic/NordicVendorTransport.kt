@@ -61,6 +61,7 @@ class NordicVendorTransport(
         _state.value = ConnectionState.Connecting
         try {
             stack.connectVendor(stack.remoteDevice(proxyAddress), unicast, profile)
+            stack.acquireProxy(this)
             _state.value = ConnectionState.Connected
         } catch (e: Exception) {
             _state.value = ConnectionState.Failed(e.message ?: "Mesh 连接失败")
@@ -69,7 +70,7 @@ class NordicVendorTransport(
     }
 
     override suspend fun disconnect() {
-        stack.disconnect()
+        stack.releaseProxy(this)
         _state.value = ConnectionState.Disconnected
     }
 

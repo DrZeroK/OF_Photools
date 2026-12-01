@@ -25,6 +25,8 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import kotlin.coroutines.resume
@@ -206,8 +208,11 @@ class GattSession private constructor(
     val notifications: Flow<ByteArray> get() = callbacks.notifications
     val disconnected: Flow<Unit> get() = callbacks.disconnected
 
+    // Android GATT allows one outstanding operation, and callbacks keep one pending slot each.
+    private val gattLock = Mutex()
+
     @SuppressLint("MissingPermission")
-    suspend fun enableNotifications() {
+    suspend fun enableNotifications(): Unit = gattLock.withLock {
         val characteristic = notifyCharacteristic ?: return
         Log.i(TAG, "notify char ${characteristic.uuid.toString().substring(4, 8)}")
         val ccc = characteristic.getDescriptor(CCC_DESCRIPTOR_UUID) ?: return
@@ -228,7 +233,7 @@ class GattSession private constructor(
 
     /** WRITE_TYPE_NO_RESPONSE, suspending until the stack has accepted the write. */
     @SuppressLint("MissingPermission")
-    suspend fun writeNoResponse(bytes: ByteArray) {
+    suspend fun writeNoResponse(bytes: ByteArray): Unit = gattLock.withLock {
         var status = -1
         for (attempt in 1..3) {
             status = submit(bytes)

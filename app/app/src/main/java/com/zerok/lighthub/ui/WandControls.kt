@@ -1,5 +1,7 @@
 package com.zerok.lighthub.ui
 
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Plus
 import android.content.Context
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -26,8 +28,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -284,7 +284,7 @@ private fun WandPresetPalette(
                     TextButton(onClick = onAdd) { Text("取消") }
                 } else {
                     IconButton(onClick = onAdd) {
-                        Icon(Icons.Default.Add, contentDescription = "添加到颜色预设")
+                        Icon(Lucide.Plus, contentDescription = "添加到颜色预设")
                     }
                 }
             }

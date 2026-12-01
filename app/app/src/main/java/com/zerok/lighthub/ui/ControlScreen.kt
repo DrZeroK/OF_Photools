@@ -1,5 +1,10 @@
 package com.zerok.lighthub.ui
 
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.ChevronLeft
+import com.composables.icons.lucide.Ellipsis
+import com.composables.icons.lucide.SlidersHorizontal
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
@@ -22,11 +27,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBackIosNew
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -59,6 +59,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import com.zerok.lighthub.ui.theme.iosSpring
 import com.zerok.lighthub.ui.theme.IosGreen
 import com.zerok.lighthub.ui.theme.Fill2
 import com.zerok.lighthub.ui.theme.Fill3
@@ -235,12 +243,12 @@ fun ControlScreen(
                     }
                 },
                 navigationIcon = {
-                    NavIconButton(Icons.Rounded.ArrowBackIosNew, "返回", onBack, Modifier.padding(start = 4.dp))
+                    NavIconButton(Lucide.ChevronLeft, "返回", onBack, Modifier.padding(start = 4.dp))
                 },
                 actions = {
                     if (showModelMenu) {
                         Box(Modifier.padding(end = 4.dp)) {
-                            NavIconButton(Icons.Rounded.MoreHoriz, "更多", onClick = { menuOpen = true })
+                            NavIconButton(Lucide.Ellipsis, "更多", onClick = { menuOpen = true })
                             DropdownMenu(
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false },
@@ -249,7 +257,7 @@ fun ControlScreen(
                             ) {
                                 DropdownMenuItem(
                                     text = { Text("切换设备型号") },
-                                    leadingIcon = { Icon(Icons.Rounded.Tune, null) },
+                                    leadingIcon = { Icon(Lucide.SlidersHorizontal, null) },
                                     onClick = { menuOpen = false; modelDialog = true },
                                 )
                             }
@@ -302,10 +310,22 @@ fun ControlScreen(
 
             SurfaceCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 // tabs 可能为空（只有亮度的灯），此时仍显示亮度滑杆。
-                when (tabs.getOrNull(tab)) {
-                    null, LightMode.CCT -> CctSection(driver, online, run)
-                    LightMode.HSI -> HsiSection(driver, online, run)
-                    LightMode.EFFECTS -> EffectSection(driver, online, run)
+                // Like a UISegmentedControl-driven view: contents cross-fade while the card resizes on a spring.
+                AnimatedContent(
+                    targetState = tabs.getOrNull(tab),
+                    transitionSpec = {
+                        (fadeIn(iosSpring()) togetherWith fadeOut(iosSpring()))
+                            .using(SizeTransform(clip = false) { _, _ -> iosSpring(IntSize.VisibilityThreshold) })
+                    },
+                    label = "controlMode",
+                ) { mode ->
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        when (mode) {
+                            null, LightMode.CCT -> CctSection(driver, online, run)
+                            LightMode.HSI -> HsiSection(driver, online, run)
+                            LightMode.EFFECTS -> EffectSection(driver, online, run)
+                        }
+                    }
                 }
             }
 
@@ -356,7 +376,7 @@ fun ControlScreen(
                             }
                             if (selected) {
                                 Icon(
-                                    Icons.Rounded.Check,
+                                    Lucide.Check,
                                     "当前型号",
                                     tint = MaterialTheme.colorScheme.primary,
                                 )
