@@ -1,5 +1,8 @@
 package com.zerok.lighthub.driver.gcsync
 
+import com.zerok.lighthub.driver.rust
+import com.zerok.lighthub.protocol.ffi.BroadcastPacer
+
 /**
  * 单向广播的帧节奏：保证每条命令都在空中待够，再让下一条把它顶掉。
  *
@@ -9,39 +12,23 @@ package com.zerok.lighthub.driver.gcsync
  * 亮度看着完全没反应，就是这个原因。
  *
  * 同一命令的连续帧（拖动亮度滑杆）不排队：后一帧本来就该覆盖前一帧，排队只会让拖动变卡。
+ * 节奏规则在 Rust 协议核心里（protocol/src/pacer.rs）。
  */
 internal class FramePacer(
     /** 一条帧需要占用的空口时长（毫秒）。 */
-    private val airMillis: Long,
+    airMillis: Long,
 ) {
-    private var lastCommand = -1
-    private var lastSentAt: Long? = null
+    private val pacer = BroadcastPacer(airMillis)
 
     /**
      * 记录 [frame] 即将上空口，返回它在真正写进广播前还要等多久。
      *
      * @param nowMillis 单调时钟（[android.os.SystemClock.elapsedRealtime]），只用来算差值。
      */
-    fun gapBefore(frame: ByteArray, nowMillis: Long): Long {
-        require(frame.size > CMD_INDEX) { "帧太短，取不到 cmd" }
-        val command = frame[CMD_INDEX].toInt() and 0xFF
-        val previousAt = lastSentAt
-        val wait = if (previousAt == null || command == lastCommand) {
-            0L
-        } else {
-            (airMillis - (nowMillis - previousAt)).coerceAtLeast(0L)
-        }
-        lastCommand = command
-        // 排队等待的时间也算进「这一帧开始播发的时刻」，后面的帧接着往后排。
-        lastSentAt = nowMillis + wait
-        return wait
-    }
+    fun gapBefore(frame: ByteArray, nowMillis: Long): Long = rust { pacer.gapBefore(frame, nowMillis) }
 
     /** 停广播 / 重连后清空节奏，避免把上一轮的计时带过来。 */
-    fun reset() {
-        lastCommand = -1
-        lastSentAt = null
-    }
+    fun reset() = pacer.reset()
 
     companion object {
         /** cmd 在 16 字节负载里的下标：`7F 6D 3F 65 | seq | 06 | addr[3] | group | cmd | params[5]`。 */
