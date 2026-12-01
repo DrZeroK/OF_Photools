@@ -44,9 +44,15 @@ class LightSessionService : Service() {
         } catch (e: Exception) {
             // Android 14 refuses connectedDevice without a granted Bluetooth permission; the app still works, just unguarded.
             Log.w(TAG, "Could not enter the foreground", e)
+            running = false
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        super.onDestroy()
     }
 
     companion object {
@@ -56,28 +62,40 @@ class LightSessionService : Service() {
         private const val EXTRA_COUNT = "count"
 
         @Volatile private var running = false
+        @Volatile private var connected = 0
 
         /** Starts, updates or stops the service as the number of connected lights changes. */
         fun follow(context: Context, drivers: Flow<List<LightDriver>>, scope: CoroutineScope) {
             val app = context.applicationContext
             scope.launch {
                 connectedCount(drivers).collect { count ->
-                    when {
-                        count == 0 -> if (running) {
-                            running = false
-                            app.stopService(Intent(app, LightSessionService::class.java))
-                        }
-                        // Already foreground: refresh the text instead of restarting, which Android may refuse from the background.
-                        running -> app.getSystemService(NotificationManager::class.java)
-                            ?.notify(NOTIFICATION_ID, notification(app, count))
-                        else -> try {
-                            app.startForegroundService(Intent(app, LightSessionService::class.java).putExtra(EXTRA_COUNT, count))
-                            running = true
-                        } catch (e: Exception) {
-                            // Starting a foreground service from the background is not allowed on Android 12+.
-                            Log.w(TAG, "Could not start the connection service", e)
-                        }
-                    }
+                    connected = count
+                    sync(app)
+                }
+            }
+        }
+
+        /**
+         * Brings the service in line with the current count. Also called when the app comes to the foreground:
+         * a start Android refused in the background is not retried by [follow], whose count may never change again.
+         */
+        fun sync(context: Context) {
+            val app = context.applicationContext
+            val count = connected
+            when {
+                count == 0 -> if (running) {
+                    running = false
+                    app.stopService(Intent(app, LightSessionService::class.java))
+                }
+                // Already foreground: refresh the text instead of restarting, which Android may refuse from the background.
+                running -> app.getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIFICATION_ID, notification(app, count))
+                else -> try {
+                    app.startForegroundService(Intent(app, LightSessionService::class.java).putExtra(EXTRA_COUNT, count))
+                    running = true
+                } catch (e: Exception) {
+                    // Starting a foreground service from the background is not allowed on Android 12+.
+                    Log.w(TAG, "Could not start the connection service", e)
                 }
             }
         }

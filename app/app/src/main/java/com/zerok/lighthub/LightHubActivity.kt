@@ -93,6 +93,12 @@ class LightHubActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Retry the keep-alive service if Android refused to start it while the app was in the background.
+        LightSessionService.sync(this)
+    }
+
     override fun onStop() {
         super.onStop()
         if (isChangingConfigurations) return
