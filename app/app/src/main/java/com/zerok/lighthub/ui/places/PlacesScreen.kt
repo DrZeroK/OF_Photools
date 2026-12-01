@@ -1,5 +1,19 @@
 package com.zerok.lighthub.ui.places
 
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.List
+import com.composables.icons.lucide.Map
+import com.composables.icons.lucide.MapPin
+import com.composables.icons.lucide.Navigation
+import com.composables.icons.lucide.Navigation2
+import com.composables.icons.lucide.Pencil
+import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.Search
+import com.composables.icons.lucide.SlidersHorizontal
+import com.composables.icons.lucide.Star
+import com.composables.icons.lucide.Trash2
+import com.composables.icons.lucide.X
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -42,20 +56,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Map
-import androidx.compose.material.icons.rounded.Navigation
-import androidx.compose.material.icons.rounded.NearMe
-import androidx.compose.material.icons.rounded.Place
-import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.StarOutline
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -157,6 +158,8 @@ fun PlacesScreen(
     var follow by remember { mutableStateOf(LocationFollow.FREE) }
     var autoCenter by remember { mutableStateOf(PlaceMapSession.camera == null) }
     val mapBearing = remember { mutableFloatStateOf(0f) }
+    // 准星坐标节流：拖动时相机每帧都在回调，逐帧写状态会让整个地点页跟着重组。
+    val pinTick = remember { PinTick() }
     var locationError by remember { mutableStateOf<String?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchResult by remember { mutableStateOf<MapSearchResult?>(null) }
@@ -178,7 +181,13 @@ fun PlacesScreen(
     }
 
     fun centerNorth(point: GeoPoint) {
-        mapEngine.moveCamera(point, mapEngine.zoom().coerceAtLeast(PlaceMapSession.DEFAULT_ZOOM), northUp = true)
+        // 不带动画：启定位图层会打断相机动画，动画一被取消就停在原地（表现为「进了地图还是全城视角」）
+        mapEngine.moveCamera(
+            point,
+            mapEngine.zoom().coerceAtLeast(PlaceMapSession.DEFAULT_ZOOM),
+            animate = false,
+            northUp = true,
+        )
         setFollow(LocationFollow.NORTH_UP)
     }
 
@@ -274,6 +283,7 @@ fun PlacesScreen(
             searchResult = searchResult,
             locationEnabled = showMap && locationAllowed,
             interactive = showMap,
+            pageVisible = active,
             pinning = showMap && pinning,
             onMarkerClick = { id ->
                 if (showMap && !pinning && id != SEARCH_MARKER_ID) {
@@ -282,7 +292,7 @@ fun PlacesScreen(
             },
             onLongPress = { point -> if (showMap && !pinning) newSpot(point) },
             onLocation = { fix ->
-                val point = fix.point
+                val point = fix.point?.takeUnless { it.lat == 0.0 && it.lng == 0.0 }
                 if (showMap && point != null) {
                     PlaceMapSession.saveFix(point, fix.accuracyMeters, fix.address)
                     if (myLocation?.let { GeoUtils.distanceMeters(it, point) < 5.0 } != true) myLocation = point
@@ -299,7 +309,7 @@ fun PlacesScreen(
                 locating = false
                 setFollow(LocationFollow.FREE)
             },
-            onCenterMoving = { center -> if (pinning) pinnedPoint = center },
+            onCenterMoving = { center -> if (pinning && pinTick.accept()) pinnedPoint = center },
             onCenterChanged = { center, zoom ->
                 if (pinning) pinnedPoint = center
                 PlaceMapSession.camera = center
@@ -453,7 +463,7 @@ fun PlacesScreen(
             val buttons = buildList<@Composable () -> Unit> {
                 if (!pinning && mapEngine.available) add {
                     MapRoundButton(
-                        if (listOpen) Icons.Rounded.Map else Icons.AutoMirrored.Rounded.FormatListBulleted,
+                        if (listOpen) Lucide.Map else Lucide.List,
                         if (listOpen) "返回地图" else "查看点位列表",
                         plain = true,
                     ) { listOpen = !listOpen }
@@ -471,7 +481,7 @@ fun PlacesScreen(
                 }
                 if (showMap && !pinning) add {
                     MapRoundButton(
-                        if (follow == LocationFollow.HEADING_UP) Icons.Rounded.Navigation else Icons.Rounded.NearMe,
+                        if (follow == LocationFollow.HEADING_UP) Lucide.Navigation2 else Lucide.Navigation,
                         when {
                             locating -> "正在定位"
                             follow == LocationFollow.NORTH_UP -> "按设备朝向旋转"
@@ -534,7 +544,7 @@ private fun BrowsePanel(onSearch: () -> Unit, onAdd: () -> Unit) {
             Modifier.size(44.dp).clip(CircleShape).background(Accent).pressable(onClick = onAdd),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Add, "标注点位", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onPrimary)
+            Icon(Lucide.Plus, "标注点位", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onPrimary)
         }
     }
 }
@@ -551,7 +561,7 @@ private fun PlaceSearchBar(modifier: Modifier = Modifier, onSearch: () -> Unit) 
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Icons.Rounded.Search, null, Modifier.size(21.dp), tint = MapMuted)
+        Icon(Lucide.Search, null, Modifier.size(21.dp), tint = MapMuted)
         Text("搜索点位或地址", style = MaterialTheme.typography.bodyLarge, color = MapMuted)
     }
 }
@@ -600,7 +610,7 @@ private fun PlaceFilter(onlyStar: Boolean, kind: SpotKind?, onSelect: (Boolean, 
     val label = if (onlyStar) "收藏" else kind?.label
     Box {
         MapRoundButton(
-            Icons.Rounded.Tune,
+            Lucide.SlidersHorizontal,
             if (label == null) "筛选点位" else "筛选点位，当前为$label",
             tint = if (label == null) MaterialTheme.colorScheme.onSurface else Accent,
             plain = true,
@@ -612,18 +622,18 @@ private fun PlaceFilter(onlyStar: Boolean, kind: SpotKind?, onSelect: (Boolean, 
             }
             DropdownMenuItem(
                 text = { Text("全部点位") },
-                trailingIcon = { if (label == null) Icon(Icons.Rounded.Check, "已选", tint = Accent) },
+                trailingIcon = { if (label == null) Icon(Lucide.Check, "已选", tint = Accent) },
                 onClick = { select(false, null) },
             )
             DropdownMenuItem(
                 text = { Text("收藏") },
-                trailingIcon = { if (onlyStar) Icon(Icons.Rounded.Check, "已选", tint = Accent) },
+                trailingIcon = { if (onlyStar) Icon(Lucide.Check, "已选", tint = Accent) },
                 onClick = { select(true, null) },
             )
             SpotKind.entries.forEach { type ->
                 DropdownMenuItem(
                     text = { Text(type.label) },
-                    trailingIcon = { if (kind == type) Icon(Icons.Rounded.Check, "已选", tint = Accent) },
+                    trailingIcon = { if (kind == type) Icon(Lucide.Check, "已选", tint = Accent) },
                     onClick = { select(false, type) },
                 )
             }
@@ -639,6 +649,7 @@ private fun SpotMap(
     searchResult: MapSearchResult?,
     locationEnabled: Boolean,
     interactive: Boolean,
+    pageVisible: Boolean,
     pinning: Boolean,
     onMarkerClick: (String) -> Unit,
     onLongPress: (GeoPoint) -> Unit,
@@ -701,6 +712,11 @@ private fun SpotMap(
 
     LaunchedEffect(locationEnabled) {
         engine.setMyLocationEnabled(locationEnabled)
+    }
+
+    // 页面不在前台时停掉地图渲染循环，别让 TEXTURE 视图在后台空转 60fps
+    LaunchedEffect(pageVisible) {
+        engine.setVisible(pageVisible)
     }
 
     LaunchedEffect(pinning) {
@@ -768,7 +784,7 @@ private fun SpotListOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Icon(Icons.Rounded.Place, null, Modifier.size(34.dp), tint = SecondaryLabel)
+                Icon(Lucide.MapPin, null, Modifier.size(34.dp), tint = SecondaryLabel)
                 Spacer(Modifier.height(12.dp))
                 Text(if (filtered) "没有符合筛选的点位" else "还没有拍摄点位", style = MaterialTheme.typography.titleMedium)
                 if (!filtered) {
@@ -840,8 +856,8 @@ private fun SpotRow(
                     color = SecondaryLabel,
                 )
             }
-            IconButtonSmall(Icons.Rounded.Edit, SecondaryLabel, "编辑", onEdit)
-            IconButtonSmall(Icons.Rounded.DeleteOutline, MaterialTheme.colorScheme.error, "删除", onDelete)
+            IconButtonSmall(Lucide.Pencil, SecondaryLabel, "编辑", onEdit)
+            IconButtonSmall(Lucide.Trash2, MaterialTheme.colorScheme.error, "删除", onDelete)
         }
     }
 }
@@ -885,13 +901,13 @@ private fun SpotSummaryCard(
                 )
             }
             IconButtonSmall(
-                icon = if (spot.star) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                icon = if (spot.star) Icons.Rounded.Star else Lucide.Star,
                 tint = if (spot.star) Accent else SecondaryLabel,
                 description = if (spot.star) "取消收藏" else "收藏",
                 onClick = onToggleStar,
             )
-            if (sceneName != null) IconButtonSmall(Icons.Rounded.Edit, MapMuted, "编辑", onEdit)
-            IconButtonSmall(Icons.Rounded.Close, MapMuted, "关闭点位详情", onClose)
+            if (sceneName != null) IconButtonSmall(Lucide.Pencil, MapMuted, "编辑", onEdit)
+            IconButtonSmall(Lucide.X, MapMuted, "关闭点位详情", onClose)
         }
 
         if (spot.bestTime.isNotBlank() || spot.facing != null || spot.accuracyMeters > 0f) {
@@ -943,7 +959,7 @@ private fun SpotSummaryCard(
                 Text(sceneName?.let { "布光 · $it" } ?: "编辑档案", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             IosButton(onClick = onNavigate, modifier = Modifier.weight(1f)) {
-                Icon(Icons.Rounded.Navigation, null, Modifier.size(16.dp))
+                Icon(Lucide.Navigation2, null, Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("导航")
             }
@@ -990,7 +1006,7 @@ private fun StudioPlaceholder(modifier: Modifier = Modifier, onSwitchToSpot: () 
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        Icon(Icons.Rounded.Place, null, Modifier.size(36.dp), tint = SecondaryLabel)
+        Icon(Lucide.MapPin, null, Modifier.size(36.dp), tint = SecondaryLabel)
         Spacer(Modifier.height(14.dp))
         Text("影棚尚未开放", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(20.dp))
@@ -1079,5 +1095,23 @@ private fun openExternalNavigation(context: Context, spot: Spot) {
     candidates.forEach { uri ->
         val launched = runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }.isSuccess
         if (launched) return
+    }
+}
+
+/**
+ * 准星坐标刷新节流。
+ *
+ * 拖地图时 `onCameraChange` 每帧都回调，直接写 Compose 状态会让整页（地图、面板、
+ * 筛选条）跟着重组，拖动看着发飘。这里把坐标刷新压到 20fps——手指在动，数字照样
+ * 跟得上，但少了三分之二的重组。
+ */
+private class PinTick(private val intervalMs: Long = 50L) {
+    private var lastAt = 0L
+
+    fun accept(): Boolean {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastAt < intervalMs) return false
+        lastAt = now
+        return true
     }
 }

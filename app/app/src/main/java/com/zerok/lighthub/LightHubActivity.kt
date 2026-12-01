@@ -11,6 +11,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -32,6 +33,7 @@ import com.zerok.lighthub.ui.HomeScreen
 import com.zerok.lighthub.ui.theme.AppearanceMode
 import com.zerok.lighthub.ui.theme.AppBackground
 import com.zerok.lighthub.ui.theme.LightHubTheme
+import com.zerok.lighthub.ui.theme.pageTransition
 
 class LightHubActivity : ComponentActivity() {
 
@@ -110,7 +112,13 @@ private fun LightHubAppUi(
     // 这样控制页能自动拿到新能力（页签 / 色温范围），不会停留在旧对象上。
     var selectedId by remember { mutableStateOf<String?>(null) }
 
-    val driver = drivers.firstOrNull { it.device.id == selectedId }
+    // Keyed by id, so a driver rebuilt for a model change swaps in place without replaying the transition.
+    AnimatedContent(
+        targetState = selectedId?.takeIf { id -> drivers.any { it.device.id == id } },
+        transitionSpec = pageTransition { _, to -> to != null },
+        label = "control",
+    ) { shownId ->
+    val driver = drivers.firstOrNull { it.device.id == shownId }
     if (driver == null) {
         HomeScreen(
             drivers = drivers,
@@ -136,5 +144,6 @@ private fun LightHubAppUi(
                 repository.updateDevice(driver.device.id) { it.withLydModel(product) }
             },
         )
+    }
     }
 }

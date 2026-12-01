@@ -56,6 +56,8 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     private var bearingChanged: (Float) -> Unit = {}
     private var mapGesture: () -> Unit = {}
     private var resumed = false
+    private var visible = true
+    private var running = false
     private var locationEnabled = false
     private var locationFollow = LocationFollow.FREE
     private var locationIcon: BitmapDescriptor? = null
@@ -73,6 +75,9 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
         runCatching {
             MapsInitializer.updatePrivacyShow(context, true, true)
             MapsInitializer.updatePrivacyAgree(context, true)
+            // 只要平面：关掉地形起伏与等高线，既符合「不用 3D」的诉求，也少一层渲染。
+            MapsInitializer.setTerrainEnable(false)
+            MapsInitializer.setContourLIneEnable(false)
         }
         val initialCamera = pendingCamera ?: PlaceMapSession.camera?.let { camera(it, PlaceMapSession.zoom) }
             ?: PlaceMapSession.recentFix()?.let { camera(it, PlaceMapSession.DEFAULT_ZOOM) }
@@ -96,6 +101,8 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
             setRenderFps(60)
             uiSettings.isMyLocationButtonEnabled = false
             uiSettings.isIndoorSwitchEnabled = false
+            // 只做平面图：双指上下拖不再抬相机，同时关掉 3D 楼块（省 GPU，也更像一张平面地图）。
+            uiSettings.isTiltGesturesEnabled = false
             showBuildings(false)
             showIndoorMap(false)
             setOnMyLocationChangeListener { location ->
@@ -145,18 +152,24 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
                     // 加载完 + 恢复完之前的变化都是 SDK 自己的默认视角，报出去只会污染缓存。
                     if (!mapReady || pendingCamera != null) return
                     position ?: return
+                    // 平面模式的兜底：任何来源（手势残留、saved state）产生的俯仰都压回 0。
+                    if (position.tilt > 0.01f) {
+                        runCatching { aMap?.moveCamera(CameraUpdateFactory.changeTilt(0f)) }
+                    }
                     bearingChanged(position.bearing)
                     centerChanged(GeoPoint(position.target.latitude, position.target.longitude), position.zoom)
                 }
             })
-            // 地图加载完再把上次的相机贴回去。attach 时直接 moveCamera 会被首帧的默认视角覆盖。
+            // 地图加载完再把待恢复的相机贴回去。attach 时直接 moveCamera 会被首帧的默认视角覆盖。
+            // 注意必须直接操作 aMap：走 moveCamera() 时 mapReady 还是 false，会把相机又塞回
+            // pendingCamera 然后原样返回 —— 底图就永远停在 SDK 默认的全城视角。
             setOnMapLoadedListener {
                 val requested = pendingCamera
                 pendingCamera = null
-                if (requested != null && requested != initialCamera) {
-                    moveCamera(CameraUpdateFactory.newCameraPosition(requested))
-                }
                 mapReady = true
+                requested?.let { position ->
+                    aMap?.moveCamera(CameraUpdateFactory.newCameraPosition(position))
+                }
                 (requested ?: initialCamera)?.let { position ->
                     centerChanged(GeoPoint(position.target.latitude, position.target.longitude), position.zoom)
                     bearingChanged(position.bearing)
@@ -167,17 +180,29 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     }
 
     override fun resume() {
-        if (resumed || mapView == null) return
-        mapView?.onResume()
         resumed = true
-        applyLocationStyle()
+        syncRender()
     }
 
     override fun pause() {
-        if (!resumed) return
         resumed = false
+        syncRender()
+    }
+
+    override fun setVisible(visible: Boolean) {
+        if (this.visible == visible) return
+        this.visible = visible
+        syncRender()
+    }
+
+    /** 只有「页面可见 + Activity 在前台」时才让 MapView 跑渲染循环。 */
+    private fun syncRender() {
+        if (mapView == null) return
+        val shouldRun = resumed && visible
+        if (shouldRun == running) return
+        running = shouldRun
+        if (shouldRun) mapView?.onResume() else mapView?.onPause()
         applyLocationStyle()
-        mapView?.onPause()
     }
 
     override fun destroy() {
@@ -188,6 +213,7 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
         configuredFollow = null
         mapReady = false
         pendingCamera = null
+        running = false
         mapView?.onDestroy()
         mapView = null
         aMap = null
@@ -199,7 +225,7 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     }
 
     private fun camera(target: GeoPoint, zoom: Float, bearing: Float = 0f) =
-        CameraPosition.builder().target(LatLng(target.lat, target.lng)).zoom(zoom).bearing(bearing).build()
+        CameraPosition.builder().target(LatLng(target.lat, target.lng)).zoom(zoom).bearing(bearing).tilt(0f).build()
 
     override fun moveCamera(target: GeoPoint, zoom: Float, animate: Boolean, northUp: Boolean) {
         val position = camera(target, zoom, if (northUp) 0f else aMap?.cameraPosition?.bearing ?: 0f)
@@ -252,7 +278,7 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
 
     private fun applyLocationStyle() {
         val map = aMap ?: return
-        val enabled = locationEnabled && resumed
+        val enabled = locationEnabled && running
         if (enabled && configuredFollow != locationFollow) {
             val type = when (locationFollow) {
                 LocationFollow.FREE -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE_NO_CENTER
@@ -264,9 +290,11 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
                 .myLocationType(type)
                 .myLocationIcon(icon)
                 .anchor(0.5f, 0.5f)
-                .strokeColor(android.graphics.Color.TRANSPARENT)
-                .radiusFillColor(android.graphics.Color.TRANSPARENT)
-                .strokeWidth(0f)
+                // 不能传全透明：高德把 alpha=0 当作「没设置」，直接回落成默认的深蓝精度盘，
+                // 放到 19 级就成了一块盖住半个屏幕的实心圆。给个极低透明度把默认值压掉。
+                .strokeColor(0x14007AFF)
+                .radiusFillColor(0x08007AFF)
+                .strokeWidth(1f)
             configuredFollow = locationFollow
         }
         if (map.isMyLocationEnabled != enabled) map.isMyLocationEnabled = enabled

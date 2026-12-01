@@ -1,6 +1,13 @@
 package com.zerok.lighthub.ui.theme
 
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -88,14 +95,33 @@ val CardShape = RoundedCornerShape(16.dp)
 fun Modifier.subtleFill(shape: Shape = CardShape, selected: Boolean = false): Modifier =
     background(if (selected) Accent else Fill2, shape)
 
-/** Clickable with the iOS press feedback (dim) instead of a ripple. */
+/** Clickable with iOS-style press feedback (soft dim + spring shrink) instead of a ripple. */
 @Composable
 fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClick: () -> Unit): Modifier {
     val source = remember { MutableInteractionSource() }
     val pressed by source.collectIsPressedAsState()
-    val dim by animateFloatAsState(if (pressed) 0.55f else 1f, tween(if (pressed) 0 else 180), label = "press")
-    return graphicsLayer { alpha = dim }
-        .clickable(source, indication = null, enabled = enabled, role = role, onClick = onClick)
+    val dim by animateFloatAsState(if (pressed) 0.7f else 1f, tween(if (pressed) 90 else 220), label = "pressDim")
+    val scale by animateFloatAsState(
+        if (pressed) 0.97f else 1f,
+        spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+        label = "pressScale",
+    )
+    return graphicsLayer {
+        alpha = dim
+        scaleX = scale
+        scaleY = scale
+    }.clickable(source, indication = null, enabled = enabled, role = role, onClick = onClick)
+}
+
+/** Shared-axis "fade through" used for page switches: old page fades out first, new one slides in gently. */
+fun <S> pageTransition(
+    isForward: (from: S, to: S) -> Boolean = { _, _ -> true },
+): AnimatedContentTransitionScope<S>.() -> ContentTransform = {
+    val dir = if (isForward(initialState, targetState)) 1 else -1
+    (
+        fadeIn(tween(220, delayMillis = 70)) +
+            slideInHorizontally(spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow)) { dir * it / 8 }
+        ) togetherWith (fadeOut(tween(90)) + slideOutHorizontally(tween(160)) { -dir * it / 12 })
 }
 
 @Composable

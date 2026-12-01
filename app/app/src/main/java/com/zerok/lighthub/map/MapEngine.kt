@@ -20,6 +20,12 @@ interface MapEngine {
     fun pause()
     fun destroy()
 
+    /**
+     * 页面是否在前台可见。不可见时让 MapView 停止渲染：
+     * TextureView 即使 INVISIBLE，渲染线程仍会按 60fps 空转，白吃 GPU 和电。
+     */
+    fun setVisible(visible: Boolean) = Unit
+
     fun moveCamera(target: GeoPoint, zoom: Float = 16f, animate: Boolean = true, northUp: Boolean = false)
     fun resetNorth() = Unit
     fun followLocation(mode: LocationFollow) = Unit

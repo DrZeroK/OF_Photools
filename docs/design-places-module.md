@@ -228,6 +228,53 @@ Compose 侧用 `AndroidView` + `DisposableEffect` + `LifecycleEventObserver` 转
 
 另外，从表单返回时不应该再无条件 `moveCamera` 到定位点 —— 用户可能正停在某个点位上做决定。所以 `requestFix(centerOnFix)` 只在首次定位和手动点「我的位置」时为 true。
 
+### 4.7 只做平面图（2026-12-01）
+
+需求：不要 3D 倾斜，只要平面。四道开关一起关，缺一层都可能漏出斜视：
+
+1. `AMapOptions.tiltGesturesEnabled(false)` —— 建图时声明。
+2. `uiSettings.isTiltGesturesEnabled = false` —— 建图后再钉一次；只设 options 时偶尔会被后续
+   手势设置覆盖，双指上下拖仍能把相机抬起来。
+3. `showBuildings(false)` + `MapsInitializer.setTerrainEnable(false)` + `setContourLIneEnable(false)`
+   —— 关掉 3D 楼块、地形起伏和等高线。这一步对流畅度的帮助比关俯仰更大，高缩放级别下
+   楼块是最贵的一层。
+4. 兜底：`onCameraChangeFinish` 里若 `position.tilt > 0.01f`，直接 `CameraUpdateFactory.changeTilt(0f)`。
+   saved state、系统恢复之类绕过手势的俯仰也能压回平面。
+
+相机全部用 `CameraPosition.builder().tilt(0f)` 构造，避免「没设”被解释成「保持上次的倾斜」。
+
+**关于旋转**：这次只关俯仰，双指旋转（bearing）和指南针仍然保留——旋转后的地图依旧是平面。
+如果要求「永远北朝上」，把 `rotateGesturesEnabled` 一起关掉即可，指南针和朝向跟随要同时下线。
+
+### 4.8 卡顿排查结论
+
+先量再改，别凭感觉。测量方式：`screenrecord` 录屏 → 抽帧 PTS → 统计帧间隔分布。
+同一台 SM-T733、同一段拖动手势下：
+
+| 版本 | 中位帧间隔 | >33 ms 帧占比 | 最大间隔 |
+| --- | --- | --- | --- |
+| 全城视角（zoom≈11） | 18 ms | 13% | 46 ms |
+| 街道视角（zoom≈16.5） | 20–22 ms | 16–21% | 87–127 ms |
+| 关闭地形/等高线后 | 22 ms | 21% | 87 ms |
+
+同时 `dumpsys gfxinfo` 显示 Compose 层 0 个卡顿帧、每帧 5–9 ms。结论：
+
+- **瓶颈不在 Compose**，在高德的 GL 渲染线程（TextureMapView 按 1600×2560 全分辨率画矢量底图）。
+  改 UI 结构、拆重组、加 `remember` 都不会有可测量的收益。
+- 关闭 3D 楼块/地形是唯一能确定减少 GPU 工作量的开关；其余差异都在录屏噪声范围内。
+- 能继续做的：`setRenderFps(30)` 换取稳定帧率（会牺牲顺滑感）、换更轻的底图样式、
+  或隐藏底图 POI 文字（会伤可用性）。这三个都是取舍，不是纯优化。
+
+顺带修掉两个真 bug：
+
+1. **进地图总是全城视角**：`setOnMapLoadedListener` 里恢复相机时调用了公开的 `moveCamera()`，
+   而它在 `mapReady` 还是 false 时会把相机又塞回 `pendingCamera` 然后直接 return —— 相机永远不生效。
+   改成在回调里直接 `aMap.moveCamera(...)`。
+2. **定位图层会打断相机动画**：启定位（`isMyLocationEnabled = true`）会取消正在跑的
+   `animateCamera`，于是「居中到自己位置」停在原地。居中一律走 `animate = false`。
+3. **高德偶发 (0,0) 定位**：位置层重启时先回调一次 `lat=0,lng=0`，会被当成有效修复写进会话缓存，
+   下次进地图可能直接跳到几内亚湾。现在过滤掉 (0,0)。
+
 ---
 
 ## 5. 模块一 · 外景点位

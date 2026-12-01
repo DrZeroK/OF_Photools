@@ -1,5 +1,10 @@
 package com.zerok.lighthub.ui
 
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.ChevronLeft
+import com.composables.icons.lucide.Ellipsis
+import com.composables.icons.lucide.SlidersHorizontal
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
@@ -22,11 +27,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBackIosNew
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -235,12 +235,12 @@ fun ControlScreen(
                     }
                 },
                 navigationIcon = {
-                    NavIconButton(Icons.Rounded.ArrowBackIosNew, "返回", onBack, Modifier.padding(start = 4.dp))
+                    NavIconButton(Lucide.ChevronLeft, "返回", onBack, Modifier.padding(start = 4.dp))
                 },
                 actions = {
                     if (showModelMenu) {
                         Box(Modifier.padding(end = 4.dp)) {
-                            NavIconButton(Icons.Rounded.MoreHoriz, "更多", onClick = { menuOpen = true })
+                            NavIconButton(Lucide.Ellipsis, "更多", onClick = { menuOpen = true })
                             DropdownMenu(
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false },
@@ -249,7 +249,7 @@ fun ControlScreen(
                             ) {
                                 DropdownMenuItem(
                                     text = { Text("切换设备型号") },
-                                    leadingIcon = { Icon(Icons.Rounded.Tune, null) },
+                                    leadingIcon = { Icon(Lucide.SlidersHorizontal, null) },
                                     onClick = { menuOpen = false; modelDialog = true },
                                 )
                             }
@@ -356,7 +356,7 @@ fun ControlScreen(
                             }
                             if (selected) {
                                 Icon(
-                                    Icons.Rounded.Check,
+                                    Lucide.Check,
                                     "当前型号",
                                     tint = MaterialTheme.colorScheme.primary,
                                 )

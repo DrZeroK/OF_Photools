@@ -59,7 +59,8 @@ dependencies {
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
-    implementation(libs.androidx.compose.material.icons.extended)
+    implementation(libs.androidx.compose.material.icons.core)
+    implementation(libs.icons.lucide)
     implementation(libs.kotlinx.coroutines.android)
     implementation("no.nordicsemi.android:mesh:3.3.7")
     // 高德官方合包共享底层类，分别加入地图和搜索 SDK 会产生重复定义。
