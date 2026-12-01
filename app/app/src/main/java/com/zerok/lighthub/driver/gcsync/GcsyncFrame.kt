@@ -1,6 +1,21 @@
 package com.zerok.lighthub.driver.gcsync
 
-import kotlin.math.roundToInt
+import com.zerok.lighthub.driver.rust
+import com.zerok.lighthub.protocol.ffi.gcsyncAddressFromHex
+import com.zerok.lighthub.protocol.ffi.gcsyncAddressToHex
+import com.zerok.lighthub.protocol.ffi.gcsyncBind
+import com.zerok.lighthub.protocol.ffi.gcsyncBrightness
+import com.zerok.lighthub.protocol.ffi.gcsyncBuild
+import com.zerok.lighthub.protocol.ffi.gcsyncCct
+import com.zerok.lighthub.protocol.ffi.gcsyncCctStep
+import com.zerok.lighthub.protocol.ffi.gcsyncFan
+import com.zerok.lighthub.protocol.ffi.gcsyncFx
+import com.zerok.lighthub.protocol.ffi.gcsyncFxColor
+import com.zerok.lighthub.protocol.ffi.gcsyncHsi
+import com.zerok.lighthub.protocol.ffi.gcsyncOff
+import com.zerok.lighthub.protocol.ffi.gcsyncOn
+import com.zerok.lighthub.protocol.ffi.gcsyncTurbo
+import com.zerok.lighthub.protocol.ffi.gcsyncUnbind
 
 /**
  * GCSync (INKEE GC 系列) 广播负载，作为 Manufacturer Data（company id 0x004E）下发。
@@ -21,10 +36,11 @@ import kotlin.math.roundToInt
  *
  * 广播上限 31 字节：3 字节 Flags + 1 字节长度 + 1 字节类型 + 2 字节厂商 ID + 16 字节负载 = 23，
  * 仍在 legacy 上限内，因此不能附带设备名或 TxPower。
+ *
+ * 编码在 Rust 协议核心（protocol/src/gcsync.rs）。
  */
 object GcsyncFrame {
     const val MANUFACTURER_ID = 0x004E
-
     val PREFIX = byteArrayOf(0x7F, 0x6D, 0x3F, 0x65)
     const val VERSION = 0x06
     const val FRAME_SIZE = 16
@@ -43,7 +59,6 @@ object GcsyncFrame {
 
     const val CMD_BIND = 0x10
     const val CMD_UNBIND = 0x11
-
     /**
      * 开关命令字，2026-12-01 用一加 12 做受控空口抓包纠正：
      * 官方原厂 App `com.inkee.gcsync` 与片场灯光台 1.0.22 一致 —— **开 = 41、关 = 42**。
@@ -77,66 +92,35 @@ object GcsyncFrame {
         group: Int,
         cmd: Int,
         params: ByteArray = ByteArray(5),
-    ): ByteArray {
-        require(address.size == 3) { "address must be 3 bytes" }
-        require(params.size == 5) { "params must be 5 bytes" }
-        val out = ByteArray(FRAME_SIZE)
-        PREFIX.copyInto(out)
-        out[4] = seq.toByte()
-        out[5] = VERSION.toByte()
-        address.copyInto(out, 6)
-        out[9] = group.toByte()
-        out[10] = cmd.toByte()
-        params.copyInto(out, 11)
-        return out
-    }
-
-    private fun params(mode: Int, v1: Int = 0, v2: Int = 0, v3: Int = 0) =
-        byteArrayOf(0, mode.toByte(), v1.toByte(), v2.toByte(), v3.toByte())
+    ): ByteArray = rust { gcsyncBuild(seq, address, group, cmd, params) }
 
     /** 绑定：把 [address] + [group] 写给处于配对窗口（通电 10 秒内）的灯。 */
-    fun bind(seq: Int, address: ByteArray, group: Int) = build(
-        seq, BROADCAST_ADDRESS, GROUP_ANY, CMD_BIND,
-        byteArrayOf(address[0], address[1], address[2], group.toByte(), 0),
-    )
+    fun bind(seq: Int, address: ByteArray, group: Int) = rust { gcsyncBind(seq, address, group) }
 
     /** 解绑：cmd 0x11，参数与绑定对称，真机抓包确认（`... FE 11 49 70 01 02 00`）。 */
-    fun unbind(seq: Int, address: ByteArray, group: Int) = build(
-        seq, BROADCAST_ADDRESS, GROUP_ANY, CMD_UNBIND,
-        byteArrayOf(address[0], address[1], address[2], group.toByte(), 0),
-    )
+    fun unbind(seq: Int, address: ByteArray, group: Int) = rust { gcsyncUnbind(seq, address, group) }
 
-    fun on(seq: Int, address: ByteArray, group: Int) =
-        build(seq, address, group, CMD_ON, params(MODE_WHITE, 1))
+    fun on(seq: Int, address: ByteArray, group: Int) = rust { gcsyncOn(seq, address, group) }
 
-    fun off(seq: Int, address: ByteArray, group: Int) =
-        build(seq, address, group, CMD_OFF, params(MODE_WHITE, 1))
+    fun off(seq: Int, address: ByteArray, group: Int) = rust { gcsyncOff(seq, address, group) }
 
     /** @param value 亮度百分比 0..100（官方 App 直接下发该值）。 */
-    fun brightness(seq: Int, address: ByteArray, group: Int, value: Int) = build(
-        seq, address, group, CMD_BRIGHTNESS,
-        params(MODE_WHITE, 0, value.coerceIn(0, 100)),
-    )
+    fun brightness(seq: Int, address: ByteArray, group: Int, value: Int) =
+        rust { gcsyncBrightness(seq, address, group, value) }
 
     /** 色温 → 0..100 的档位（2700K → 0、6500K → 0x64）。特效帧里的「色温」参数共用这套映射。 */
-    fun cctStep(kelvin: Int): Int =
-        ((kelvin - MIN_KELVIN).toFloat() / KELVIN_STEP).roundToInt().coerceIn(0, 100)
+    fun cctStep(kelvin: Int): Int = gcsyncCctStep(kelvin)
 
     /** @param kelvin 2700..6500K，映射为 0..100 的档位（6500K → 0x64）。 */
     fun cct(seq: Int, address: ByteArray, group: Int, kelvin: Int): ByteArray =
-        build(seq, address, group, CMD_CCT, params(MODE_WHITE, cctStep(kelvin)))
+        rust { gcsyncCct(seq, address, group, kelvin) }
 
     /**
      * @param hue 0..360（实测 3° → `00 01 03`），sat / intensity 0..100。
      * 色相高字节放 params[0]：`4A hue>>8 01 hue&FF S I`（LightLink 6.0.1 `sendHsiOfficial`，256°+ 待真机抓包复核）。
      */
-    fun hsi(seq: Int, address: ByteArray, group: Int, hue: Int, sat: Int, intensity: Int = 0): ByteArray {
-        val h = hue.coerceIn(0, 360)
-        return build(
-            seq, address, group, CMD_HSI,
-            params(MODE_WHITE, h, sat.coerceIn(0, 100), intensity.coerceIn(0, 100)).also { it[0] = (h shr 8).toByte() },
-        )
-    }
+    fun hsi(seq: Int, address: ByteArray, group: Int, hue: Int, sat: Int, intensity: Int = 0): ByteArray =
+        rust { gcsyncHsi(seq, address, group, hue, sat, intensity) }
 
     /**
      * 白光组特效（官方图标 01..12，双色温 / 单色温灯只支持这一组）。
@@ -147,13 +131,8 @@ object GcsyncFrame {
      *
      * @param index 1..12
      */
-    fun fx(seq: Int, address: ByteArray, group: Int, index: Int, brightness: Int = 100, speed: Int = 100): ByteArray {
-        require(index in 1..12) { "白光组特效编号必须是 1..12，彩色组请用 fxColor()" }
-        return build(
-            seq, address, group, CMD_FX,
-            params(MODE_FX, index, brightness.coerceIn(0, 100), speed.coerceIn(0, 100)),
-        )
-    }
+    fun fx(seq: Int, address: ByteArray, group: Int, index: Int, brightness: Int = 100, speed: Int = 100): ByteArray =
+        rust { gcsyncFx(seq, address, group, index, brightness, speed) }
 
     /**
      * 彩色组特效（官方图标 21..24，只有彩色灯支持）。
@@ -165,33 +144,20 @@ object GcsyncFrame {
      *
      * @param index 21..24
      */
-    fun fxColor(seq: Int, address: ByteArray, group: Int, index: Int, brightness: Int = 100, speed: Int = 100): ByteArray {
-        require(index in 21..24) { "彩色组特效编号必须是 21..24" }
-        val mode = if (index <= 22) MODE_FX_HSI else MODE_FX
-        return build(
-            seq, address, group, CMD_FX_COLOR,
-            params(mode, index, brightness.coerceIn(0, 100), speed.coerceIn(0, 100)),
-        )
-    }
+    fun fxColor(seq: Int, address: ByteArray, group: Int, index: Int, brightness: Int = 100, speed: Int = 100): ByteArray =
+        rust { gcsyncFxColor(seq, address, group, index, brightness, speed) }
 
-    fun turbo(seq: Int, address: ByteArray, group: Int) =
-        build(seq, address, group, CMD_TURBO, params(MODE_WHITE, 1))
+    fun turbo(seq: Int, address: ByteArray, group: Int) = rust { gcsyncTurbo(seq, address, group) }
 
     /**
      * 风扇。GC30 的风扇面板只有「自动 / 手动」两档，对应 params[2] = 05 / 06：
      * - 自动：`A2 00 01 05 00 00`
      * - 手动：`A2 00 01 06 00 00`
      */
-    fun fan(seq: Int, address: ByteArray, group: Int, level: Int) =
-        build(seq, address, group, CMD_FAN, params(MODE_WHITE, level))
+    fun fan(seq: Int, address: ByteArray, group: Int, level: Int) = rust { gcsyncFan(seq, address, group, level) }
 
     /** 解析 `1A2B3C` / `1A:2B:3C` 为 3 字节地址。 */
-    fun addressFromHex(text: String): ByteArray {
-        val clean = text.replace(":", "").replace("-", "").trim()
-        require(clean.length == 6) { "地址必须是 6 位十六进制" }
-        return ByteArray(3) { clean.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
-    }
+    fun addressFromHex(text: String): ByteArray = rust { gcsyncAddressFromHex(text) }
 
-    fun addressToHex(address: ByteArray): String =
-        address.joinToString("") { "%02X".format(it) }
+    fun addressToHex(address: ByteArray): String = gcsyncAddressToHex(address)
 }

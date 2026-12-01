@@ -33,11 +33,12 @@ pub fn pack(fields: impl IntoIterator<Item = (i32, u32)>) -> Result<Payload> {
     let mut out = [0u8; 10];
     let mut pos = 0usize;
     for (value, width) in fields {
-        if value < 0 || value as i64 >= 1i64 << width {
+        // Widths past 62 bits can only fail the 80-bit total; the guards keep the shifts in range.
+        if value < 0 || (width < 63 && value as i64 >= 1i64 << width) {
             return Err(InvalidArgument("value does not fit its bit width"));
         }
         for i in 0..width {
-            if (value >> i) & 1 == 1 && pos < 80 {
+            if i < 32 && (value >> i) & 1 == 1 && pos < 80 {
                 out[pos / 8] |= 1 << (pos % 8);
             }
             pos += 1;

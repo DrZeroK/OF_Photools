@@ -1,5 +1,10 @@
 package com.zerok.lighthub.driver.lumin
 
+import com.zerok.lighthub.protocol.ffi.luminBrightness
+import com.zerok.lighthub.protocol.ffi.luminCct
+import com.zerok.lighthub.protocol.ffi.luminHsi
+import com.zerok.lighthub.protocol.ffi.luminPower
+
 /**
  * 印迹 Lumix / Lumin+ 常亮灯（SIG Mesh，vendor opcode 0xAE86C0）。
  *
@@ -11,29 +16,20 @@ package com.zerok.lighthub.driver.lumin
  * | 0x01 | 色温 | `K 低, K 高, tint+100` |
  * | 0x02 | 彩色 | `hue 低, hue 高, 饱和度` |
  * | 0x00 | 亮度 | `亮度×10 低, 高, 模式`（0 亮度 1 色温 2 彩色） |
+ *
+ * 编码在 Rust 协议核心（protocol/src/lumin.rs）。
  */
 object LuminFrame {
     const val SEND_OPCODE = 0xAE86C0
     const val COMPANY = 0xAE86
     const val OPCODE_BYTE = 0xC0
 
-    private fun packet(vararg body: Int): ByteArray {
-        val sum = body.sum()
-        val bytes = body.toMutableList()
-        bytes += sum and 0xFF
-        bytes += (sum shr 8) and 0xFF
-        return ByteArray(bytes.size) { bytes[it].toByte() }
-    }
+    fun power(on: Boolean): ByteArray = luminPower(on)
 
-    fun power(on: Boolean): ByteArray = packet(0x0D, if (on) 1 else 0)
+    fun cct(kelvin: Int, tint: Int): ByteArray = luminCct(kelvin, tint)
 
-    fun cct(kelvin: Int, tint: Int): ByteArray =
-        packet(0x01, kelvin and 0xFF, (kelvin shr 8) and 0xFF, (tint + 100).coerceIn(0, 200))
-
-    fun hsi(hue: Int, saturation: Int): ByteArray =
-        packet(0x02, hue and 0xFF, (hue shr 8) and 0xFF, saturation.coerceIn(0, 100))
+    fun hsi(hue: Int, saturation: Int): ByteArray = luminHsi(hue, saturation)
 
     /** @param brightness 0..1000（帧里是 ×10 的刻度） */
-    fun brightness(brightness: Int, mode: Int): ByteArray =
-        packet(0x00, brightness and 0xFF, (brightness shr 8) and 0xFF, mode)
+    fun brightness(brightness: Int, mode: Int): ByteArray = luminBrightness(brightness, mode)
 }

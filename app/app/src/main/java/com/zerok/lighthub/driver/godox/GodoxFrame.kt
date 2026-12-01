@@ -1,5 +1,11 @@
 package com.zerok.lighthub.driver.godox
 
+import com.zerok.lighthub.protocol.ffi.godoxBrightnessPair
+import com.zerok.lighthub.protocol.ffi.godoxCct
+import com.zerok.lighthub.protocol.ffi.godoxCrc8
+import com.zerok.lighthub.protocol.ffi.godoxHsi
+import com.zerok.lighthub.protocol.ffi.godoxPower
+
 /**
  * 神牛常亮灯的 Mesh 厂商帧（vendor opcode 0x0211F0，company 0x0211）。
  *
@@ -13,6 +19,7 @@ package com.zerok.lighthub.driver.godox
  *
  * bri 是整百分比，decimal 是 0.1% 位（只有 fractionalBrightness 机型写非 0）；
  * tint 是 −100..100 的绿品红偏移，帧里 +50 后按有符号字节写两遍。
+ * 编码在 Rust 协议核心（protocol/src/godox.rs）。
  */
 object GodoxFrame {
     const val SEND_OPCODE = 0x0211F0
@@ -22,57 +29,23 @@ object GodoxFrame {
     const val CMD_HSI = 0xF1
     const val CMD_POWER = 0xFE
 
-    private val table = IntArray(256) { init ->
-        var c = init
-        repeat(8) { c = if (c and 1 != 0) (c ushr 1) xor 0x8C else c ushr 1 }
-        c
-    }
-
-    fun crc8(data: ByteArray): Int {
-        var crc = 0
-        for (b in data) crc = table[crc xor (b.toInt() and 0xFF)]
-        return crc
-    }
-
-    private fun frame(vararg data: Int): ByteArray {
-        val body = ByteArray(data.size) { data[it].toByte() }
-        return body + crc8(body).toByte()
-    }
+    fun crc8(data: ByteArray): Int = godoxCrc8(data)
 
     /** 0 = 开，1 = 关。 */
-    fun power(on: Boolean): ByteArray =
-        frame(CMD_POWER, if (on) 0x00 else 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)
+    fun power(on: Boolean): ByteArray = godoxPower(on)
 
     /**
      * 色温帧。[brightness] 0..100，[decimal] 0..9，[kelvin] 取 100 的倍数（帧内写 K/100），
      * [tint] −100..100。
      */
     fun cct(brightness: Int, decimal: Int, kelvin: Int, tint: Int): ByteArray =
-        frame(
-            CMD_CCT,
-            brightness,
-            kelvin / 100,
-            tint + 50,
-            0x00,
-            tint,
-            decimal,
-        )
+        godoxCct(brightness, decimal, kelvin, tint)
 
     /** 彩色帧，hue 0..359、saturation 0..100。 */
     fun hsi(brightness: Int, decimal: Int, hue: Int, saturation: Int): ByteArray =
-        frame(
-            CMD_HSI,
-            brightness,
-            hue and 0xFF,
-            (hue ushr 8) and 0xFF,
-            saturation,
-            0x00,
-            decimal,
-        )
+        godoxHsi(brightness, decimal, hue, saturation)
 
     /** 0..1000 的亮度换成帧里的整百分比 + 0.1% 位。 */
-    fun brightnessPair(brightness: Int, fractional: Boolean): Pair<Int, Int> {
-        val tenths = if (fractional) brightness else (brightness / 10) * 10
-        return (tenths / 10) to (tenths % 10)
-    }
+    fun brightnessPair(brightness: Int, fractional: Boolean): Pair<Int, Int> =
+        godoxBrightnessPair(brightness, fractional).let { it.first to it.second }
 }

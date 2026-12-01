@@ -75,12 +75,17 @@ pub struct Status {
 impl Status {
     /// Effect codes 2 / 3 mean CCT / HSI mode; 4..46 are effects (reported as 4).
     pub fn mode(&self) -> Option<i32> {
-        match self.effect_code {
-            MODE_CCT => Some(MODE_CCT),
-            MODE_HSI => Some(MODE_HSI),
-            4..=46 => Some(0x04),
-            _ => None,
-        }
+        mode_of(self.effect_code)
+    }
+}
+
+/// Effect codes 2 / 3 mean CCT / HSI mode; 4..46 are effects (reported as 4).
+pub fn mode_of(effect_code: i32) -> Option<i32> {
+    match effect_code {
+        MODE_CCT => Some(MODE_CCT),
+        MODE_HSI => Some(MODE_HSI),
+        4..=46 => Some(0x04),
+        _ => None,
     }
 }
 

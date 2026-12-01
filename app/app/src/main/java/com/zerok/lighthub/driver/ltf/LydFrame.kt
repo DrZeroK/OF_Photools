@@ -2,7 +2,13 @@ package com.zerok.lighthub.driver.ltf
 
 import com.zerok.lighthub.core.model.EffectType
 import com.zerok.lighthub.core.model.LydAddress
-import kotlin.math.roundToInt
+import com.zerok.lighthub.driver.rust
+import com.zerok.lighthub.driver.toProtocol
+import com.zerok.lighthub.protocol.ffi.LydMode
+import com.zerok.lighthub.protocol.ffi.LydState
+import com.zerok.lighthub.protocol.ffi.lydEffectId
+import com.zerok.lighthub.protocol.ffi.lydEncode
+import com.zerok.lighthub.protocol.ffi.lydTemperature
 
 /**
  * 轻装时代 / 利亚迪 LTF「MODE2 遥控广播」帧（iBeacon 形态）。
@@ -27,6 +33,8 @@ import kotlin.math.roundToInt
  *
  * 与 GCSync 的关键区别：这是**全量状态帧**而不是命令帧，灯靠持续收到同一帧维持状态，
  * 所以驱动每次状态变化都要重编码整帧，且广播需持续占用（见 [LydBroadcastDriver]）。
+ *
+ * 编码在 Rust 协议核心（protocol/src/lyd.rs）。
  */
 object LydFrame {
     const val MANUFACTURER_ID = 0xFFFF
@@ -34,11 +42,6 @@ object LydFrame {
     const val GROUPS = "ABCDEF"
     const val MIN_KELVIN = 2500
     const val MAX_KELVIN = 9900
-
-    private val HEADER = byteArrayOf(
-        0x02, 0x15, 0xFA.toByte(), 0xA5.toByte(), 0x00, 0x00, 0x11, 0x11,
-        0xAB.toByte(), 0xCD.toByte(), 0x01, 0x23, 0xBE.toByte(), 0x89.toByte(),
-    )
 
     enum class Mode { CCT, HSI, FX }
 
@@ -57,49 +60,29 @@ object LydFrame {
     )
 
     /** 竞品 `temperature()`：按 100K 取整，钳到 2500..9900。 */
-    fun temperature(kelvin: Int): Int =
-        ((kelvin / 100.0).roundToInt() * 100).coerceIn(MIN_KELVIN, MAX_KELVIN)
+    fun temperature(kelvin: Int): Int = lydTemperature(kelvin)
 
     /**
      * 竞品的 effectId 与本项目 [LtfFrame.effectModsub] 恰好一一对应
      * （Flash=1 / Flash2=2 / TV=3 / Strobe1..3=12..14），直接复用。
      */
-    fun effectId(effect: EffectType): Int = LtfFrame.effectModsub(effect)
+    fun effectId(effect: EffectType): Int = lydEffectId(effect.toProtocol())
 
-    fun encode(address: LydAddress, state: State): ByteArray {
-        val frame = ByteArray(FRAME_SIZE)
-        HEADER.copyInto(frame)
-        putU32(frame, 14, address.channel)
-
-        val group = GROUPS.indexOf(address.group)
-        require(group >= 0) { "分组必须是 A..F" }
-        var major = group
-        var minor = 0
-        when (state.mode) {
-            Mode.CCT -> minor = temperature(state.kelvin) / 100 * 512
-            Mode.HSI -> {
-                major += 0x8000 + (state.saturation.coerceIn(0, 100) shl 8)
-                minor = state.hue.coerceIn(0, 360)
-            }
-            Mode.FX -> major += effectId(state.effect) * 8
-        }
-        putU16(frame, 18, major)
-        putU16(frame, 20, minor)
-        frame[22] = (if (state.power) state.brightness.coerceIn(0, 100) else 0).toByte()
-        return frame
+    fun encode(address: LydAddress, state: State): ByteArray = rust {
+        lydEncode(
+            address.channel,
+            address.group.toString(),
+            LydState(
+                power = state.power,
+                brightness = state.brightness,
+                mode = LydMode.entries[state.mode.ordinal],
+                kelvin = state.kelvin,
+                hue = state.hue,
+                saturation = state.saturation,
+                effect = state.effect.toProtocol(),
+            ),
+        )
     }
 
     fun hex(frame: ByteArray): String = frame.joinToString("") { "%02x".format(it) }
-
-    private fun putU16(b: ByteArray, offset: Int, value: Int) {
-        b[offset] = (value ushr 8).toByte()
-        b[offset + 1] = value.toByte()
-    }
-
-    private fun putU32(b: ByteArray, offset: Int, value: Int) {
-        b[offset] = (value ushr 24).toByte()
-        b[offset + 1] = (value ushr 16).toByte()
-        b[offset + 2] = (value ushr 8).toByte()
-        b[offset + 3] = value.toByte()
-    }
 }
