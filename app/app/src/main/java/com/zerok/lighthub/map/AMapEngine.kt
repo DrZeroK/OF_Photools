@@ -1,6 +1,7 @@
 package com.zerok.lighthub.map
 
 import android.content.Context
+import android.location.Location
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -11,8 +12,11 @@ import android.graphics.Shader
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import com.amap.api.location.AMapLocationClient
+import com.amap.api.location.AMapLocationClientOption
 import com.amap.api.maps.AMap
 import com.amap.api.maps.AMapOptions
+import com.amap.api.maps.LocationSource
 import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapsInitializer
 import com.amap.api.maps.TextureMapView
@@ -26,6 +30,7 @@ import com.amap.api.maps.model.MyLocationStyle
 import com.amap.api.services.core.LatLonPoint
 import com.amap.api.services.core.ServiceSettings
 import com.amap.api.services.poisearch.PoiSearchV2
+import com.zerok.lighthub.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -61,7 +66,25 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     private var locationEnabled = false
     private var locationFollow = LocationFollow.FREE
     private var locationIcon: BitmapDescriptor? = null
+    private var externalLocationClient: AMapLocationClient? = null
+    private var sourceListener: LocationSource.OnLocationChangedListener? = null
     private var configuredFollow: LocationFollow? = null
+
+    /**
+     * 高德地图图层按 Location.accuracy 画精度圆，误差几十米时就会盖住半屏。
+     * 自定义定位源向图层提供 accuracy 接近 0 的副本，真实误差仍通过 [locationChanged] 上报。
+     */
+    private val locationSource = object : LocationSource {
+        override fun activate(listener: LocationSource.OnLocationChangedListener) {
+            sourceListener = listener
+            startExternalLocationClient()
+        }
+
+        override fun deactivate() {
+            sourceListener = null
+            stopExternalLocationClient()
+        }
+    }
 
     /** 待恢复的相机位置。attach 时从 [PlaceMapSession] 取，地图加载完成后贴回去。 */
     private var pendingCamera: CameraPosition? = null
@@ -105,15 +128,8 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
             uiSettings.isTiltGesturesEnabled = false
             showBuildings(false)
             showIndoorMap(false)
-            setOnMyLocationChangeListener { location ->
-                if (locationEnabled && location != null && location.latitude.isFinite() && location.longitude.isFinite()) {
-                    locationChanged(LocationFix(
-                        GeoPoint(location.latitude, location.longitude),
-                        location.accuracy,
-                        location.extras?.getString("address"),
-                    ))
-                }
-            }
+            // 替换 SDK 内部定位源：只喂给它极小 accuracy，从根源上消除巨型精度盘。
+            setLocationSource(locationSource)
             val slop = ViewConfiguration.get(container.context).scaledTouchSlop.toFloat()
             var downX = 0f
             var downY = 0f
@@ -207,6 +223,8 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
 
     override fun destroy() {
         pause()
+        stopExternalLocationClient()
+        sourceListener = null
         markers.clear()
         iconCache.clear()
         locationIcon = null
@@ -279,25 +297,74 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     private fun applyLocationStyle() {
         val map = aMap ?: return
         val enabled = locationEnabled && running
-        if (enabled && configuredFollow != locationFollow) {
-            val type = when (locationFollow) {
-                LocationFollow.FREE -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE_NO_CENTER
-                LocationFollow.NORTH_UP -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE
-                LocationFollow.HEADING_UP -> MyLocationStyle.LOCATION_TYPE_MAP_ROTATE
-            }
-            val icon = locationIcon ?: BitmapDescriptorFactory.fromBitmap(locationDot()).also { locationIcon = it }
-            map.myLocationStyle = MyLocationStyle()
-                .myLocationType(type)
-                .myLocationIcon(icon)
-                .anchor(0.5f, 0.5f)
-                // 不能传全透明：高德把 alpha=0 当作「没设置」，直接回落成默认的深蓝精度盘，
-                // 放到 19 级就成了一块盖住半个屏幕的实心圆。给个极低透明度把默认值压掉。
-                .strokeColor(0x14007AFF)
-                .radiusFillColor(0x08007AFF)
-                .strokeWidth(1f)
-            configuredFollow = locationFollow
-        }
+        // 先切换图层状态：这会触发自定义 LocationSource 的 activate/deactivate。
         if (map.isMyLocationEnabled != enabled) map.isMyLocationEnabled = enabled
+        if (!enabled) {
+            configuredFollow = null
+            return
+        }
+        // 启用定位图层可能重置样式，因此放在 isMyLocationEnabled 之后重新设置。
+        if (configuredFollow == locationFollow) return
+        val type = when (locationFollow) {
+            LocationFollow.FREE -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE_NO_CENTER
+            LocationFollow.NORTH_UP -> MyLocationStyle.LOCATION_TYPE_LOCATION_ROTATE
+            LocationFollow.HEADING_UP -> MyLocationStyle.LOCATION_TYPE_MAP_ROTATE
+        }
+        val icon = locationIcon ?: BitmapDescriptorFactory.fromBitmap(locationDot()).also { locationIcon = it }
+        map.myLocationStyle = MyLocationStyle()
+            .myLocationType(type)
+            .myLocationIcon(icon)
+            .anchor(0.5f, 0.5f)
+            .strokeColor(0x01000000)
+            .radiusFillColor(0x01000000)
+            .strokeWidth(0f)
+        configuredFollow = locationFollow
+    }
+
+    private fun startExternalLocationClient() {
+        stopExternalLocationClient()
+        if (BuildConfig.AMAP_KEY.isBlank()) return
+        runCatching {
+            AMapLocationClient.updatePrivacyShow(context, true, true)
+            AMapLocationClient.updatePrivacyAgree(context, true)
+            AMapLocationClient.setApiKey(BuildConfig.AMAP_KEY)
+            val client = AMapLocationClient(context.applicationContext)
+            val option = AMapLocationClientOption().apply {
+                setLocationMode(AMapLocationClientOption.AMapLocationMode.Hight_Accuracy)
+                setOnceLocation(false)
+                setNeedAddress(true)
+                setSensorEnable(true)
+                setHttpTimeOut(10_000L)
+                setInterval(2_000L)
+            }
+            client.setLocationOption(option)
+            client.setLocationListener { fix ->
+                if (externalLocationClient !== client || fix == null || fix.errorCode != 0) return@setLocationListener
+                val lat = fix.latitude
+                val lng = fix.longitude
+                if (!lat.isFinite() || !lng.isFinite() || (lat == 0.0 && lng == 0.0)) return@setLocationListener
+                // 业务层用真实误差和地址；地图图层用 0.1m 的副本，精度圆就只有一个像素。
+                locationChanged(LocationFix(GeoPoint(lat, lng), fix.accuracy, fix.address ?: fix.poiName))
+                val displayFix = Location(fix.provider ?: "lighthub").apply {
+                    setLatitude(lat)
+                    setLongitude(lng)
+                    setAccuracy(0.1f)
+                    setBearing(fix.bearing)
+                    setTime(fix.time)
+                    fix.extras?.let { setExtras(android.os.Bundle(it)) }
+                }
+                sourceListener?.onLocationChanged(displayFix)
+            }
+            externalLocationClient = client
+            client.startLocation()
+        }
+    }
+
+    private fun stopExternalLocationClient() {
+        val client = externalLocationClient ?: return
+        externalLocationClient = null
+        runCatching { client.stopLocation() }
+        runCatching { client.onDestroy() }
     }
 
     private fun locationDot(): Bitmap {

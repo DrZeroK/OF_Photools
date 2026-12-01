@@ -59,6 +59,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import com.zerok.lighthub.ui.theme.iosSpring
 import com.zerok.lighthub.ui.theme.IosGreen
 import com.zerok.lighthub.ui.theme.Fill2
 import com.zerok.lighthub.ui.theme.Fill3
@@ -302,10 +310,22 @@ fun ControlScreen(
 
             SurfaceCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 // tabs 可能为空（只有亮度的灯），此时仍显示亮度滑杆。
-                when (tabs.getOrNull(tab)) {
-                    null, LightMode.CCT -> CctSection(driver, online, run)
-                    LightMode.HSI -> HsiSection(driver, online, run)
-                    LightMode.EFFECTS -> EffectSection(driver, online, run)
+                // Like a UISegmentedControl-driven view: contents cross-fade while the card resizes on a spring.
+                AnimatedContent(
+                    targetState = tabs.getOrNull(tab),
+                    transitionSpec = {
+                        (fadeIn(iosSpring()) togetherWith fadeOut(iosSpring()))
+                            .using(SizeTransform(clip = false) { _, _ -> iosSpring(IntSize.VisibilityThreshold) })
+                    },
+                    label = "controlMode",
+                ) { mode ->
+                    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        when (mode) {
+                            null, LightMode.CCT -> CctSection(driver, online, run)
+                            LightMode.HSI -> HsiSection(driver, online, run)
+                            LightMode.EFFECTS -> EffectSection(driver, online, run)
+                        }
+                    }
                 }
             }
 

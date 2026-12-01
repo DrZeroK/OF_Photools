@@ -33,21 +33,21 @@ import com.zerok.lighthub.ui.theme.LocalDarkAppearance
  * 过曝 BSC 没有公开的官方 logo，退回自绘字标。
  *
  * 深色模式：牌位底色变成 #1F1F21，黑色/深色字标只剩 ≈1.2:1 对比度，等于看不见，
- * 所以 11 家全部备了 `*_white` 反白版（纯白剪影，alpha 与原图一致）。默认深色一律用白版，
- * 整套视觉更统一；想退回"只反白深色字标、彩色品牌保留品牌色"，把
- * [WHITE_IN_DARK_ALL] 改成 false 即可，白版资源都在，不会缺图。
+ * 这 6 家改用 `*_white` 反白版（纯白剪影，alpha 与原图一致）。其余 5 家的主色本身
+ * 在深牌位上够亮（≥3:1），保留品牌色更容易认，不做反白。
  */
 
-/** true：深色模式 11 家全用白版；false：只反白对比度不足的几家（见 [KEEP_COLOR_IN_DARK]）。 */
-private const val WHITE_IN_DARK_ALL = true
+/** true：深色模式 11 家全用白版；false：只反白对比度不足的几家（见 [keepBrandColor]）。 */
+private const val WHITE_IN_DARK_ALL = false
 
-/** 主色在深牌位 #1F1F21 上对比度 ≥3:1，只有 [WHITE_IN_DARK_ALL] = false 时才保留品牌色。 */
-private val KEEP_COLOR_IN_DARK = setOf(
-    Brand.NANLINK, Brand.GODOX, Brand.JINBEI, Brand.ULANZI, Brand.ZHIYUN,
-)
+/** 主色在深牌位 #1F1F21 上仍有余量的品牌，深色下保持品牌色。 */
+private fun keepBrandColor(brand: Brand): Boolean = when (brand) {
+    Brand.NANLINK, Brand.GODOX, Brand.JINBEI, Brand.ULANZI, Brand.ZHIYUN -> true
+    else -> false
+}
 
 private fun logoRes(brand: Brand, dark: Boolean): Int? {
-    val useWhite = dark && (WHITE_IN_DARK_ALL || brand !in KEEP_COLOR_IN_DARK)
+    val useWhite = dark && !keepBrandColor(brand)
     return if (useWhite) whiteLogoRes(brand) else colorLogoRes(brand)
 }
 

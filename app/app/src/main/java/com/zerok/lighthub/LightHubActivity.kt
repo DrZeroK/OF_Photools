@@ -11,7 +11,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -33,7 +32,7 @@ import com.zerok.lighthub.ui.HomeScreen
 import com.zerok.lighthub.ui.theme.AppearanceMode
 import com.zerok.lighthub.ui.theme.AppBackground
 import com.zerok.lighthub.ui.theme.LightHubTheme
-import com.zerok.lighthub.ui.theme.pageTransition
+import com.zerok.lighthub.ui.theme.PushHost
 
 class LightHubActivity : ComponentActivity() {
 
@@ -113,9 +112,9 @@ private fun LightHubAppUi(
     var selectedId by remember { mutableStateOf<String?>(null) }
 
     // Keyed by id, so a driver rebuilt for a model change swaps in place without replaying the transition.
-    AnimatedContent(
-        targetState = selectedId?.takeIf { id -> drivers.any { it.device.id == id } },
-        transitionSpec = pageTransition { _, to -> to != null },
+    PushHost(
+        target = selectedId?.takeIf { id -> drivers.any { it.device.id == id } },
+        isForward = { _, to -> to != null },
         label = "control",
     ) { shownId ->
     val driver = drivers.firstOrNull { it.device.id == shownId }

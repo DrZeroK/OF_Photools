@@ -104,7 +104,30 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import com.zerok.lighthub.ui.theme.pageTransition
+import com.zerok.lighthub.ui.theme.PushHost
+import com.zerok.lighthub.ui.theme.iosBouncy
+import com.zerok.lighthub.ui.theme.iosSpring
+import com.zerok.lighthub.ui.theme.siblingTransition
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
@@ -225,6 +248,15 @@ private fun LightDriver.snapshot(): DeviceAction {
     )
 }
 
+/** Navigation depth, so going from 产品型号 back to 品牌 plays as a pop, not a push. */
+private val Overlay?.depth: Int
+    get() = when (this) {
+        null -> 0
+        is Overlay.AddProduct -> 2
+        is Overlay.AddBrand -> 3
+        else -> 1
+    }
+
 private data class BrandOption(val label: String, val brand: Brand, val hint: String)
 
 private val BRAND_OPTIONS = listOf(
@@ -277,10 +309,10 @@ fun HomeScreen(
         }
     }
 
-    // Opening a page slides in from the right, going back from the left.
-    AnimatedContent(
-        targetState = overlay,
-        transitionSpec = pageTransition { _, to -> to != null },
+    // iOS push / pop between the home page and its sub-pages.
+    PushHost(
+        target = overlay,
+        isForward = { from, to -> to.depth >= from.depth },
         label = "overlay",
     ) { current ->
         if (current != null) {
@@ -513,7 +545,7 @@ fun HomeScreen(
                     )
                 }
             }
-            return@AnimatedContent
+            return@PushHost
         }
 
         val context = LocalContext.current
@@ -548,11 +580,14 @@ fun HomeScreen(
             message = "已删除场景 ${scene.name}"
         }
 
-        val background = if (section == 0) Modifier.homeBackground(LocalDarkAppearance.current) else Modifier
-        Column(Modifier.fillMaxSize().then(background).statusBarsPadding()) {
-            // The bottom bar owns the navigation-bar inset; screens below must not pad for it again.
-            Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
-                if (placesOpened) {
+        val dark = LocalDarkAppearance.current
+        // Measured tab-bar height: the places map lives under every page and must end where the bar starts.
+        var barHeight by remember { mutableStateOf(0.dp) }
+        val density = LocalDensity.current
+        Box(Modifier.fillMaxSize()) {
+        if (placesOpened) {
+            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
                     PlacesScreen(
                         places = places,
                         scenes = scenes,
@@ -567,12 +602,15 @@ fun HomeScreen(
                         },
                     )
                 }
-                if (section != 1) {
-                    AnimatedContent(
-                        targetState = openScene?.id,
-                        transitionSpec = pageTransition { _, to -> to != null },
-                        label = "scene",
-                    ) { sceneId ->
+                Spacer(Modifier.height(barHeight))
+            }
+        }
+        // iOS push into a scene: like hidesBottomBarWhenPushed, the scene page covers the tab bar too.
+        PushHost(
+            target = openScene?.id,
+            isForward = { _, to -> to != null },
+            label = "scene",
+        ) { sceneId ->
                     // Re-derived from the animated state so the outgoing page keeps showing what it showed.
                     @Suppress("NAME_SHADOWING")
                     val openScene = scenes.firstOrNull { it.id == sceneId }
@@ -580,6 +618,11 @@ fun HomeScreen(
                     val page = if (openScene != null) (if (SceneSession.tab == 0) 0 else 2) else if (section == 0) tab else section + 2
                     val shownDrivers = remember(openScene, drivers) { if (openScene == null) drivers else sceneDrivers(openScene, drivers) }
                     val shownShortcuts = remember(openScene, shortcuts) { shortcuts.filter { it.sceneId == openScene?.id } }
+                    val pageBackground = if (section == 0 || openScene != null) Modifier.homeBackground(dark) else Modifier
+                    Column(Modifier.fillMaxSize().then(pageBackground).statusBarsPadding()) {
+                    // The bottom bar owns the navigation-bar inset; screens below must not pad for it again.
+                    Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
+                    if (section != 1 || openScene != null) {
                     Column(Modifier.fillMaxSize()) {
                         if (openScene != null) {
                             Row(
@@ -739,7 +782,13 @@ fun HomeScreen(
                         AnimatedContent(
                             targetState = page,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
-                            transitionSpec = pageTransition { from, to -> to > from },
+                            transitionSpec = {
+                                if (initialState <= 2 && targetState <= 2) {
+                                    siblingTransition<Int> { from, to -> to > from }.invoke(this)
+                                } else {
+                                    EnterTransition.None togetherWith ExitTransition.None
+                                }
+                            },
                             label = "tab",
                         ) { page ->
                             when (page) {
@@ -814,29 +863,26 @@ fun HomeScreen(
                         }
                     }
                     }
-                }
+                    }
+                    if (openScene == null) {
+                        BottomBar(
+                            selected = section,
+                            modifier = Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } },
+                        ) {
+                            if (it == 1) placesOpened = true
+                            section = it
+                        }
+                    }
+                    }
+        }
 
-                message?.let {
-                    Text(
-                        text = it,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 24.dp, start = 16.dp, end = 16.dp)
-                            .clip(CircleShape)
-                            .background(Fill2)
-                            .padding(horizontal = 18.dp, vertical = 10.dp),
-                        color = MaterialTheme.colorScheme.onSurface,
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                }
-            }
-
-            if (openScene == null) {
-                BottomBar(section) {
-                    if (it == 1) placesOpened = true
-                    section = it
-                }
-            }
+        Toast(
+            message = message,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = (if (openScene == null) barHeight else 0.dp) + 24.dp, start = 16.dp, end = 16.dp)
+                .navigationBarsPadding(),
+        )
         }
 
         renaming?.let { target ->
@@ -906,9 +952,9 @@ private val BOTTOM_ITEMS = listOf(
 )
 
 @Composable
-private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
+private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .background(Fill1)
             .navigationBarsPadding()
@@ -916,7 +962,17 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
     ) {
         BOTTOM_ITEMS.forEachIndexed { index, (label, icon) ->
             val active = index == selected
-            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(220), label = "barColor")
+            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(120), label = "barColor")
+            // iOS 17+ tab bar: the picked symbol does a quick bounce; nothing else animates.
+            val bounce = remember { Animatable(1f) }
+            var shown by remember { mutableStateOf(false) }
+            LaunchedEffect(active) {
+                if (active && shown) {
+                    bounce.snapTo(0.8f)
+                    bounce.animateTo(1f, spring(dampingRatio = 0.42f, stiffness = 700f))
+                }
+                shown = true
+            }
             Column(
                 Modifier
                     .weight(1f)
@@ -926,7 +982,15 @@ private fun BottomBar(selected: Int, onSelect: (Int) -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             ) {
-                Icon(icon, null, Modifier.size(24.dp), tint = color)
+                Icon(
+                    icon,
+                    null,
+                    Modifier.size(24.dp).graphicsLayer {
+                        scaleX = bounce.value
+                        scaleY = bounce.value
+                    },
+                    tint = color,
+                )
                 Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp, lineHeight = 17.sp), color = color)
             }
         }
@@ -1012,16 +1076,29 @@ private fun MineRow(title: String, onClick: () -> Unit) {
 /** Underlined text tabs (amaran): selected is white and bold, the rest grey. */
 @Composable
 private fun TopTabs(titles: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    // Where each tab's underline sits (relative to the tab row); one shared underline glides between them.
+    val slots = remember { mutableStateMapOf<Int, Offset>() }
+    // Plain holders, not state: the row and each underline slot; whichever callback fires last fills [slots].
+    val row = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val marks = remember { HashMap<Int, LayoutCoordinates>() }
+    fun measure() {
+        val r = row[0]?.takeIf { it.isAttached } ?: return
+        marks.forEach { (i, c) -> if (c.isAttached) slots[i] = r.localPositionOf(c, Offset.Zero) }
+    }
+    val target = slots[selected]
+    val underline = remember { Animatable(Offset.Zero, Offset.VectorConverter) }
+    var placed by remember { mutableStateOf(false) }
+    LaunchedEffect(target) {
+        if (target == null) return@LaunchedEffect
+        if (!placed) underline.snapTo(target) else underline.animateTo(target, iosBouncy())
+        placed = true
+    }
     // Scrolls instead of clipping when large font scale + narrow screen leave too little room.
-    Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    Box(modifier.horizontalScroll(rememberScrollState()).onGloballyPositioned { row[0] = it; measure() }) {
+    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         titles.forEachIndexed { index, title ->
             val active = index == selected
-            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(220), label = "tabColor")
-            val bar by animateDpAsState(
-                if (active) 18.dp else 0.dp,
-                spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
-                label = "tabBar",
-            )
+            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(180), label = "tabColor")
             Column(
                 Modifier
                     .pressable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(index) }
@@ -1040,15 +1117,27 @@ private fun TopTabs(titles: List<String>, selected: Int, onSelect: (Int) -> Unit
                     color = color,
                     maxLines = 1,
                 )
-                Box(
+                Spacer(
                     Modifier
                         .padding(top = 5.dp)
-                        .size(width = bar, height = 3.dp)
-                        .clip(CircleShape)
-                        .background(Accent),
+                        .size(width = 18.dp, height = 3.dp)
+                        .onGloballyPositioned { coords ->
+                            marks[index] = coords
+                            measure()
+                        },
                 )
             }
         }
+    }
+    if (placed) {
+        Box(
+            Modifier
+                .offset { IntOffset(underline.value.x.roundToInt(), underline.value.y.roundToInt()) }
+                .size(width = 18.dp, height = 3.dp)
+                .clip(CircleShape)
+                .background(Accent),
+        )
+    }
     }
 }
 
@@ -1387,6 +1476,30 @@ private fun LightBadge(icon: ImageVector, light: Color?, size: androidx.compose.
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, null, Modifier.size(size * 0.55f), tint = light ?: SecondaryLabel)
+    }
+}
+
+/** HUD pill: springs up and in, fades and shrinks away; keeps showing the last text while leaving. */
+@Composable
+private fun Toast(message: String?, modifier: Modifier = Modifier) {
+    var last by remember { mutableStateOf(message) }
+    if (message != null) last = message
+    AnimatedVisibility(
+        visible = message != null,
+        modifier = modifier,
+        enter = fadeIn(iosSpring()) + scaleIn(iosBouncy(), initialScale = 0.85f) +
+            slideInVertically(iosBouncy(IntOffset.VisibilityThreshold)) { it / 2 },
+        exit = fadeOut(iosSpring()) + scaleOut(iosSpring(), targetScale = 0.92f),
+    ) {
+        Text(
+            text = last.orEmpty(),
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Fill2)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }
 

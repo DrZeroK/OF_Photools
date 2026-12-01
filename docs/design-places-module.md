@@ -212,8 +212,8 @@ Compose 侧用 `AndroidView` + `DisposableEffect` + `LifecycleEventObserver` 转
 ### 4.5 定位
 
 - 权限：`ACCESS_FINE_LOCATION` + `ACCESS_COARSE_LOCATION`（清单里原来那条是给 BLE 用的 `maxSdkVersion=30`，已换成不带上限的新声明），加上 `INTERNET` / `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` / `CHANGE_WIFI_STATE`。**不申请后台定位**。
-- 三档降级：授权 → 蓝点 + 精度圈 + 罗盘；拒绝 → 顶部提示「可长按地图手动标注」；无 key → 不弹权限框、不请求定位（拿不到结果只会变噪音）。
-- 精度必须显式展示：标注栏写「GPS 精度 ±12 m」，编辑页在精度 > 20 m 时提示「建议回到地图用准星再对一次」。
+- 三档降级：授权 → 蓝点 + 罗盘（不画大精度圈）；拒绝 → 顶部提示「可长按地图手动标注」；无 key → 不弹权限框、不请求定位（拿不到结果只会变噪音）。
+- 精度必须显式展示：标注栏写「GPS 精度 ±12 m」，编辑页在精度 > 20 m 时提示「建议回到地图用准星再对一次」；地图上的圆盘会在高缩放级别遮住道路，故不再用图形表达误差。
 - 室内（影棚）GPS 只能到楼栋：详情必须有 `floor / entrance` 两个字段，导航只导到楼，最后一段靠文字 + 入口照片。
 
 ### 4.6 相机与会话状态（真机上抓出来的坑）
@@ -275,6 +275,22 @@ Compose 侧用 `AndroidView` + `DisposableEffect` + `LifecycleEventObserver` 转
 3. **高德偶发 (0,0) 定位**：位置层重启时先回调一次 `lat=0,lng=0`，会被当成有效修复写进会话缓存，
    下次进地图可能直接跳到几内亚湾。现在过滤掉 (0,0)。
 
+### 4.9 巨型定位精度盘修复（2026-12-01）
+
+OPPO PJD110 真机上，定位误差几十米时，高德按 `Location.accuracy` 画出的蓝紫圆盘会盖住半屏。
+实测三个无效方案：把填充/描边 alpha 调低（新版 SDK 会忽略 alpha）、`strokeWidth(0f)`、
+`showMyLocation(false)`（只隐藏蓝点，精度盘仍绘制）。
+
+最终改为**自定义 `LocationSource`**：
+
+- 用独立 `AMapLocationClient` 持续定位，保留真实 `accuracy`、地址和逆地理信息给业务层。
+- 交给地图图层的 `Location` 副本把 `accuracy` 固定为 `0.1f`，精度圆因此只有一个像素。
+- 原生蓝点、方向锥、跟随模式和指南针全部保留；图层样式仍设 `strokeWidth(0f)` 兜底。
+- 定位源随 `activate/deactivate` 启停，并过滤偶发的 `(0,0)` 坐标；销毁地图时释放客户端。
+
+真机复测覆盖「冷启动首次进入 → 切页返回 → 朝向跟随 → 恢复北朝上」：圆盘未再出现，
+蓝点、定位居中、附近街区视角及底部控件均正常。
+
 ---
 
 ## 5. 模块一 · 外景点位
@@ -286,7 +302,7 @@ Compose 侧用 `AndroidView` + `DisposableEffect` + `LifecycleEventObserver` 转
 │  [外景|影棚]              [定位][列表] │  ← 悬浮控件
 │  [全部][收藏][海景][山野][城市]…       │  ← 筛选 chips
 │              · ·  · ·                 │
-│        ● 我的位置（精度圈）            │
+│        ● 我的位置                     │
 │      📍        📍(选中)                │
 │                                       │
 │  ┌─────────────────────────────────┐  │

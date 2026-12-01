@@ -1,13 +1,6 @@
 package com.zerok.lighthub.ui.theme
 
-import androidx.compose.animation.AnimatedContentTransitionScope
-import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -103,7 +96,7 @@ fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClic
     val dim by animateFloatAsState(if (pressed) 0.7f else 1f, tween(if (pressed) 90 else 220), label = "pressDim")
     val scale by animateFloatAsState(
         if (pressed) 0.97f else 1f,
-        spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+        spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
         label = "pressScale",
     )
     return graphicsLayer {
@@ -111,17 +104,6 @@ fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClic
         scaleX = scale
         scaleY = scale
     }.clickable(source, indication = null, enabled = enabled, role = role, onClick = onClick)
-}
-
-/** Shared-axis "fade through" used for page switches: old page fades out first, new one slides in gently. */
-fun <S> pageTransition(
-    isForward: (from: S, to: S) -> Boolean = { _, _ -> true },
-): AnimatedContentTransitionScope<S>.() -> ContentTransform = {
-    val dir = if (isForward(initialState, targetState)) 1 else -1
-    (
-        fadeIn(tween(220, delayMillis = 70)) +
-            slideInHorizontally(spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMediumLow)) { dir * it / 8 }
-        ) togetherWith (fadeOut(tween(90)) + slideOutHorizontally(tween(160)) { -dir * it / 12 })
 }
 
 @Composable
@@ -401,10 +383,10 @@ fun IosSwitch(
 ) {
     // 开关「开」用主题强调色（元火红），与分段控件 / 按钮的选中态保持同一个视觉语言；
     // 系统绿只在状态指示（如「已连接」）里用，避免和可操作控件的强调色混淆。
-    val track by animateColorAsState(if (checked) Accent else Fill3, label = "switchTrack")
+    val track by animateColorAsState(if (checked) Accent else Fill3, tween(250), label = "switchTrack")
     val knob by animateDpAsState(
         if (checked) 22.dp else 2.dp,
-        spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMedium),
+        spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
         label = "switchKnob",
     )
     Box(
