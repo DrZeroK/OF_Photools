@@ -10,7 +10,11 @@ import com.zerok.lighthub.core.model.LydAddress
 import com.zerok.lighthub.core.model.currentLydModel
 import com.zerok.lighthub.core.model.withLydModel
 import com.zerok.lighthub.driver.ltf.LydBroadcastDriver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
@@ -52,6 +56,8 @@ class DeviceRepository(context: Context) {
     private val appContext = context.applicationContext
     private val factory = DriverFactory(appContext)
     private val prefs = appContext.getSharedPreferences("lighthub_devices", Context.MODE_PRIVATE)
+    /** Disconnects drivers dropped from the list; lives as long as the app. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val custom = MutableStateFlow(loadCustom())
     /** 被用户删掉的内置预设（GC150/GC30 等），持久化后不再出现在列表里。 */
     private val hiddenPresets = MutableStateFlow(loadHidden())
@@ -79,7 +85,7 @@ class DeviceRepository(context: Context) {
             custom.value = devices + device
         }
         persist()
-        _drivers.value = buildDrivers()
+        setDrivers(buildDrivers(_drivers.value))
     }
 
     fun removeDevice(id: String) {
@@ -89,7 +95,7 @@ class DeviceRepository(context: Context) {
         }
         custom.value = custom.value.filterNot { it.id == id }
         persist()
-        _drivers.value = buildDrivers()
+        setDrivers(buildDrivers(_drivers.value))
     }
 
     /**
@@ -101,12 +107,9 @@ class DeviceRepository(context: Context) {
     fun updateDevice(id: String, transform: (LightDevice) -> LightDevice) {
         val current = custom.value.firstOrNull { it.id == id } ?: return
         val updated = transform(current)
-        (_drivers.value.firstOrNull { it.device.id == id } as? LydBroadcastDriver)?.shutdown()
         custom.value = custom.value.map { if (it.id == id) updated else it }
         persist()
-        _drivers.value = _drivers.value.map {
-            if (it.device.id == id) factory.create(updated) else it
-        }
+        setDrivers(_drivers.value.map { if (it.device.id == id) factory.create(updated) else it })
     }
 
     /** Renames a device. A built-in preset is copied into the user's list (same id) so the name persists. */
@@ -119,7 +122,7 @@ class DeviceRepository(context: Context) {
         custom.value = custom.value + renamed
         persist()
         // Rebuild only this light's driver so other lights stay connected.
-        _drivers.value = _drivers.value.map { if (it.device.id == id) factory.create(renamed) else it }
+        setDrivers(_drivers.value.map { if (it.device.id == id) factory.create(renamed) else it })
     }
 
     fun driver(id: String): LightDriver? = drivers.value.firstOrNull { it.device.id == id }
@@ -130,13 +133,27 @@ class DeviceRepository(context: Context) {
         prefs.edit().putString("order", _drivers.value.joinToString(",") { it.device.id }).apply()
     }
 
-    private fun buildDrivers(): List<LightDriver> {
+    /** Reuses [current] drivers whose device is unchanged, so adding or removing one light keeps the others connected. */
+    private fun buildDrivers(current: List<LightDriver> = emptyList()): List<LightDriver> {
         val hidden = hiddenPresets.value
         val order = prefs.getString("order", null)?.split(',').orEmpty()
+        val existing = current.associateBy { it.device.id }
         // Devices missing from the saved order (newly added) go last; sortedBy is stable.
         return (DeviceCatalog.devices.filterNot { it.id in hidden } + custom.value)
             .sortedBy { order.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i } }
-            .map(factory::create)
+            .map { d -> existing[d.id]?.takeIf { it.device == d } ?: factory.create(d) }
+    }
+
+    /** Publishes [next] and disconnects every old driver it no longer holds, so no GATT link or broadcast is orphaned. */
+    private fun setDrivers(next: List<LightDriver>) {
+        val kept = next.toSet()
+        val dropped = _drivers.value.filterNot { it in kept }
+        _drivers.value = next
+        dropped.forEach { old ->
+            // A MODE2 broadcast may still be inside its 1.6s window; stop it before the replacement advertises.
+            (old as? LydBroadcastDriver)?.shutdown()
+            scope.launch { runCatching { old.disconnect() } }
+        }
     }
 
     private fun persist() {

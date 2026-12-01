@@ -552,6 +552,20 @@ class NordicMeshStack private constructor(private val context: Context) {
         requestConfig(null, message, timeoutMs = 3_000) { it is ProxyConfigFilterStatus }
     }
 
+    // Lights using the shared proxy link; one light disconnecting must not drop the others.
+    private val proxyUsers = mutableSetOf<Any>()
+
+    /** Marks [owner] as using the proxy link; call after its connect succeeds. */
+    fun acquireProxy(owner: Any) {
+        synchronized(proxyUsers) { proxyUsers += owner }
+    }
+
+    /** Drops [owner]'s claim and closes the proxy link only when no other light still uses it. */
+    fun releaseProxy(owner: Any) {
+        val idle = synchronized(proxyUsers) { proxyUsers.remove(owner) && proxyUsers.isEmpty() }
+        if (idle) disconnect()
+    }
+
     fun disconnect() {
         gatt?.let {
             runCatching { it.disconnect() }

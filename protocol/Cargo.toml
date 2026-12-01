@@ -1,0 +1,8 @@
+[package]
+name = "lighthub-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Byte-exact LightHub light-control frame encoders/decoders, shared by all clients and the ESP32-S3 bridge."
+publish = false
+
+[dependencies]
