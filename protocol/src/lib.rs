@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+pub mod catalog;
+pub mod console;
 pub mod effect;
 pub mod gcsync;
 pub mod godox;
@@ -20,6 +22,7 @@ pub mod ltf;
 pub mod lumin;
 pub mod lyd;
 pub mod nanlink;
+pub mod pacer;
 pub mod sidus;
 pub mod sjty;
 pub mod ulanzi;
