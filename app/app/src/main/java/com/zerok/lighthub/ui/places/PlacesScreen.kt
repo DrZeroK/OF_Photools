@@ -76,6 +76,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -109,6 +110,7 @@ import com.zerok.lighthub.map.GeoPoint
 import com.zerok.lighthub.map.GeoUtils
 import com.zerok.lighthub.core.sun.SunCalc
 import com.zerok.lighthub.core.model.PoiLogic
+import com.zerok.lighthub.core.model.SpotRules
 import java.time.ZonedDateTime
 import com.zerok.lighthub.map.LocationFix
 import com.zerok.lighthub.map.LocationFollow
@@ -131,6 +133,8 @@ import com.zerok.lighthub.ui.theme.interactiveBlue
 import com.zerok.lighthub.ui.theme.pressable
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -162,6 +166,11 @@ fun PlacesScreen(
     var onlyStar by remember { mutableStateOf(false) }
     var pinning by remember { mutableStateOf(false) }
     var pinnedPoint by remember { mutableStateOf<GeoPoint?>(null) }
+    // 准星模式下为非空 = 给这个已有点位重新对位，而不是新建
+    var repinId by remember { mutableStateOf<String?>(null) }
+    // 逆地理编码期间挡住重复点「就这里」/ 长按
+    var resolving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var myLocation by remember { mutableStateOf(PlaceMapSession.recentFix()) }
     var locating by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(LocationFollow.FREE) }
@@ -270,8 +279,36 @@ fun PlacesScreen(
         }
     }
 
-    fun newSpot(point: GeoPoint) {
-        onNewSpot(Spot(name = "", lat = point.lat, lng = point.lng))
+    fun currentFix(): SpotRules.Fix? = PlaceMapSession.recentFix()?.let {
+        SpotRules.Fix(it, PlaceMapSession.accuracyMeters, PlaceMapSession.address)
+    }
+
+    /** 没有地址的点用逆地理编码补一个；最多等 2 秒，失败就留空，不挡建点。 */
+    suspend fun withAddress(spot: Spot): Spot =
+        if (spot.address.isNotBlank()) spot
+        else spot.copy(address = withTimeoutOrNull(2_000) { mapEngine.reverseGeocode(GeoPoint(spot.lat, spot.lng)) }.orEmpty())
+
+    fun resolveThen(build: () -> Spot, done: (Spot) -> Unit) {
+        if (resolving) return
+        resolving = true
+        scope.launch {
+            try {
+                done(withAddress(build()))
+            } finally {
+                resolving = false
+            }
+        }
+    }
+
+    fun newSpot(point: GeoPoint) = resolveThen({ SpotRules.draftAt(point, currentFix()) }, onNewSpot)
+
+    fun startRepin(spot: Spot) {
+        repinId = spot.id
+        pinnedPoint = GeoPoint(spot.lat, spot.lng)
+        pinning = true
+        autoCenter = false
+        setFollow(LocationFollow.FREE)
+        mapEngine.moveCamera(GeoPoint(spot.lat, spot.lng), mapEngine.zoom().coerceAtLeast(17f))
     }
 
     BackHandler(active && (collectionsOpen || mode == PlaceMode.STUDIO || pinning ||
@@ -400,6 +437,7 @@ fun PlacesScreen(
                         onAdd = {
                             mapEngine.center()?.let { point ->
                                 pinnedPoint = point
+                                repinId = null
                                 pinning = true
                                 selectedId = null
                                 autoCenter = false
@@ -407,16 +445,31 @@ fun PlacesScreen(
                             }
                         },
                     )
-                    BottomPanel.Pin -> PinningBar(
-                        point = pinnedPoint,
-                        onCancel = { pinning = false },
-                        onConfirm = {
-                            mapEngine.center()?.let { point ->
-                                pinning = false
-                                newSpot(point)
-                            }
-                        },
-                    )
+                    BottomPanel.Pin -> {
+                        val target = spots.firstOrNull { it.id == repinId }
+                        PinningBar(
+                            title = target?.let { "拖动地图，把准星对准「${it.name}」" } ?: "拖动地图，把准星对准机位",
+                            point = pinnedPoint,
+                            busy = resolving,
+                            onCancel = { pinning = false },
+                            onConfirm = {
+                                mapEngine.center()?.let { point ->
+                                    if (target == null) {
+                                        resolveThen({ SpotRules.draftAt(point, currentFix()) }) { draft ->
+                                            pinning = false
+                                            onNewSpot(draft)
+                                        }
+                                    } else {
+                                        resolveThen({ SpotRules.repin(target, point, currentFix()) }) { moved ->
+                                            places.upsert(moved) // 已有点位，不受上限影响
+                                            pinning = false
+                                            selectedId = moved.id
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
                     is BottomPanel.Detail -> {
                         val spot = panel.spot
                         val scene = scenes.firstOrNull { it.id == spot.sceneId }
@@ -427,6 +480,7 @@ fun PlacesScreen(
                             expanded = cardExpanded,
                             onToggleExpand = { cardExpanded = !cardExpanded },
                             onEdit = { onEditSpot(spot) },
+                            onRepin = { startRepin(spot) },
                             onClose = { selectedId = null },
                             onToggleStar = { places.toggleStar(spot.id) },
                             onNavigate = { openExternalNavigation(context, spot) },
@@ -943,6 +997,7 @@ private fun SpotSummaryCard(
     expanded: Boolean,
     onToggleExpand: () -> Unit,
     onEdit: () -> Unit,
+    onRepin: () -> Unit,
     onClose: () -> Unit,
     onToggleStar: () -> Unit,
     onNavigate: () -> Unit,
@@ -1059,18 +1114,30 @@ private fun SpotSummaryCard(
                 )
             }
 
-            if (spot.sourceCollectionId != null) {
-                Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "从地点合集收录 · 取消收录",
+                    "重新对位",
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.error,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier
                         .clip(LovelyTokens.SmallTagShape)
                         .background(Fill2)
-                        .pressable(onClick = onUncollect)
+                        .pressable(onClick = onRepin)
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                 )
+                if (spot.sourceCollectionId != null) {
+                    Text(
+                        "从地点合集收录 · 取消收录",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier
+                            .clip(LovelyTokens.SmallTagShape)
+                            .background(Fill2)
+                            .pressable(onClick = onUncollect)
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                    )
+                }
             }
         }
 
@@ -1092,7 +1159,9 @@ private fun SpotSummaryCard(
 
 @Composable
 private fun PinningBar(
+    title: String,
     point: GeoPoint?,
+    busy: Boolean,
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1103,7 +1172,7 @@ private fun PinningBar(
             .mapPanel()
             .padding(14.dp),
     ) {
-        Text("拖动地图，把准星对准机位", style = MaterialTheme.typography.titleMedium)
+        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Spacer(Modifier.height(4.dp))
         Text(
             point?.let { String.format(Locale.US, "%.5f, %.5f", it.lat, it.lng) } ?: "正在获取地图坐标",
@@ -1112,8 +1181,10 @@ private fun PinningBar(
         )
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            IosSecondaryButton(onClick = onCancel, modifier = Modifier.weight(1f)) { Text("取消") }
-            IosButton(onClick = onConfirm, modifier = Modifier.weight(1f)) { Text("就这里") }
+            IosSecondaryButton(onClick = onCancel, enabled = !busy, modifier = Modifier.weight(1f)) { Text("取消") }
+            IosButton(onClick = onConfirm, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Text(if (busy) "读取地址…" else "就这里")
+            }
         }
     }
 }

@@ -370,11 +370,15 @@ fun HomeScreen(
                     isNew = current.isNew,
                     onBack = back,
                     onSave = { spot ->
-                        places.upsert(spot)
-                        // 回来时直接选中刚存下的点位，省得在地图上再找一遍
-                        PlaceMapSession.selectedId = spot.id
-                        overlay = null
-                        message = if (current.isNew) "已标注 ${spot.name}" else "已更新 ${spot.name}"
+                        // 存不进去（到上限）就留在编辑页，由编辑页提示，不能报「已标注」
+                        places.upsert(spot).also { saved ->
+                            if (saved) {
+                                // 回来时直接选中刚存下的点位，省得在地图上再找一遍
+                                PlaceMapSession.selectedId = spot.id
+                                overlay = null
+                                message = if (current.isNew) "已标注 ${spot.name}" else "已更新 ${spot.name}"
+                            }
+                        }
                     },
                 )
 

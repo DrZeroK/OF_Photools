@@ -37,6 +37,8 @@ interface MapEngine {
     suspend fun search(keyword: String): List<MapSearchResult> = emptyList()
     /** 地图中心周边的可拍地点（风景名胜类 POI），按距离排序。 */
     suspend fun searchNearby(radiusMeters: Int = 3000): List<MapSearchResult> = emptyList()
+    /** 坐标 → 可读地址；失败或无网络返回 null。 */
+    suspend fun reverseGeocode(point: GeoPoint): String? = null
 
     fun setMyLocationEnabled(enabled: Boolean)
 

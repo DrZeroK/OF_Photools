@@ -34,6 +34,8 @@ import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.MyLocationStyle
 import com.amap.api.services.core.LatLonPoint
 import com.amap.api.services.core.ServiceSettings
+import com.amap.api.services.geocoder.GeocodeSearch
+import com.amap.api.services.geocoder.RegeocodeQuery
 import com.amap.api.services.poisearch.PoiSearchV2
 import com.zerok.lighthub.BuildConfig
 import kotlinx.coroutines.Dispatchers
@@ -389,6 +391,16 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
         // shortcut: 只取高德分类 110000「风景名胜」（含公园广场）；要加桥梁、建筑等类别时再扩。
         val query = PoiSearchV2.Query("", "110000").apply { pageSize = 20 }
         return searchPoi(query, PoiSearchV2.SearchBound(LatLonPoint(near.lat, near.lng), radiusMeters))
+    }
+
+    override suspend fun reverseGeocode(point: GeoPoint): String? = withContext(Dispatchers.IO) {
+        ServiceSettings.updatePrivacyShow(context, true, true)
+        ServiceSettings.updatePrivacyAgree(context, true)
+        runCatching {
+            GeocodeSearch(context)
+                .getFromLocation(RegeocodeQuery(LatLonPoint(point.lat, point.lng), 100f, GeocodeSearch.AMAP))
+                ?.formatAddress?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     private suspend fun searchPoi(query: PoiSearchV2.Query, bound: PoiSearchV2.SearchBound? = null): List<MapSearchResult> =

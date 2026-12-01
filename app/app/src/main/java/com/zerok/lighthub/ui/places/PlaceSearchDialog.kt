@@ -55,7 +55,8 @@ internal fun PlaceSearchDialog(
     onDismiss: () -> Unit,
     onSpot: (Spot) -> Unit,
     onPlace: (MapSearchResult) -> Unit,
-    onSave: (MapSearchResult) -> Unit,
+    /** 返回 false = 点位到上限没存上。 */
+    onSave: (MapSearchResult) -> Boolean,
 ) {
     val focus = LocalFocusManager.current
     val fieldFocus = remember { FocusRequester() }
@@ -141,7 +142,9 @@ internal fun PlaceSearchDialog(
                                     if (existing != null) {
                                         TextButton(onClick = { onSpot(existing) }) { Text("已标注") }
                                     } else {
-                                        TextButton(onClick = { onSave(place) }) { Text("存为点位") }
+                                        TextButton(onClick = {
+                                            if (!onSave(place)) status = "点位已达 2000 个上限，没有保存"
+                                        }) { Text("存为点位") }
                                     }
                                 },
                             )

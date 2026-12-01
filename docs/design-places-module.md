@@ -729,6 +729,34 @@ App 重启同步，设备 `accelerometer_rotation` 恢复为 1。
 POI 分类 → `SpotKind` 自动映射、半径/分类可选、分页加载更多、2000 上限时的失败提示（R2b「假成功」一并修）。
 已知小问题：搜索后软键盘不收起（`LocalFocusManager` 在 Dialog 窗口外，改动前就有）。
 
+### 4.19 数据可信度：建点精度地址、上限、参考图事务、重新对位（2026-12-01）
+
+规则集中在 `core/model/SpotRules.kt`（纯函数），UI 只调用。
+
+| 问题（改前） | 修法 |
+| --- | --- |
+| **新点位精度 / 地址丢失**：`newSpot()` 只建 `Spot(name, lat, lng)`，站在机位上点「就这里」也丢掉定位精度和定位地址；地图上挑的点永远没有地址 | `SpotRules.draftAt(point, fix)`：点落在最近 60 s 定位的精度圈内（至少 10 m）才带上定位精度和地址，否则精度记 0（地图挑点，GPS 精度不适用）。仍没地址时调 `MapEngine.reverseGeocode()`（高德 `GeocodeSearch`，最多等 2 s，失败留空不挡建点）。期间「就这里」显示「读取地址…」并禁用取消 |
+| **2000 上限「假成功」**：`upsert` 静默丢弃，编辑页照样关闭并提示「已标注」 | `PlaceRepository.upsert` 返回 Boolean（规则 `SpotRules.upsert` 返回 null 表示拒收）。编辑页 `onSave` 改为 `(Spot) -> Boolean`，失败时留在编辑页提示；R2a 搜索对话框失败时在状态行提示 |
+| **参考图非事务**：多选超过 9 张时多出的照样写盘再丢弃；删图立刻删文件，取消编辑后点位指向不存在的图；编辑已有点位时取消会留下本次导入的孤儿文件；系统返回键绕过清理 | 只导入放得下的张数并提示没导入几张；删图只改列表；`SpotRules.orphanPhotos(original, added, kept)` 统一算该删的文件——保存成功删「原有 + 本次导入 − 最终保留」，取消只删本次导入（新建仍删整个目录）；编辑页自带 `BackHandler`，导入中暂不响应返回 |
+| **现有点无法重新对位**：编辑页提示「回到地图用准星再对一次」，但没有入口 | 展开态底部卡加「重新对位」：进准星模式（标题带点位名，相机移到原位置），「就这里」后 `SpotRules.repin()` 只改坐标 / 精度 / 地址，标签、备注、参考图、朝向、id 不动；挪动 ≤ 50 m 且没有新地址时保留旧地址，否则逆地理编码重取 |
+
+验证：`SpotRulesTest` 6 条（定位圈内外、10 m 下限、repin 保档案与地址规则、上限拒新收旧、保存 / 取消两种孤儿图计算），
+全量 **235 条单测 0 失败**。
+
+真机（OnePlus PJD110，23:45–23:46，先备份 `lighthub_places.xml` SHA1 `71f322e2…`）：
+- 「北苑高架观景点」展开 →「重新对位」→ 准星标题「把准星对准「北苑高架观景点」」，拖动后「就这里」：
+  坐标 39.998 / 116.402 → 39.998196 / 116.402234，原本空的地址补成「北京市朝阳区大屯街道慧忠北路慧忠里小区」，
+  标签与备注不变，卡片自动重开。截图 `output/r2b-repin.png`、`output/r2b-repinned.png`。
+- 新建：「+」→「就这里」→ 编辑页「坐标」段直接带出逆地理编码地址；系统返回键关闭编辑页，未写入点位、未生成 `files/places`。
+  截图 `output/r2b-new-spot-address.png`。
+- 还原：force-stop 后拷回备份，重启 App 后 SHA1 仍为 `71f322e2…`，`accelerometer_rotation` 为 1。
+
+**没在真机上走**：参考图导入（需要从相册选图，涉及个人照片，未操作），上述事务逻辑只由单测覆盖；2000 上限未在真机上灌数据复现。
+
+#### 明确没做
+
+编辑页内直接重新对位（要跨 overlay 回到地图，改走底部卡入口）、批量重新对位、参考图导入中途可取消、上限从 2000 改为可配。
+
 ---
 
 ## 5. 模块一 · 外景点位
@@ -932,7 +960,8 @@ app/app/src/main/java/com/zerok/lighthub/
 │   ├── PlaceModels.kt        # Spot / SpotKind / SpotSource / PlaceCollection / JSON / parseTags
 │   ├── CollectionLogic.kt    # 收录复制 / 去重 / 待规划（纯函数，见 4.16）
 │   ├── CollectionCatalog.kt  # 内置精选包：2 个示范合集
-│   └── PoiLogic.kt           # POI 候选判重 / 转点位（纯函数，见 4.18）
+│   ├── PoiLogic.kt           # POI 候选判重 / 转点位（纯函数，见 4.18）
+│   └── SpotRules.kt          # 建点精度地址 / 上限 / 重新对位 / 参考图孤儿文件（纯函数，见 4.19）
 ├── data/places/PlaceRepository.kt  # 两张表 spots + collections；filesDir 参考图压缩导入
 └── ui/places/
     ├── PlacesScreen.kt       # 第 4 页签内容：地图/列表、准星标注、底部卡折叠/展开两态

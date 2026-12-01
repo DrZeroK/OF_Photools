@@ -12,6 +12,7 @@ import com.zerok.lighthub.core.model.CollectOutcome
 import com.zerok.lighthub.core.model.CollectSummary
 import com.zerok.lighthub.core.model.PlaceCollection
 import com.zerok.lighthub.core.model.Spot
+import com.zerok.lighthub.core.model.SpotRules
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,11 +42,11 @@ class PlaceRepository(private val context: Context) {
     private val _collections = MutableStateFlow(loadCollections())
     val collections: StateFlow<List<PlaceCollection>> = _collections.asStateFlow()
 
-    fun upsert(spot: Spot) {
-        update { list ->
-            if (list.none { it.id == spot.id } && list.size >= MAX_SPOTS) list
-            else list.filterNot { it.id == spot.id } + spot.copy(updatedAt = System.currentTimeMillis())
-        }
+    /** 返回 false = 新点位已到 [MAX_SPOTS] 上限，没有写入。 */
+    fun upsert(spot: Spot): Boolean {
+        val next = SpotRules.upsert(_spots.value, spot, MAX_SPOTS, System.currentTimeMillis()) ?: return false
+        update { next }
+        return true
     }
 
     fun remove(spotId: String) {
