@@ -2,6 +2,9 @@ package com.zerok.lighthub.ui.places
 
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.ChevronDown
+import com.composables.icons.lucide.ChevronUp
+import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.List
 import com.composables.icons.lucide.Map
 import com.composables.icons.lucide.MapPin
@@ -54,7 +57,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,6 +82,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.geometry.Offset
@@ -116,9 +119,11 @@ import com.zerok.lighthub.ui.theme.Fill2
 import com.zerok.lighthub.ui.theme.LocalDarkAppearance
 import com.zerok.lighthub.ui.theme.IosButton
 import com.zerok.lighthub.ui.theme.IosSecondaryButton
+import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.SecondaryLabel
 import com.zerok.lighthub.ui.theme.SegmentedControl
 import com.zerok.lighthub.ui.theme.SurfaceCard
+import com.zerok.lighthub.ui.theme.interactiveBlue
 import com.zerok.lighthub.ui.theme.pressable
 import java.util.Locale
 import kotlinx.coroutines.delay
@@ -127,9 +132,8 @@ import kotlin.math.roundToInt
 
 private enum class PlaceMode(val label: String) { SPOT("外景"), STUDIO("影棚") }
 
-private val MapPanel: Color @Composable get() = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
+private val MapPanel: Color @Composable get() = MaterialTheme.colorScheme.surface.copy(alpha = LovelyTokens.PanelAlpha)
 private val MapMuted: Color @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
-private val MapPanelShape = RoundedCornerShape(20.dp)
 private const val SEARCH_MARKER_ID = "search-result"
 
 @Composable
@@ -143,6 +147,7 @@ fun PlacesScreen(
 ) {
     val context = LocalContext.current
     val spots by places.spots.collectAsState()
+    val collections by places.collections.collectAsState()
     val dark = LocalDarkAppearance.current
     val mapEngine = remember(context) { MapEngines.create(context, dark) }
 
@@ -163,7 +168,11 @@ fun PlacesScreen(
     var locationError by remember { mutableStateOf<String?>(null) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchResult by remember { mutableStateOf<MapSearchResult?>(null) }
-    val showMap = active && mode == PlaceMode.SPOT && !listOpen
+    var collectionsOpen by remember { mutableStateOf(false) }
+    // 选中的点默认只出折叠卡；换到另一个点时收回，避免一进来就顶满屏（§4.16）。
+    var cardExpanded by remember { mutableStateOf(false) }
+    val showMap = active && mode == PlaceMode.SPOT && !listOpen && !collectionsOpen
+    LaunchedEffect(selectedId) { cardExpanded = false }
     LaunchedEffect(mapEngine, dark, showMap) {
         if (showMap) mapEngine.setDarkAppearance(dark)
     }
@@ -203,11 +212,12 @@ fun PlacesScreen(
         locationAllowed = hasLocationPermission()
         if (locationAllowed) {
             locationError = null
-            val point = PlaceMapSession.recentFix()
-            when {
-                point == null -> locating = true
-                follow == LocationFollow.NORTH_UP -> setFollow(LocationFollow.HEADING_UP)
-                else -> centerNorth(point)
+            if (follow == LocationFollow.NORTH_UP) {
+                setFollow(LocationFollow.HEADING_UP)
+            } else {
+                // 定位只在这里手动触发：先跳到上次位置，同时重新定位一次。
+                PlaceMapSession.recentFix()?.let(::centerNorth)
+                locating = true
             }
         } else {
             permissionLauncher.launch(
@@ -226,7 +236,8 @@ fun PlacesScreen(
 
     LaunchedEffect(locating) {
         if (locating) {
-            delay(8_000)
+            mapEngine.requestLocation()
+            delay(12_000)
             locating = false
             locationError = "无法获取位置，请重试"
         }
@@ -259,9 +270,10 @@ fun PlacesScreen(
         onNewSpot(Spot(name = "", lat = point.lat, lng = point.lng))
     }
 
-    BackHandler(active && (mode == PlaceMode.STUDIO || pinning || (listOpen && mapEngine.available) ||
-        selected != null || searchResult != null)) {
+    BackHandler(active && (collectionsOpen || mode == PlaceMode.STUDIO || pinning ||
+        (listOpen && mapEngine.available) || selected != null || searchResult != null)) {
         when {
+            collectionsOpen -> collectionsOpen = false
             mode == PlaceMode.STUDIO -> mode = PlaceMode.SPOT
             pinning -> pinning = false
             listOpen -> listOpen = false
@@ -351,8 +363,8 @@ fun PlacesScreen(
         AnimatedVisibility(
             visible = showMap,
             modifier = Modifier.align(if (wide) Alignment.BottomStart else Alignment.BottomCenter),
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(120)),
+            enter = fadeIn(tween(LovelyTokens.FadeInMs)),
+            exit = fadeOut(tween(LovelyTokens.FadeOutMs)),
         ) {
             // The gap below the panel keeps the map attribution visible.
             AnimatedContent(
@@ -363,9 +375,11 @@ fun PlacesScreen(
                     is BottomPanel.Detail -> panel.spot.id
                 } },
                 transitionSpec = {
-                    (fadeIn(tween(200, delayMillis = 35)) + slideInVertically(tween(240)) { it / 5 })
-                        .togetherWith(fadeOut(tween(125)) + slideOutVertically(tween(170)) { it / 7 })
-                        .using(SizeTransform(clip = false) { _, _ -> tween(240) })
+                    (fadeIn(tween(LovelyTokens.SwapFadeInMs, delayMillis = LovelyTokens.SwapDelayMs)) +
+                        slideInVertically(tween(LovelyTokens.SwapSlideInMs)) { it / 5 })
+                        .togetherWith(fadeOut(tween(LovelyTokens.SwapFadeOutMs)) +
+                            slideOutVertically(tween(LovelyTokens.SwapSlideOutMs)) { it / 7 })
+                        .using(SizeTransform(clip = false) { _, _ -> tween(LovelyTokens.SwapSizeMs) })
                 },
                 contentAlignment = Alignment.BottomCenter,
                 modifier = Modifier
@@ -404,11 +418,17 @@ fun PlacesScreen(
                             spot = spot,
                             distanceMeters = myLocation?.let { GeoUtils.distanceMeters(it, GeoPoint(spot.lat, spot.lng)) },
                             sceneName = scene?.name,
+                            expanded = cardExpanded,
+                            onToggleExpand = { cardExpanded = !cardExpanded },
                             onEdit = { onEditSpot(spot) },
                             onClose = { selectedId = null },
                             onToggleStar = { places.toggleStar(spot.id) },
                             onNavigate = { openExternalNavigation(context, spot) },
                             onApplyScene = { scene?.let(onApplyScene) },
+                            onUncollect = {
+                                spot.sourceCollectionId?.let { cid -> places.uncollect(cid, spot.id) }
+                                selectedId = null
+                            },
                         )
                     }
                 }
@@ -446,7 +466,7 @@ fun PlacesScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(148.dp).mapPanel(RoundedCornerShape(13.dp)).padding(3.dp)) {
+            Box(Modifier.width(148.dp).mapPanel(LovelyTokens.SegmentShape).padding(3.dp)) {
                 SegmentedControl(
                     options = PlaceMode.entries.map { it.label },
                     selected = mode.ordinal,
@@ -459,7 +479,7 @@ fun PlacesScreen(
             Spacer(Modifier.weight(1f))
         }
 
-        if (mode == PlaceMode.SPOT) {
+        if (mode == PlaceMode.SPOT && !collectionsOpen) {
             val buttons = buildList<@Composable () -> Unit> {
                 if (!pinning && mapEngine.available) add {
                     MapRoundButton(
@@ -479,6 +499,13 @@ fun PlacesScreen(
                         },
                     )
                 }
+                if (!pinning) add {
+                    MapRoundButton(Lucide.Layers, "地点合集", plain = true) {
+                        collectionsOpen = true
+                        selectedId = null
+                        searchResult = null
+                    }
+                }
                 if (showMap && !pinning) add {
                     MapRoundButton(
                         if (follow == LocationFollow.HEADING_UP) Lucide.Navigation2 else Lucide.Navigation,
@@ -490,7 +517,7 @@ fun PlacesScreen(
                         },
                         loading = locating,
                         tint = if (myLocation == null) MaterialTheme.colorScheme.onSurface
-                        else if (dark) Color(0xFF0A84FF) else Color(0xFF007AFF),
+                        else MaterialTheme.colorScheme.interactiveBlue,
                         plain = true,
                     ) {
                         selectedId = null
@@ -517,11 +544,24 @@ fun PlacesScreen(
             AnimatedVisibility(
                 visible = locationError != null || searchResult != null,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 70.dp, start = 64.dp, end = 64.dp),
-                enter = fadeIn(tween(180)),
-                exit = fadeOut(tween(160)),
+                enter = fadeIn(tween(LovelyTokens.HintFadeInMs)),
+                exit = fadeOut(tween(LovelyTokens.HintFadeOutMs)),
             ) {
                 (searchResult?.name ?: locationError)?.let { HintPill(it) }
             }
+        }
+
+        // 放在最后：合集是全屏浏览页，要盖住顶部分段控件、右侧按钮栈与底部面板，
+        // 内部还会用 pointerInput 吃掉手势，别让底下的 MapView 抢到点击。
+        if (collectionsOpen) {
+            CollectionsOverlay(
+                collections = collections,
+                mySpots = spots,
+                onBack = { collectionsOpen = false },
+                onCollect = { cid, itemId -> places.collect(cid, itemId) },
+                onCollectAll = { cid -> places.collectAll(cid) },
+                onUncollect = { cid, itemId -> places.uncollect(cid, itemId) },
+            )
         }
     }
 }
@@ -541,7 +581,7 @@ private fun BrowsePanel(onSearch: () -> Unit, onAdd: () -> Unit) {
     ) {
         PlaceSearchBar(Modifier.weight(1f), onSearch)
         Box(
-            Modifier.size(44.dp).clip(CircleShape).background(Accent).pressable(onClick = onAdd),
+            Modifier.size(LovelyTokens.TouchTarget).clip(CircleShape).background(Accent).pressable(onClick = onAdd),
             contentAlignment = Alignment.Center,
         ) {
             Icon(Lucide.Plus, "标注点位", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onPrimary)
@@ -553,8 +593,8 @@ private fun BrowsePanel(onSearch: () -> Unit, onAdd: () -> Unit) {
 private fun PlaceSearchBar(modifier: Modifier = Modifier, onSearch: () -> Unit) {
     Row(
         modifier
-            .height(46.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(LovelyTokens.SearchBarHeight)
+            .clip(LovelyTokens.ControlShape)
             .background(Fill2)
             .pressable(onClick = onSearch)
             .padding(horizontal = 12.dp),
@@ -575,7 +615,7 @@ private fun MapCompass(bearingState: FloatState, onNorth: () -> Unit) {
     val ticks = MaterialTheme.colorScheme.outline
     Box(
         Modifier.size(48.dp)
-            .mapPanel(RoundedCornerShape(24.dp))
+            .mapPanel(LovelyTokens.CompassShape)
             .pressable(onClick = onNorth)
             .semantics { contentDescription = "指南针，点按恢复北朝上" },
         contentAlignment = Alignment.Center,
@@ -592,7 +632,7 @@ private fun MapCompass(bearingState: FloatState, onNorth: () -> Unit) {
                             lineTo(center.x + 3.dp.toPx(), y + 6.dp.toPx())
                             close()
                         }
-                        drawPath(north, Color(0xFFFF3B30))
+                        drawPath(north, LovelyTokens.NorthRed)
                     } else {
                         drawLine(ticks, Offset(center.x, center.y - r * 0.81f),
                             Offset(center.x, center.y - r * 0.65f), strokeWidth = 1.dp.toPx())
@@ -678,8 +718,13 @@ private fun SpotMap(
                 point = GeoPoint(spot.lat, spot.lng),
                 kind = if (spot.star) MarkerKind.STAR else MarkerKind.MINE,
                 selected = spot.id == selectedId,
+                icon = spot.icon,
+                label = spot.name.ifBlank { "未命名点位" },
             )) }
-            searchResult?.let { add(MapMarker(SEARCH_MARKER_ID, it.point, MarkerKind.CURATED, selected = true)) }
+            searchResult?.let { add(MapMarker(
+                SEARCH_MARKER_ID, it.point, MarkerKind.CURATED, selected = true,
+                label = it.name,
+            )) }
         }
     }
 
@@ -706,6 +751,12 @@ private fun SpotMap(
         }
     }
 
+    // 海外或弱网时 onMapLoaded 可能很晚甚至不来，3 秒后先把已有底图露出来，别一直隐藏。
+    LaunchedEffect(engine) {
+        delay(3_000)
+        loaded = true
+    }
+
     LaunchedEffect(markers) {
         engine.setMarkers(markers) { id -> markerClick(id) }
     }
@@ -714,7 +765,7 @@ private fun SpotMap(
         engine.setMyLocationEnabled(locationEnabled)
     }
 
-    // 页面不在前台时停掉地图渲染循环，别让 TEXTURE 视图在后台空转 60fps
+    // 页面不在前台时降帧到 1fps（AMapEngine.syncRender），别让 MapView 在后台空转 30fps。
     LaunchedEffect(pageVisible) {
         engine.setVisible(pageVisible)
     }
@@ -737,15 +788,22 @@ private fun SpotMap(
         },
         update = { view ->
             view.visibility = if (interactive) android.view.View.VISIBLE else android.view.View.INVISIBLE
-            view.alpha = if (loaded) 1f else 0f
             view.importantForAccessibility = if (interactive) android.view.View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                 else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         },
     )
 
+    // SurfaceView 的内容走独立 Surface 合成，父容器 View.alpha 挡不住它；
+    // 未加载期用一层不透明的 Compose 遮罩盖住空底图，onMapLoaded（或 3 秒兜底）后移除。
+    if (!loaded) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface))
+
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (interactive && !loaded) HintPill("正在加载地图…")
-        AnimatedVisibility(visible = pinning, enter = fadeIn(tween(160)), exit = fadeOut(tween(130))) {
+        AnimatedVisibility(
+            visible = pinning,
+            enter = fadeIn(tween(LovelyTokens.CrosshairFadeInMs)),
+            exit = fadeOut(tween(LovelyTokens.CrosshairFadeOutMs)),
+        ) {
             val crosshair = Accent
             Canvas(Modifier.size(42.dp)) {
                 drawCircle(Color.Black.copy(alpha = 0.44f), radius = 14.dp.toPx())
@@ -840,7 +898,7 @@ private fun SpotRow(
                         style = MaterialTheme.typography.labelSmall,
                         color = SecondaryLabel,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(LovelyTokens.SmallTagShape)
                             .background(Fill2)
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
@@ -864,16 +922,26 @@ private fun SpotRow(
 
 // ---- 选中卡片 --------------------------------------------------------------
 
+/**
+ * 选中点的底部卡，两态（参考笔记 §2.4 / §4）：
+ * - **折叠态**（默认）：名称 + 距离/类型 + 收藏/编辑/展开/关闭 + 布光与导航，地图上下文不丢；
+ * - **展开态**：再补时段/朝向/精度、标签、备注，以及合集来源点的「取消收录」。
+ *
+ * 这里只切内容、不进全屏，也不替换成 BottomSheetScaffold（§11 手势冲突）。
+ */
 @Composable
 private fun SpotSummaryCard(
     spot: Spot,
     distanceMeters: Double?,
     sceneName: String?,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     onEdit: () -> Unit,
     onClose: () -> Unit,
     onToggleStar: () -> Unit,
     onNavigate: () -> Unit,
     onApplyScene: () -> Unit,
+    onUncollect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -895,9 +963,12 @@ private fun SpotSummaryCard(
                     buildString {
                         distanceMeters?.let { append(GeoUtils.formatDistance(it)).append(" · ") }
                         append(spot.kind.label)
+                        if (spot.sourceCollectionId != null) append(" · 来自合集")
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = SecondaryLabel,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             IconButtonSmall(
@@ -907,49 +978,82 @@ private fun SpotSummaryCard(
                 onClick = onToggleStar,
             )
             if (sceneName != null) IconButtonSmall(Lucide.Pencil, MapMuted, "编辑", onEdit)
+            IconButtonSmall(
+                icon = if (expanded) Lucide.ChevronDown else Lucide.ChevronUp,
+                tint = MapMuted,
+                description = if (expanded) "收起档案" else "展开档案",
+                onClick = onToggleExpand,
+            )
             IconButtonSmall(Lucide.X, MapMuted, "关闭点位详情", onClose)
         }
 
-        if (spot.bestTime.isNotBlank() || spot.facing != null || spot.accuracyMeters > 0f) {
-            Spacer(Modifier.height(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    buildString {
-                        if (spot.bestTime.isNotBlank()) append(spot.bestTime)
-                        if (spot.facing != null) {
-                            if (isNotEmpty()) append(" · ")
-                            append("机位朝").append(GeoUtils.compassLabel(spot.facing))
-                        }
-                        if (spot.accuracyMeters > 0f) {
-                            if (isNotEmpty()) append(" · ")
-                            append("精度 ±").append(spot.accuracyMeters.toInt()).append(" m")
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-        }
-
-        if (spot.tags.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-            ) {
-                spot.tags.forEach { tag ->
+        if (expanded) {
+            if (spot.bestTime.isNotBlank() || spot.facing != null || spot.accuracyMeters > 0f) {
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        tag,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = SecondaryLabel,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(Fill2)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        buildString {
+                            if (spot.bestTime.isNotBlank()) append(spot.bestTime)
+                            if (spot.facing != null) {
+                                if (isNotEmpty()) append(" · ")
+                                append("机位朝").append(GeoUtils.compassLabel(spot.facing))
+                            }
+                            if (spot.accuracyMeters > 0f) {
+                                if (isNotEmpty()) append(" · ")
+                                append("精度 ±").append(spot.accuracyMeters.toInt()).append(" m")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
+            }
+
+            if (spot.tags.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
+                    spot.tags.forEach { tag ->
+                        Text(
+                            tag,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = SecondaryLabel,
+                            modifier = Modifier
+                                .clip(LovelyTokens.TagShape)
+                                .background(Fill2)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+
+            if (spot.note.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    spot.note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (spot.sourceCollectionId != null) {
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "从地点合集收录 · 取消收录",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier
+                        .clip(LovelyTokens.SmallTagShape)
+                        .background(Fill2)
+                        .pressable(onClick = onUncollect)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                )
             }
         }
 
@@ -1016,17 +1120,26 @@ private fun StudioPlaceholder(modifier: Modifier = Modifier, onSwitchToSpot: () 
 
 // ---- 小组件 ----------------------------------------------------------------
 
+/**
+ * Apple Maps / lovelymaid SideBar 风格浮板：伪玻璃 + 软阴影，不用 blur。
+ * 底图 GL 每帧重绘，真毛玻璃会让每层面板每帧重做模糊合成，是卡顿放大器。
+ * 阴影、圆角、透明度统一取自 [LovelyTokens]。
+ */
 @Composable
-// Apple Maps panels: no outline, just a soft diffuse shadow lifting them off the map.
-private fun Modifier.mapPanel(shape: RoundedCornerShape = MapPanelShape): Modifier =
-    shadow(12.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.22f))
+private fun Modifier.mapPanel(shape: Shape = LovelyTokens.PanelShape): Modifier =
+    shadow(
+        LovelyTokens.PanelElevation,
+        shape,
+        ambientColor = LovelyTokens.ShadowAmbient,
+        spotColor = LovelyTokens.ShadowSpot,
+    )
         .clip(shape)
         .background(MapPanel)
 
 /** Apple Maps-style vertical button stack: one panel, hairlines between buttons. */
 @Composable
 private fun MapButtonStack(modifier: Modifier = Modifier, buttons: List<@Composable () -> Unit>) {
-    Column(modifier.width(44.dp).mapPanel(RoundedCornerShape(12.dp))) {
+    Column(modifier.width(LovelyTokens.ButtonStackWidth).mapPanel(LovelyTokens.ControlShape)) {
         buttons.forEachIndexed { index, button ->
             if (index > 0) {
                 Box(
@@ -1050,7 +1163,8 @@ private fun MapRoundButton(
     onClick: () -> Unit,
 ) {
     Box(
-        (if (plain) modifier.size(44.dp) else modifier.size(44.dp).mapPanel(RoundedCornerShape(12.dp)))
+        (if (plain) modifier.size(LovelyTokens.TouchTarget)
+         else modifier.size(LovelyTokens.TouchTarget).mapPanel(LovelyTokens.ControlShape))
             .pressable(enabled = !loading, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -1068,7 +1182,10 @@ private fun MapRoundButton(
 
 @Composable
 private fun IconButtonSmall(icon: ImageVector, tint: Color, description: String, onClick: () -> Unit) {
-    Box(Modifier.size(44.dp).clip(CircleShape).pressable(onClick = onClick), contentAlignment = Alignment.Center) {
+    Box(
+        Modifier.size(LovelyTokens.TouchTarget).clip(CircleShape).pressable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
         Icon(icon, description, Modifier.size(19.dp), tint = tint)
     }
 }
@@ -1080,7 +1197,7 @@ private fun HintPill(text: String) {
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurface,
         textAlign = TextAlign.Center,
-        modifier = Modifier.mapPanel(RoundedCornerShape(16.dp)).padding(horizontal = 14.dp, vertical = 8.dp),
+        modifier = Modifier.mapPanel(LovelyTokens.PillShape).padding(horizontal = 14.dp, vertical = 8.dp),
     )
 }
 

@@ -6,6 +6,11 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import com.zerok.lighthub.core.model.CollectionCatalog
+import com.zerok.lighthub.core.model.CollectionLogic
+import com.zerok.lighthub.core.model.CollectOutcome
+import com.zerok.lighthub.core.model.CollectSummary
+import com.zerok.lighthub.core.model.PlaceCollection
 import com.zerok.lighthub.core.model.Spot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,6 +26,10 @@ import java.util.UUID
  * 参考图落在 filesDir/places/{spotId}/ 下，只存文件名不存绝对路径
  * （应用目录在不同系统版本上会变，存绝对路径迟早失效）。
  *
+ * 两张逻辑表共用同一个 prefs 文件、两个独立 key：
+ * - `spots`       我的点位（地图上真实存在的点）
+ * - `collections` 地点合集（模板，不直接上图；收录后复制进 spots）
+ *
  * 全部数据都在本机，不上传、不参与同步。
  */
 class PlaceRepository(private val context: Context) {
@@ -28,6 +37,9 @@ class PlaceRepository(private val context: Context) {
     private val prefs = context.getSharedPreferences("lighthub_places", Context.MODE_PRIVATE)
     private val _spots = MutableStateFlow(loadSpots())
     val spots: StateFlow<List<Spot>> = _spots.asStateFlow()
+
+    private val _collections = MutableStateFlow(loadCollections())
+    val collections: StateFlow<List<PlaceCollection>> = _collections.asStateFlow()
 
     fun upsert(spot: Spot) {
         update { list ->
@@ -49,6 +61,48 @@ class PlaceRepository(private val context: Context) {
     fun clearSceneRef(sceneId: String) {
         update { list -> list.map { if (it.sceneId == sceneId) it.copy(sceneId = null) else it } }
     }
+
+    // ---- 地点合集（第二张表） ------------------------------------------------
+
+    fun upsertCollection(collection: PlaceCollection) {
+        updateCollections { list ->
+            list.filterNot { it.id == collection.id } +
+                collection.copy(updatedAt = System.currentTimeMillis())
+        }
+    }
+
+    /** 删合集不动已经收录的点：它们是复制出来的独立 Spot，不依赖合集存在。 */
+    fun removeCollection(id: String) {
+        updateCollections { list -> list.filterNot { it.id == id } }
+    }
+
+    /** 单条收录：把合集模板复制成我的点位，返回可展示的结果。 */
+    fun collect(collectionId: String, itemId: String): CollectOutcome {
+        val collection = _collections.value.firstOrNull { it.id == collectionId }
+            ?: return CollectOutcome.ItemNotFound
+        val outcome = CollectionLogic.collect(collection, itemId, _spots.value, maxSpots = MAX_SPOTS)
+        if (outcome is CollectOutcome.Collected) upsert(outcome.spot)
+        return outcome
+    }
+
+    /** 批量收录全部待规划点，只写一次盘。 */
+    fun collectAll(collectionId: String): CollectSummary {
+        val collection = _collections.value.firstOrNull { it.id == collectionId }
+            ?: return CollectSummary()
+        val (next, summary) = CollectionLogic.collectAll(collection, _spots.value, maxSpots = MAX_SPOTS)
+        if (summary.added > 0) update { next }
+        return summary
+    }
+
+    /** 取消收录：按「原 id + 来源合集」精确匹配，不会误删同 id 的手动点位。 */
+    fun uncollect(collectionId: String, itemId: String) {
+        val exists = _spots.value.any { it.id == itemId && it.sourceCollectionId == collectionId }
+        if (!exists) return
+        update { list -> list.filterNot { it.id == itemId && it.sourceCollectionId == collectionId } }
+        runCatching { photosDir(itemId).deleteRecursively() }
+    }
+
+    // ---- 参考图 --------------------------------------------------------------
 
     fun photosDir(spotId: String): File = File(File(context.filesDir, "places"), spotId)
 
@@ -103,11 +157,25 @@ class PlaceRepository(private val context: Context) {
         }
     }
 
+    // ---- 持久化 --------------------------------------------------------------
+
     private fun update(transform: (List<Spot>) -> List<Spot>) {
         val next = transform(_spots.value)
         _spots.value = next
-        prefs.edit().putString(KEY_SPOTS, JSONArray().apply { next.forEach { put(it.toJson()) } }.toString()).apply()
+        prefs.edit().putString(KEY_SPOTS, encodeSpots(next)).apply()
     }
+
+    private fun updateCollections(transform: (List<PlaceCollection>) -> List<PlaceCollection>) {
+        val next = transform(_collections.value)
+        _collections.value = next
+        prefs.edit().putString(KEY_COLLECTIONS, encodeCollections(next)).apply()
+    }
+
+    private fun encodeSpots(list: List<Spot>): String =
+        JSONArray().apply { list.forEach { put(it.toJson()) } }.toString()
+
+    private fun encodeCollections(list: List<PlaceCollection>): String =
+        JSONArray().apply { list.forEach { put(it.toJson()) } }.toString()
 
     private fun loadSpots(): List<Spot> = runCatching {
         val raw = prefs.getString(KEY_SPOTS, null) ?: return emptyList()
@@ -115,8 +183,25 @@ class PlaceRepository(private val context: Context) {
         (0 until array.length()).map { Spot.fromJson(array.getJSONObject(it)) }
     }.getOrDefault(emptyList())
 
+    private fun loadCollections(): List<PlaceCollection> {
+        // key 不存在 = 首次启动，写入内置精选包；空数组是用户删光合集后的合法状态，不能重置。
+        if (!prefs.contains(KEY_COLLECTIONS)) {
+            val seed = CollectionCatalog.seed()
+            prefs.edit().putString(KEY_COLLECTIONS, encodeCollections(seed)).apply()
+            return seed
+        }
+        return runCatching {
+            val raw = prefs.getString(KEY_COLLECTIONS, null) ?: return emptyList()
+            val array = JSONArray(raw)
+            (0 until array.length()).mapNotNull { i ->
+                runCatching { PlaceCollection.fromJson(array.getJSONObject(i)) }.getOrNull()
+            }
+        }.getOrDefault(emptyList())
+    }
+
     companion object {
         private const val KEY_SPOTS = "spots"
+        private const val KEY_COLLECTIONS = "collections"
         private const val MAX_EDGE_PX = 1600
         private const val MAX_SPOTS = 2000
     }

@@ -1,5 +1,6 @@
 package com.zerok.lighthub.ui.places
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
@@ -41,6 +43,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.zerok.lighthub.core.model.Spot
 import com.zerok.lighthub.map.MapEngine
 import com.zerok.lighthub.map.MapSearchResult
+import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.SurfaceCard
 import kotlinx.coroutines.CancellationException
 
@@ -93,8 +96,14 @@ internal fun PlaceSearchDialog(
     ) {
         LaunchedEffect(Unit) { fieldFocus.requestFocus() }
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-            Box(Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
+            // lovelymaid Modal: 0.1 alpha scrim + 20dp 面板，纯色遮罩不叠 blur。
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = LovelyTokens.ScrimAlpha))
+                    .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
+            )
             SurfaceCard(
+                shape = LovelyTokens.PanelShape,
                 modifier = Modifier.imePadding().navigationBarsPadding().padding(12.dp)
                     .widthIn(max = 520.dp).fillMaxWidth(),
                 contentPadding = PaddingValues(14.dp),

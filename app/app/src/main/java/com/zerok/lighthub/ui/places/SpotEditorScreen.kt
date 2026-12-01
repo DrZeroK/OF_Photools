@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
@@ -57,6 +56,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Image
+import com.zerok.lighthub.core.model.SPOT_ICON_PRESETS
 import com.zerok.lighthub.core.model.SPOT_TIME_PRESETS
 import com.zerok.lighthub.core.model.Spot
 import com.zerok.lighthub.core.model.SpotKind
@@ -68,6 +68,7 @@ import com.zerok.lighthub.ui.theme.ChoiceChip
 import com.zerok.lighthub.ui.theme.Fill1
 import com.zerok.lighthub.ui.theme.Fill2
 import com.zerok.lighthub.ui.theme.IosTextField
+import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.NavIconButton
 import com.zerok.lighthub.ui.theme.SecondaryLabel
 import com.zerok.lighthub.ui.theme.pressable
@@ -179,6 +180,35 @@ fun SpotEditorScreen(
                 }
             }
 
+            Section("地图图标") {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ChoiceChip(
+                        selected = draft.icon == null,
+                        onClick = { draft = draft.copy(icon = null) },
+                        label = "默认",
+                    )
+                    SPOT_ICON_PRESETS.forEach { emoji ->
+                        ChoiceChip(
+                            selected = draft.icon == emoji,
+                            onClick = { draft = draft.copy(icon = emoji) },
+                            label = emoji,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                IosTextField(
+                    value = draft.icon.orEmpty(),
+                    onValueChange = { raw -> draft = draft.copy(icon = raw.take(8).takeIf { it.isNotBlank() }) },
+                    label = { Text("或自己输入一个表情符号") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "缩到城市级只看小圆点，放大到街道级才显示图标和名称。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondaryLabel,
+                )
+            }
+
             Section("最佳时段") {
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SPOT_TIME_PRESETS.forEach { preset ->
@@ -253,7 +283,7 @@ fun SpotEditorScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(LovelyTokens.FieldShape)
                             .background(Fill1)
                             .pressable { sceneOpen = true }
                             .padding(horizontal = 14.dp, vertical = 13.dp),
@@ -273,7 +303,7 @@ fun SpotEditorScreen(
                         expanded = sceneOpen,
                         onDismissRequest = { sceneOpen = false },
                         containerColor = Fill2,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = LovelyTokens.EditorCardShape,
                     ) {
                         DropdownMenuItem(
                             text = { Text("不关联") },
@@ -312,7 +342,7 @@ fun SpotEditorScreen(
                                 name = photo,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(LovelyTokens.FieldShape)
                                     .background(Fill1),
                             )
                             Box(
@@ -336,7 +366,7 @@ fun SpotEditorScreen(
                         Box(
                             Modifier
                                 .size(88.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(LovelyTokens.FieldShape)
                                 .background(Fill1)
                                 .pressable(enabled = !importing) {
                                     photoPicker.launch(

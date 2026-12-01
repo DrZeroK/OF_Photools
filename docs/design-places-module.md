@@ -82,6 +82,7 @@ data class Spot(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
     val kind: SpotKind = SpotKind.OTHER,
+    val icon: String? = null,                    // 地图上的 emoji 图标，见 §4.14
     val lat: Double,                            // GCJ-02
     val lng: Double,
     val address: String = "",
@@ -94,6 +95,17 @@ data class Spot(
     val sceneId: String? = null,                // 关联的灯光场景
     val star: Boolean = false,
     val visitedAt: Long? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+    val sourceCollectionId: String? = null,     // 从哪个合集收录；见 §4.16
+)
+
+// 第二张表：地点合集（模板，不上图）。收录后复制成 source=MINE 的 Spot。
+data class PlaceCollection(
+    val id: String, val name: String, val city: String = "",
+    val description: String = "", val cover: String? = null,
+    val visibility: CollectionVisibility = CollectionVisibility.PRIVATE,
+    val source: CollectionSource = CollectionSource.MINE,
+    val places: List<Spot> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
@@ -133,6 +145,8 @@ data class Studio(
 - **坐标统一 GCJ-02**，入库前转换。相机 EXIF 是 WGS-84，导入参考图时必须过一次 `GeoUtils.wgs84ToGcj02()`（纯函数，可单测）。
 - 价格、电话这类易过期字段一律配 `updatedAt`，UI 上显示「信息更新于 X」；没有更新时间的影棚不展示价格，只写「价格请咨询」。
 - `myNote / visits / star` 是本机私有字段，导出分享时剔除。
+- `sourceCollectionId` 只是溯源标记，合集被删不影响已收录的点（复制语义，见 §4.16）；
+  收录去重按 20 m 坐标容差，不按名称。
 
 ---
 
@@ -207,7 +221,7 @@ Compose 侧用 `AndroidView` + `DisposableEffect` + `LifecycleEventObserver` 转
 
 ### 4.4 暗色地图
 
-`aMap.mapType = AMap.MAP_TYPE_NIGHT`，底座直接是深色路网，不需要样式 ID、不压暗文字。标记全部自绘（水滴形 + 白描边），橙色是我自己的点位、黄色是收藏，与 App 的 `Accent` 一致。
+深色用 `AMap.MAP_TYPE_NIGHT`、浅色用 `AMap.MAP_TYPE_NORMAL`，都是标准底图而非导航底图；底座直接提供对应色调，不需要样式 ID、不压暗文字。标记全部自绘（水滴形 + 白描边），橙色是我自己的点位、黄色是收藏，与 App 的 `Accent` 一致。
 
 ### 4.5 定位
 
@@ -264,6 +278,7 @@ Compose 侧用 `AndroidView` + `DisposableEffect` + `LifecycleEventObserver` 转
 - 关闭 3D 楼块/地形是唯一能确定减少 GPU 工作量的开关；其余差异都在录屏噪声范围内。
 - 能继续做的：`setRenderFps(30)` 换取稳定帧率（会牺牲顺滑感）、换更轻的底图样式、
   或隐藏底图 POI 文字（会伤可用性）。这三个都是取舍，不是纯优化。
+  （注：这三项连同 `MapView`/SurfaceView 切换已在 §4.10 落地，此处保留的是当时的排查记录。）
 
 顺带修掉两个真 bug：
 
@@ -283,13 +298,383 @@ OPPO PJD110 真机上，定位误差几十米时，高德按 `Location.accuracy`
 
 最终改为**自定义 `LocationSource`**：
 
-- 用独立 `AMapLocationClient` 持续定位，保留真实 `accuracy`、地址和逆地理信息给业务层。
+- 用独立 `AMapLocationClient` 持续定位，把真实 `accuracy` 交给业务层；连续定位关闭逆地理编码以节省网络。
 - 交给地图图层的 `Location` 副本把 `accuracy` 固定为 `0.1f`，精度圆因此只有一个像素。
 - 原生蓝点、方向锥、跟随模式和指南针全部保留；图层样式仍设 `strokeWidth(0f)` 兜底。
 - 定位源随 `activate/deactivate` 启停，并过滤偶发的 `(0,0)` 坐标；销毁地图时释放客户端。
 
 真机复测覆盖「冷启动首次进入 → 切页返回 → 朝向跟随 → 恢复北朝上」：圆盘未再出现，
 蓝点、定位居中、附近街区视角及底部控件均正常。
+
+### 4.10 精简底图与拖动卡顿修复（2026-12-01）
+
+> **后续变更（§4.15）**：本节的 `showMapText(false)` 与全屏 `PoiFilter` 已在 §4.15 撤销
+> （恢复底图 POI 文字与图标），改由点聚合 + 名称气泡避让治理标注密度。第 1、3 条的
+> 生命周期、SurfaceView、`setRenderFps(30)` 与单次定位改动仍然有效。
+
+用户反馈拖动后瓦片加载慢、画面卡，并出现突兀的加油站图标。原因分两层：
+
+1. **每次切页都 `MapView.onPause()`**：Surface/Texture 与瓦片缓存被重置，返回地点页先白屏、
+   拖动时才重新下载。现在「切页隐藏」只把视图设为 INVISIBLE + `setRenderFps(1)`，
+   只有 Activity 真正退到后台才 `onPause()`；返回地点页立即恢复原底图。
+2. **导航底图把加油站、道路箭头和大量 POI 文字一起画出来**：改用标准/夜间底图
+   （`MAP_TYPE_NORMAL` / `MAP_TYPE_NIGHT`），加载完成后 `showMapText(false)`、
+   `setRoadArrowEnable(false)`、`setConstructingRoadEnable(false)`，并添加覆盖常用纬度范围的
+   `PoiFilter.FilterTypePoi` 避让框。摄影点位只需要路网和自绘图钉，不再显示底图 POI 图标。
+3. **渲染减负**：`TextureMapView` 改为 `MapView`（SurfaceView，少一次 GPU 合成），
+   前台 `setRenderFps(30)`；连续定位改为 5 秒间隔且不再每轮逆地理编码，避免和瓦片抢网络。
+
+OPPO PJD110 真机验证：浅色/深色底图均无加油站和 POI 图标；连续六次拖动后瓦片保持完整，
+没有空白重载；切到其他页签再返回底图立即显示。`dumpsys gfxinfo` 在拖动样本里
+50th percentile 约 11ms，GPU 50th 约 3ms。注意：测试深色模式时 USB 曾断开，
+未能自动把设备上的「外观」选项切回浅色，重连后在「我的 → 外观」手动恢复即可。
+
+### 4.11 lovelymaid 设计语言移植（2026-12-01）
+
+用户要求「使用 lovelymaid 的 iOS 26 风格组件库」，但只读核对后确认：对方是 Vue 3 SFC + CSS，
+我们是原生 Kotlin/Compose，**代码不可直接复用**；字面移植只能整页换 WebView（会引入 JS Bridge、
+包体、离线、隐私合规和未验证的 WebView 帧率）。因此决策为：**保留原生，只移植设计语言**，
+同时明确「不用 AI」（不引入 `@lovelymai/agent`、后端、DeepSeek、`MapCommand`）。
+
+落地在 `ui/theme/LovelyTokens.kt`，把原先散落在各文件里的魔法值收敛成一处：
+
+| 类别 | token | 值 / 来源 |
+| --- | --- | --- |
+| 形状 | `PanelShape` / `ControlShape` / `SegmentShape` / `PillShape` / `CompassShape` | 20 / 12 / 13 / 16 / 24 dp，对齐 `SideBar.vue`、`ContentBar` |
+| 形状 | `TagShape` / `SmallTagShape` / `FieldShape` / `EditorCardShape` / `SelectedShape` | 8 / 6 / 10 / 14 / 12 dp |
+| 尺寸 | `TouchTarget` / `SearchBarHeight` / `ButtonStackWidth` / `PanelElevation` | 44 / 46 / 44 / 12 dp |
+| 伪玻璃 | `PanelAlpha` / `ScrimAlpha` / `ShadowAmbient` / `ShadowSpot` | 0.96 / 0.10 / 黑 10% / 黑 22% |
+| 交互色 | `ColorScheme.interactiveBlue` | 明 `#007AFF` / 暗 `#0A84FF`，只用于定位与状态指示 |
+| 语义色 | `NorthRed` | `#FF3B30`，指南针北向标记 |
+| 动效 | `FadeInMs` … `TabSelectMs` | 沿用改动前已调好的时长，仅集中管理，不改变观感 |
+
+引用方：`PlacesScreen.kt`（`mapPanel()`、圆角、阴影、蓝色定位按钮、全部 `tween` 时长）、
+`SpotEditorScreen.kt`（表单/参考图圆角）、`PlaceSearchDialog.kt`（0.1 alpha 遮罩 + 20dp 面板）、
+`HomeScreen.kt`（底部导航选中态 12dp 胶囊，只做 opacity 过渡）。元火红主色保持不变。
+
+**性能红线**：地图是每帧重绘的 GL Surface，对方 `main.css` 的
+`backdrop-filter: blur(10px)` 叠上去会让每层浮板每帧重做模糊合成，是卡顿放大器。
+本项目一律用 `surface.copy(alpha = 0.96f)` 伪玻璃 + 一次性软阴影，**禁止引入
+`Modifier.blur` / `RenderEffect`**。动效只作用于 alpha / translation，不改布局属性。
+
+**与性能的关系（重要）**：本节是纯 UI 规范化，**不解决也不声称解决卡顿**。经核对，
+§4.10 中 `MapView`(SurfaceView)、前台 `setRenderFps(30)`、隐藏时 `setRenderFps(1)`、
+标准/夜间底图与 `showMapText(false)` 均已在工作树落地（`showMapText(false)` 一项已在
+§4.15 撤销，此处保留当时记录），本轮不重复改动 `AMapEngine.kt`。
+§4.8 的真机结论仍然成立：Compose 层 0 卡顿帧、5–9ms/帧，瓶颈在高德 GL 底图绘制。
+
+**待真机 A/B**：已在 §4.12 于 OnePlus PJD110 真机完成（RENDER_FPS 30/60 对比、
+加载遮罩验证、冒烟截图）。③ ABI 拆包与 `release isMinifyEnabled` 已在 §4.13 完成
+（含高德 keep 规则与真机验证）。**不同时改多个性能变量**，否则无法归因。
+
+验证（本轮）：`:app:compileDebugKotlin` + `:app:testDebugUnitTest` 通过，171 条单测 0 失败；
+仅有 3 条与本次改动无关的既有警告（`when` 冗余 `else`、两处 `BluetoothAdapter.getDefaultAdapter` 弃用）。
+
+### 4.12 真机 A/B：RENDER_FPS 与加载遮罩（2026-12-01）
+
+同一台 OnePlus PJD110（Android 16，当次处于 60Hz 渲染模式）、完全相同的流程
+（冷启动 → 地点页 → 6 次固定拖动手势），单变量对比 `RENDER_FPS`：
+
+| 档位 | 实测渲染帧率 | 波动 | 说明 |
+| --- | --- | --- | --- |
+| 30 | 恒定 ~29.5 fps | 静止/拖动无差异 | 节流器生效，无掉帧 |
+| 60 | 实际 ~39.5 fps | 静止/拖动无差异 | 上限放开后受单帧渲染耗时（~25ms）限制，达不到 60 |
+
+测量方法（这台设备的 screenrecord 被 ColorOS SELinux 拦截，`gfxinfo` 对 SurfaceView
+恒为 0 帧，SF `--latency`/`--timestats` 亦不可用）：改用每 ~0.9s 采样
+`dumpsys SurfaceFlinger` 中 `SurfaceView[…](BLAST)` layer 的 `frame=` 累计提交计数，
+Δframe/Δt 即地图 GL 的实际渲染帧率。
+
+结论与决策：两档都无抖动；60 档顺滑感更高但 GPU 帧渲染量 +34%。用户选定 **30fps**。
+另发现：页面可见但静止时，高德 SDK 仍以满档帧率持续渲染（无静止降帧），属 SDK 行为。
+
+加载遮罩修复（`PlacesScreen.kt`）：原 `view.alpha` 加在承载 SurfaceView 的父容器上，
+而 SurfaceView 内容走独立 Surface 合成，父容器 alpha 对其无效——加载完成前的空底图
+可能露出黑块。改为在 Compose 层 `if (!loaded)` 叠一层不透明 `surface` 遮罩
+（`onMapLoaded` 或 3 秒兜底后移除），复用已真机验证的「Compose 浮层可覆盖 SurfaceView」
+路径。真机缓存命中下加载窗口 <0.5s 无法截到加载帧，按覆盖路径判定有效。
+
+验证：171 条单测全绿；最终 30fps 包安装后冒烟截图 `output/ab-13-final-30fps.png`
+（底图、图钉、浮层正常）。中间产物 `output/ab-perf/frames_{30,60}fps.txt`。
+
+### 4.13 ABI 拆包与 release 混淆（2026-12-01）
+
+**ABI 拆包**（`build.gradle.kts`）：高德地图 so 只提供 `arm64-v8a`（31MB）与
+`armeabi-v7a`（23MB）——现有 universal 包里 x86/x86_64 目录只有 androidx 的 so，
+模拟器本来跑不了高德。因此 `splits.abi` 只含这两个 ABI + `isUniversalApk = true`，
+对 debug/release 都生效，`:app:assembleDebug` 从单一 APK 变为三个产物：
+
+| 产物 | 体积 | 说明 |
+| --- | --- | --- |
+| debug（原单包） | 80M | 现拆为下面三个 |
+| app-arm64-v8a-debug | 57M | 真机日常安装用这个 |
+| app-armeabi-v7a-debug | 49M | 32 位旧设备 |
+| app-universal-debug | 79M | 兜底 |
+
+release 经 R8 后：arm64 **46M** / v7a **38M** / universal **68M**。
+
+**keep 规则**（`proguard-rules.pro`，R8 全程无警告）：
+
+- 高德合包按官方 FAQ 全 keep：`com.amap.api.maps/mapcore/offlineservice/trace/.**`、
+  `com.autonavi.**`、`com.amap.api.location/fence/services.**`、`com.loc.**`、
+  `com.autonavi.aps.amapapi.model.**`——这些类走反射/资源名/JNI，混淆即黑屏或初始化崩溃。
+- **枚举常量名是持久化 key**：`SpotKind.fromName()` / `SpotSource.valueOf()` 按名字字符串
+  回读 SharedPreferences，混淆会让已存点位全部退化成 OTHER/MINE，因此整类 keep。
+- 通用：`SourceFile,LineNumberTable`（堆栈可读）、`Signature`/`*Annotation*`（Gson/Room）、
+  `-keepclasseswithmembernames` 保护 JNI native 方法。
+- 不重复声明：Nordic Mesh AAR 自带规则已全 keep `no.nordicsemi.android.mesh.**` +
+  spongycastle；Gson jar 自带 `META-INF/proguard/gson.pro`；Room AAR 自带 consumer rules。
+
+**真机验证**（OnePlus PJD110，release 未签名 → `zipalign` + 本地 debug keystore
+`apksigner` 签名后覆盖安装）：冷启动无崩溃（crash buffer 0 条 FATAL）；
+首页 BLE 设备列表正常（Mesh/Room/Gson 数据链路 OK）；地图底图、图钉渲染正常；
+点开既有点位卡片类型显示「城市」——枚举 keep 生效的直接证据；POI 搜索 coffee
+返回 5 条真实结果——搜索 SDK keep 生效。验证后已装回 debug 包。
+
+**注意**：release 当前无 signingConfig（产出 unsigned APK），构建脚本刻意不写死
+签名材料；正式发布前必须配置 release 签名，且高德 key 要按正式签名 SHA1 重新登记。
+`isShrinkResources` 刻意保持 false（高德 assets/反射资源多），留待单独一轮验证。
+
+### 4.14 标注分级渲染与自定义图标（2026-12-01）
+
+来源：`docs/reference-app-pitravel-5.20.0.md` §2.4。对方 `RecommendMarker` 用
+`hideBubbleZoomLevel` / `littleBubbleZoomLevel` 两个阈值 + `EmojiItem` 实现「城市级只看点、
+街道级看名称」，**不是换一张更简洁的底图**。本轮只做参考笔记 §4 里的两行
+（`Spot` 加 `icon` + 分级渲染），底图开关、`RENDER_FPS=30`、定位与生命周期一律不动，
+保持单变量可归因。
+
+#### 数据链路
+
+| 位置 | 改动 |
+|---|---|
+| `core/model/PlaceModels.kt` | `Spot.icon: String?`（emoji）；`toJson()` 用 `putOpt`（null 不写字段）、`fromJson()` 判 `isNull`；新增 `SPOT_ICON_PRESETS` 10 个摄影语义 emoji |
+| `map/MapTypes.kt` | `MapMarker.icon` / `MapMarker.label`；新增纯函数 `markerLevelFor(zoom)`、`MarkerLevel{DOT,ICON,NAME}` 与两个阈值 `ZOOM_SHOW_ICON=13f` / `ZOOM_SHOW_LABEL=15.5f` |
+| `ui/places/PlacesScreen.kt` | 构造 `MapMarker` 时带 `icon = spot.icon`、`label = spot.name` |
+| `ui/places/SpotEditorScreen.kt` | 「地图图标」Section：10 个预设 chip + 「默认」+ 自定义输入（`take(8)`） |
+| `map/AMapEngine.kt` | 三档自绘位图 + 跨阈值重绘节流 |
+
+阈值是纯函数，JVM 单测 `MarkerLevelTest` 锁边界；`SpotTest` 锁 icon 的 JSON 往返与
+null / 空白回落。**旧数据没有 `icon` 字段，读回来就是 null，不需要迁移。**
+
+#### 三档形态（对齐对方 25/28dp 圆点、108×60dp 气泡、12sp 白描边）
+
+| 档位 | zoom | 形态 |
+|---|---|---|
+| DOT | < 13 | 24dp 小圆点，无 emoji、无名称，城市级密集时不糊成一片 |
+| ICON | 13 ~ 15.5 | 28dp 圆底 + emoji（无图标时回落白点） |
+| NAME | ≥ 15.5 | 28dp 圆底 + 名称气泡（12sp、白描边 2dp、单行 ellipsize、宽 ≤108dp） |
+| 选中 | 任意 | 40dp 圆 + 强制出气泡（不受阈值限制） |
+
+默认相机 16f 落在 NAME 档，进地图就能看到名称；选中点始终放大出气泡。锚点固定在尖脚尖端
+（`anchor(0.5f, 1f)`），切档只换 bitmap，不改 anchor、不 remove/add 覆盖物。
+emoji 用系统字体 fallback 绘制，个别 ROM 显示为方框也不影响标注可用性。
+
+#### 性能（§4.8 结论不变）
+
+- `onCameraChange` 每帧都回调，但只做一次 `markerLevelFor` 数值比较；
+  **只有跨阈值**才遍历 markers 调 `setIcon`。`setMarkers()` 用同一档位，靠
+  `renderedLevel` 差量：marker 自身没变就不重绘。
+- 名称气泡按文字宽度动态生成 bitmap，`iconCache` 以
+  `IconKey(kind, selected, level, icon, label)` 为 key，上限 128 条，超限直接 `clear()`
+  （marker 已持有自己的 descriptor，不受影响）。
+- 本轮**没有**改 `MapView` / `setRenderFps` / 底图类型 / `PoiFilter`，
+  瓶颈仍在高德 GL 底图绘制，Compose 层不参与。
+
+#### 明确没做（留给后续，别混进同一轮 A/B）
+
+`PlaceCollection` 地点合集、底部卡折叠/展开两态、`StrokeTextView` 组件化。
+（碰撞避让与点聚合已在 §4.15 单独一轮落地。）
+
+> 本节「底图开关 / `PoiFilter` 一律不动」是当时为保持单变量而设；§4.15 按参考笔记 §1 的
+> 结论恢复底图 POI 文字与图标。两者不矛盾：先用单变量验证标注分级，再治理标注密度。
+
+验证：`:app:compileDebugKotlin` + `:app:testDebugUnitTest` 通过，**178 条单测 0 失败**
+（171 → +2 `SpotTest` +5 `MarkerLevelTest`）。
+
+**真机复核（2026-12-01 补做，NDK 阻塞已解除）**：本机 `~/Library/Android/sdk/ndk/` 缺
+`28.2.13676358` 时，`cargoBuildAndroid` 报 `NDK is not installed`。国内 Android SDK 镜像
+（清华 TUNA、中科大 USTC）对 `android-ndk-r28c-darwin.zip` 均 404，阿里云 / 腾讯云在本机
+TLS 握手失败；`sdkmanager`(cmdline-tools 23.0) 已弃用且忽略 `--proxy`，会退回失败的系统代理。
+最终经本机 7890 代理从 `dl.google.com` 直下官方包（952,495,160 B，
+SHA1 `fc20a6bf15a30fb3428c9b60a7308793a362dc6d`，1m31s / 10.3 MB/s），
+`ditto -x -k` 解压后重命名到 `ndk/28.2.13676358`（`source.properties` 的
+`Pkg.Revision` 一致）。`:app:assembleDebug` **BUILD SUCCESSFUL in 2m46s**，
+`app-arm64-v8a-debug.apk` 装到 OnePlus PJD110 复核：
+
+- 默认 zoom 16（NAME 档）：选中点 40dp 红色水滴 + 白色圆角名称气泡（12sp 深色字 +
+  白描边、单行省略），底部折叠详情卡正常；
+- 旧数据无 `icon` 字段时圆心回落**白色小点**，不是方框或空图；
+- 编辑页「地图图标」选 📷 保存后 `lighthub_places.xml` 落盘 `"icon":"📷"`，
+  回地图圆心显示 📷，**真机 emoji 字体正常**；
+- `showMapText(false)` + PoiFilter 生效，底图无 POI 文字与图标（**§4.15 已撤销**）。
+
+截图：`output/pitravel-icon-level-name.png`（无 icon，回落白点）、
+`output/pitravel-icon-level-emoji.png`（📷）。
+
+**仍未覆盖**：DOT / ICON 两档需要双指缩放手势，`adb input` 无法模拟多点触控，
+视觉上未复核；阈值边界由 `MarkerLevelTest` 的 5 条 JVM 单测保证，
+等手工捏合时再补。
+
+### 4.15 点聚合、名称气泡避让与底图 POI 恢复（2026-12-01）
+
+来源：`docs/reference-app-pitravel-5.20.0.md` §2.3 / §2.4 剩下的两行
+（`CollectionClusterMarkerView` 聚合、`tab2/map/page/collision/` 气泡避让），
+以及 §1 的结论「简洁靠治理标注，不靠关底图」。本轮把 §4.10 里为压制导航类 POI 而做的
+`showMapText(false)` + 全屏 `PoiFilter` **撤销**，改用标注侧治理接管画面密度。
+
+#### 为什么把底图文字 / 地标加回来
+
+§4.10 当时为消掉「突兀的加油站图标」并减轻拖动负担，关掉了全部底图文字与 POI 图标。
+但拆包确认圆周旅迹用的是**高德标准底图**，只在个别页面 `showMapText(false)`；它的清爽
+来自 `MapRecommendOverlay` 决定「哪些点显示、以什么形态、重叠了怎么办」。找拍摄机位时
+路名、地铁站、地标本身就是参照物，全关掉反而伤可用性（§4.8 也把「隐藏底图 POI 文字」
+列为「会伤可用性」的取舍）。所以：底图恢复标准 POI + 地名，简洁交给聚合与避让。
+
+仍然关闭的只有导航类叠加层与 3D 楼块，与地标 / 文字无关：
+`setTrafficEnabled(false)` / `setRoadArrowEnable(false)` /
+`setConstructingRoadEnable(false)` / `setTouchPoiEnable(false)`，以及 attach 里的
+`showBuildings(false)` / `showIndoorMap(false)`。POI 保持不可点，避免和 marker 点击、
+长按标注抢手势。`simplifyBaseMap()` 相应改名 `configureBaseMap()`。
+
+#### 纯算法层 `map/MarkerLayout.kt`
+
+刻意不依赖任何 Android 类型，阈值 / 分组 / 碰撞都能在 JVM 单测里锁定，
+`AMapEngine` 只负责喂坐标、画 bitmap。
+
+| 函数 / 类型 | 作用 |
+| --- | --- |
+| `clusterMarkers(markers, zoom, radiusWorldPx)` | Web Mercator 世界像素距离贪心聚合；`CLUSTER_RADIUS_DP = 44f`；组 id 取组内最小成员 id，稳定可复现 |
+| `MarkerGroup` | 单点也是一组（`count = 1`），渲染层只有一条代码路径；`representative` 优先取选中点 |
+| 选中豁免 | `selected` 的点**永远独立**，否则从列表点开某点会被聚合吞掉、选中气泡消失 |
+| `ZOOM_CLUSTER_MAX = 19f` | 到顶不再聚合，保证「点一下散开」有终点；点击聚合点在引擎内部 `zoom + 2` |
+| `resolveLabelCollisions(boxes, paddingPx)` | 按 `labelPriorityOf()`（选中 100 > 星标 3 > 精选 2 > 普通 1 > 草稿 0）贪心保留，同优先级按 id 稳定排序 |
+| `LabelBox` | 名称气泡 + 圆头 + 尖脚的屏幕占位框（108×56dp 近似），投影用 `projection.toScreenLocation()` |
+
+不用固定网格聚类，是因为网格边界会把两个近点拆开、还得做九宫格合并；本项目点位是手工
+标注的几十个量级，O(n²) 完全够用（§11「超 2000 点再优化」的口径不变）。
+
+#### `AMapEngine` 渲染链路
+
+- 收敛成一次 `refreshAll()`：**重新聚合 → 投影算避让 → 差量同步覆盖物**。调用点只有三处：
+  点位数据变化、缩放跨档（`onZoomChanged`）、相机移动结束（`onCameraChangeFinish`）。
+  `onCameraChange` 每帧只做一次 `markerLevelFor` 数值比较，不跑投影、不跑 O(n²)。
+- `markers` 改存 `RenderedState(group, level, showLabel)`，只有分组 / 档位 / 气泡可见性
+  变化才 `setIcon`，不 remove/add。被避让抑制的点**回落成不带名称的圆点 / emoji**，图钉仍在。
+- 聚合点自绘 36dp 蓝色数字圆（复用 `markerBitmap` 的水滴几何，锚点仍 0.5/1），>99 显示 `99+`；
+  点击在引擎内部消化为放大，合成 id 不抛给上层，`MapEngine` 接口与 `PlacesScreen` **零改动**
+  （对应参考笔记 §4「碰撞避让与聚合放在 AMapEngine 内部」）。
+- 聚合点还生成一个**障碍框**（`CLUSTER_OBSTACLE_PRIORITY = 90`）参与避让：真机发现数字圆
+  会压住邻近的名称气泡，光给「要出气泡的点」算框不够。障碍框优先级低于选中点(100)，
+  选中气泡永远优先；同时把选中点设为**唯一** zIndex=1，杜绝同层级绘制顺序压字。
+- `icon()` 增加 `showLabel` 参数，`IconKey(kind, selected, level, icon, label)` 天然区分
+  「同名有气泡 / 无气泡」两张图，缓存无需改结构。
+
+#### 验证
+
+`:app:compileDebugKotlin` + `:app:testDebugUnitTest` + `:app:assembleDebug` 全通过，
+**193 条单测 0 失败**（178 → +15 `MarkerLayoutTest`：聚合 8 / 避让 7）。
+
+真机（OnePlus PJD110）：
+
+- 底图地名（北京市 / 海淀区 / 顺义区…）、道路编号（G7 / G45 / S11 / G230…）、POI 图标
+  （首都机场、森林公园…）全部恢复，两个自有图钉正常；
+- 为触发聚合，临时向 `lighthub_places.xml` 追加 2 个相距约 10m 的探针点（**可逆注入**：
+  验证后按字节还原并重启，探针数 0、与原文件 `IDENTICAL`）：3 个近点合并成蓝色数字圆「3」，
+  远处另一个点保持独立红点，符合阈值；点击聚合圆地图放大，交互不崩；
+- NAME 档选中「朗园天台停车场」：40dp 红水滴 + 📷 + 完整白色名称气泡（未被数字圆压住），
+  底图文字与气泡白描边共存仍清晰。
+
+截图：`output/pitravel-cluster-poi-restored.png`、`output/pitravel-cluster-3.png`、
+`output/pitravel-cluster-bubble.png`。
+
+#### 明确没做（留给后续）
+
+`StrokeTextView` 组件化、>2000 点时的网格 / 四叉树聚合优化。DOT / ICON 两档仍需
+手工捏合缩放复核（`adb input` 无法模拟多点触控）。
+**地点合集与底部卡两态已在 §4.16 完成**，不再是待办。
+
+---
+
+### 4.16 地点合集收录与底部卡两态（2026-12-01）
+
+来源：`docs/reference-app-pitravel-5.20.0.md` §3（`CollectionItem` / `explore_*` /
+「待规划池」）与 §4 的迁移清单。参考笔记 §2.4 的第 1 条规则——
+「不一点就全屏，地图上下文不丢」——是这一轮的交互总纲。
+
+#### 两张表，方向单向
+
+| 表 | key | 内容 | 上图？ |
+| --- | --- | --- | --- |
+| `spots` | `spots` | 我的点位（含从合集收录来的） | 是 |
+| `collections` | `collections` | 地点合集（模板） | **否** |
+
+合集里的 `places: List<Spot>` 只是模板，不参与 `setMarkers()`、不参与筛选与聚合；
+只有**收录**（复制）后才成为 `source = MINE` 的 Spot。方向刻意做成单向
+「精选包 → 我的点位」：反向「我的点位 → 合集」属于分享 / 协作，会引入账号与服务端，
+撞 §8 的纯本地红线，本轮不做。
+
+`PlaceCollection` 字段：`id / name / city / description / cover(emoji) /
+visibility(先只 PRIVATE) / source(SEED/MINE) / places / updatedAt`。
+封面只存 emoji，不打包图片资源。`Spot` 新增 `sourceCollectionId: String?`，
+`toJson()` 用 `putOpt`、`fromJson()` 判 `isNull`，老数据直接回落 null、无需迁移。
+
+#### 收录逻辑（`core/model/CollectionLogic.kt`，纯 Kotlin）
+
+- **复制而非引用**：收录后改备注 / 参考图 / 收藏不影响合集；`asCollectedFrom()`
+  把 `source` 改成 `MINE`、带上 `sourceCollectionId`、清掉 `star / visitedAt`，
+  但 `bestTime / facing / tags / note / icon / photos` 一并带过来。
+- **保留原 id**：两张表 id 空间隔离（种子点 `seed-` 前缀、用户点 UUID），保留 id
+  才能幂等判断「已收录」并支持精确取消收录（`id + sourceCollectionId` 双条件）。
+- **按坐标容差去重**：`COLLECT_DUPLICATE_RADIUS_M = 20.0`，附近已有点（手动标的或
+  别的合集收录的）返回 `DuplicateNearby(name)`，不重复入库。
+- **待规划池**：`pending()` = 合集里还没被收录的点，UI 默认显示「待规划」，
+  支持单条收录与「全部收录」批量；批量先在内存里算完整结果再写一次盘。
+- `CollectOutcome` 是 sealed 而不是 Boolean，UI 能说清「为什么没成功」。
+
+#### 内置精选包
+
+`CollectionCatalog.seed()` 内置 2 个示范合集（北京日落 4 点 / 上海夜景 3 点），
+每个点都带时段、朝向、标签、备注——**拍摄档案才是 A 层精选包的价值**，
+POI 检索（B 层）只有名字和坐标，按 §5.3 只能叫「候选」。
+v1 用代码内置而非 `assets/places/spots_seed.json`：纯本地、可 JVM 单测、不引入打包资源；
+`PlaceCollection` 的 JSON 往返已经预留好，后续替换种子只需改 `seed()` 实现。
+首次启动写入 `collections` key，此后尊重用户的删除 / 编辑，不再重置
+（注意「key 不存在」与「空数组」要区分）。
+
+#### UI
+
+- 右侧按钮栈新增「地点合集」入口（`Lucide.Layers`）。合集是全屏浏览页
+  （`ui/places/CollectionsScreen.kt`），放在 `PlacesScreen` 的 Box **最后**，
+  用 `pointerInput` 吃掉手势，盖住悬浮控件但保留底部导航；返回键先退详情再退列表。
+- 列表显示封面 / 名称 / 城市 / 描述 / `n 个地点 · 已收录 x · 待规划 y`；
+  详情逐条显示档案，状态「待规划 / 已收录 · 在地图上可见」，操作「收录 / 取消收录」，
+  底部「全部收录（n）」；操作结果用 2.6s 的浮动提示反馈（放底部按钮上方，
+  真机发现放顶部会压住描述）。
+- **底部卡两态**：`SpotSummaryCard` 默认折叠——名称 + 距离/类型 + 收藏/编辑/
+  展开/关闭 +「布光(编辑档案) / 导航」，约 1/8 屏；点 chevron 才展开时段/朝向/精度、
+  标签、备注，以及收录点的「取消收录」。选中另一个点时自动收回。
+  `AnimatedContent` 的 key 仍是 spot.id，两态只切内容、不进全屏、不引入
+  `BottomSheetScaffold`（§11 手势冲突）。`MapEngine` 接口与 `HomeScreen` 零改动。
+
+#### 验证
+
+`compileDebugKotlin` + `testDebugUnitTest` + `assembleDebug` 全绿，
+**210 条单测 0 失败**（193 → +9 `CollectionLogicTest` +6 `PlaceCollectionTest` +2 `SpotTest`）。
+
+真机（OnePlus PJD110）：合集列表 2 个 / 详情 4 条待规划 →「全部收录」后 4 条落盘
+（`source=MINE`、`sourceCollectionId=seed-bj-sunset`、档案字段齐全）、状态变
+「待规划 0 · 已收录 4」；地图上出现新点（含蓝色聚合圆）；选中收录点，
+折叠态只显示「公园 · 来自合集」，展开态补出「日落前 · 机位朝西」、标签、备注与
+「取消收录」。**测试收录的 7 个点已按字节还原**：备份 `IDENTICAL`、收录点 0、
+App 重启同步，设备 `accelerometer_rotation` 恢复为 1。
+
+截图：`output/pitravel-collection-{list,detail,collected,map}.png`、
+`output/pitravel-card-{collapsed,expanded}.png`。
+
+#### 明确没做
+
+新建合集 / 把我的点位加进合集（反向）、公开权限、多人协作、云同步、AI 拍照采集、
+`StrokeTextView` 组件化、>2000 点的网格聚合。DOT / ICON 两档仍需手工捏合复核。
 
 ---
 
@@ -487,20 +872,27 @@ app/app/src/main/java/com/zerok/lighthub/
 │   ├── MapEngines.kt         # 按 BuildConfig.AMAP_KEY 选实现
 │   ├── LocationClient.kt     # 定位接口 + 高德实现 + 无 key 实现
 │   ├── PlaceMapSession.kt    # 跨页面记忆相机 / 定位 / 选中项（见 4.6）
+│   ├── MarkerLayout.kt       # 点聚合 / 名称气泡避让（纯函数，见 4.15）
 │   └── GeoUtils.kt           # WGS84↔GCJ02、haversine、方位角、顺逆光（纯函数）
-├── core/model/PlaceModels.kt # Spot / SpotKind / SpotSource / JSON / parseTags
-├── data/places/PlaceRepository.kt  # SharedPreferences + filesDir 参考图压缩导入
+├── core/model/
+│   ├── PlaceModels.kt        # Spot / SpotKind / SpotSource / PlaceCollection / JSON / parseTags
+│   ├── CollectionLogic.kt    # 收录复制 / 去重 / 待规划（纯函数，见 4.16）
+│   └── CollectionCatalog.kt  # 内置精选包：2 个示范合集
+├── data/places/PlaceRepository.kt  # 两张表 spots + collections；filesDir 参考图压缩导入
 └── ui/places/
-    ├── PlacesScreen.kt       # 第 4 页签内容：外景/影棚分段、地图/列表、准星标注
-    └── SpotEditorScreen.kt   # 新建/编辑表单（名称、类型、时段、朝向、标签、参考图、场景）
+    ├── PlacesScreen.kt       # 第 4 页签内容：地图/列表、准星标注、底部卡折叠/展开两态
+    ├── CollectionsScreen.kt  # 地点合集浏览 / 收录（见 4.16）
+    ├── SpotEditorScreen.kt   # 新建/编辑表单（名称、类型、时段、朝向、标签、参考图、场景）
+    └── PlaceSearchDialog.kt  # 点位 / POI 搜索
 ```
 
 三星 SM-T733 上的点位标注表单。
 
 ![点位标注表单](screenshots/places-editor.png)
 
-后面 M2/M3 预计新增：`data/places/Studio*.kt`、`ui/places/StudioDetailScreen.kt`、
-`core/sun/SunCalc.kt`、`assets/places/*_seed.json`。
+M3 的「精选包」已用 `CollectionCatalog` 代码内置落地（§4.16），后续可替换为
+assets 下的 seed JSON 而不动数据结构。仍未做：`data/places/Studio*.kt`、
+`ui/places/StudioDetailScreen.kt`、`core/sun/SunCalc.kt`。
 
 已改的既有文件：
 
@@ -523,7 +915,7 @@ app/app/src/main/java/com/zerok/lighthub/
 | **M0 底座** | 依赖 + key 占位 + 权限 + `MapEngine` + 定位 + 夜间底图 + 第 4 页签 | 真机能进地图、看到自己位置、无 key 时显示降级卡不崩 | ✅ 已完成 |
 | **M1 我的点位** | 准星标注 / 长按标注、编辑表单、参考图、列表模式、持久化 | 标点位后杀进程重进仍在；图片重启可读 | ✅ 已完成（真机点过准星标注、拖动对位、保存、卡片、编辑回填、列表筛选、相机恢复） |
 | **M2 影棚** | 白棚/置景棚分类、种子数据、标点、浮动卡、详情页、收藏 | 点标记出卡、进详情、导航唤起第三方地图 | 未开始（页签内是占位说明） |
-| **M3 推荐** | 精选包导入、POI 关键词候选、日出日落卡片、筛选排序 | 卡片正确显示今日日落与顺逆光提示 | 未开始 |
+| **M3 推荐** | 精选包导入、POI 关键词候选、日出日落卡片、筛选排序 | 卡片正确显示今日日落与顺逆光提示 | 部分完成：精选包以「地点合集 + 收录」落地，底部卡折叠/展开两态同步完成（§4.16）；日出日落卡片、POI 候选、筛选排序仍缺 |
 | **M4 联动** | 点位 ↔ 场景一键布光、影棚打卡与备注、导出分享文本 | 点位页点「布光」，灯按场景变化 | 半成品：`Spot.sceneId` 与「布光」按钮已接上，尚无场景时会退化为「补充档案」 |
 
 M0 + M1 已在高德 key 下跑通完整链路：夜间底图、WiFi/基站融合定位、蓝点、准星标注、拖动对位（坐标实时刷新）、保存落盘、标记渲染、卡片、编辑回填、列表按距离排序与筛选、从表单返回后的相机恢复。

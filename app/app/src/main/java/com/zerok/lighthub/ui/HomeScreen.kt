@@ -186,6 +186,7 @@ import com.zerok.lighthub.ui.theme.IosGreen
 import com.zerok.lighthub.ui.theme.IosSecondaryButton
 import com.zerok.lighthub.ui.theme.IosSwitch
 import com.zerok.lighthub.ui.theme.IosTextField
+import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.transparentTopBarColors
 import com.zerok.lighthub.ui.theme.pressable
 import kotlinx.coroutines.CancellationException
@@ -963,6 +964,12 @@ private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (I
         BOTTOM_ITEMS.forEachIndexed { index, (label, icon) ->
             val active = index == selected
             val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(120), label = "barColor")
+            // lovelymaid TabBar: 选中项浮起一枚 12dp 胶囊；只做 opacity 过渡，不动布局。
+            val pill by animateColorAsState(
+                if (active) Fill2 else Fill2.copy(alpha = 0f),
+                tween(LovelyTokens.TabSelectMs),
+                label = "tabPill",
+            )
             // iOS 17+ tab bar: the picked symbol does a quick bounce; nothing else animates.
             val bounce = remember { Animatable(1f) }
             var shown by remember { mutableStateOf(false) }
@@ -982,15 +989,23 @@ private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (I
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
             ) {
-                Icon(
-                    icon,
-                    null,
-                    Modifier.size(24.dp).graphicsLayer {
-                        scaleX = bounce.value
-                        scaleY = bounce.value
-                    },
-                    tint = color,
-                )
+                Box(
+                    Modifier
+                        .size(width = 56.dp, height = 32.dp)
+                        .clip(LovelyTokens.SelectedShape)
+                        .background(pill),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        icon,
+                        null,
+                        Modifier.size(24.dp).graphicsLayer {
+                            scaleX = bounce.value
+                            scaleY = bounce.value
+                        },
+                        tint = color,
+                    )
+                }
                 Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp, lineHeight = 17.sp), color = color)
             }
         }
