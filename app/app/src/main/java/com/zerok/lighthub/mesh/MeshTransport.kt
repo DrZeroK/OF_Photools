@@ -41,6 +41,9 @@ interface MeshTransport {
 
     suspend fun disconnect()
 
+    /** Releases the transport for good (its listeners on the shared mesh stack). */
+    fun close() = Unit
+
     /** Sends an AppKey-encrypted access message [params] to [destination] (unicast or group). */
     suspend fun sendVendor(destination: Int, params: ByteArray, ttl: Int = 7)
 }

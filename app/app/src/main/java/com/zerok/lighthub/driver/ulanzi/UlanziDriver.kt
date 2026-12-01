@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -53,6 +54,8 @@ class UlanziDriver(context: Context, device: LightDevice) : BaseLightDriver(devi
             setConnection(ConnectionState.Failed(e.message ?: "连接失败"))
         }
     }
+
+    override fun close() = scope.cancel()
 
     override suspend fun disconnect() {
         listeners?.cancel()

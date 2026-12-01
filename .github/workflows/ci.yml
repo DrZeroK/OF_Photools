@@ -1,0 +1,43 @@
+# Protocol core + Android unit tests on every push and pull request.
+# The Android unit tests load a host build of the Rust core, so they also exercise the UniFFI layer.
+# APK builds (cargo-ndk + NDK) are not run here yet.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  protocol:
+    name: Rust protocol core
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test
+        working-directory: protocol
+        run: cargo test --workspace
+
+  android-unit:
+    name: Android unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Unit tests (Kotlin through the Rust core)
+        working-directory: app
+        run: ./gradlew :app:testDebugUnitTest
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-reports
+          path: app/app/build/reports/tests/

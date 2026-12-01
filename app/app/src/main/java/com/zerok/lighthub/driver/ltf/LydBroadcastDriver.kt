@@ -82,16 +82,21 @@ class LydBroadcastDriver(private val context: Context, device: LightDevice) : Ba
         }
     }
 
-    @SuppressLint("MissingPermission")
-    override suspend fun disconnect() = shutdown()
+    // 仓库里的驱动会反复 connect/disconnect：只停广播、不取消 scope，否则重连后自动停广播的计时永远不会触发。
+    override suspend fun disconnect() = stop()
 
-    /** 同步版本，供界面在 onDispose / 点击回调里直接调用。 */
-    @SuppressLint("MissingPermission")
+    /** 同步停广播并作废驱动；仓库替换驱动、界面 onDispose 时直接调用。 */
     fun shutdown() {
+        stop()
+        scope.cancel()
+    }
+
+    override fun close() = shutdown()
+
+    private fun stop() {
         idleStop?.cancel()
         idleStop = null
         stopAdvertising()
-        scope.cancel()
         setConnection(ConnectionState.Disconnected)
     }
 

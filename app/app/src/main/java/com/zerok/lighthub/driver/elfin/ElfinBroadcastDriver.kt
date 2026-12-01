@@ -88,6 +88,8 @@ class ElfinBroadcastDriver(context: Context, device: LightDevice) : BaseLightDri
         scope.cancel()
     }
 
+    override fun close() = shutdown()
+
     private fun stop() {
         pairJob?.cancel()
         idleStop?.cancel()

@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
 /** Shared plumbing for SIG Mesh brands: mirrors the transport state and forwards vendor responses. */
@@ -43,6 +44,11 @@ abstract class VendorMeshDriver(
         listener?.cancel()
         transport.disconnect()
         setConnection(ConnectionState.Disconnected)
+    }
+
+    override fun close() {
+        scope.cancel()
+        transport.close()
     }
 
     protected open fun onResponse(message: MeshVendorMessage) = Unit

@@ -1,6 +1,7 @@
 package com.zerok.lighthub
 
 import android.app.UiModeManager
+import android.content.pm.PackageManager
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
@@ -52,7 +53,10 @@ class LightHubActivity : ComponentActivity() {
             }
             if (reset.isSuccess) appearancePreferences.edit().putBoolean("usesInAppColors", true).apply()
         }
-        if (!BlePermissions.allGranted(this)) permissionLauncher.launch(BlePermissions.required())
+        // Notifications only show the "lights connected" banner of LightSessionService; asked with Bluetooth to avoid a second prompt.
+        val notify = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) listOf(android.Manifest.permission.POST_NOTIFICATIONS) else emptyList()
+        val missing = (BlePermissions.required().toList() + notify).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
         val repository = (application as LightHubApp).repository
         val home = (application as LightHubApp).home
         val places = (application as LightHubApp).places
