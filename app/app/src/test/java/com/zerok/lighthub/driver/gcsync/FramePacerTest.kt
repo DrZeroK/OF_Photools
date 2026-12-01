@@ -64,6 +64,17 @@ class FramePacerTest {
     }
 
     @Test
+    fun draggingWhileQueuedKeepsTheQueuedSlot() {
+        val pacer = FramePacer(600)
+        pacer.gapBefore(on(), 0L)
+        assertEquals(595L, pacer.gapBefore(brightness(), 5L)) // 排在 600ms
+        // 亮度帧还在排队时又拖了一下：同一命令也得等到 600ms，否则开灯帧还没播够就被顶掉
+        assertEquals(590L, pacer.gapBefore(brightness(), 10L))
+        // 下一条不同命令从亮度帧的实际发出时刻（600ms）起算
+        assertEquals(1_180L, pacer.gapBefore(cct(), 20L))
+    }
+
+    @Test
     fun commandIndexMatchesFrameLayout() {
         // 7F 6D 3F 65 | seq | 06 | addr[3] | group | cmd | params[5]
         assertEquals(GcsyncFrame.CMD_ON.toByte(), on()[FramePacer.CMD_INDEX])
