@@ -38,8 +38,8 @@
 | 0 | 安卓 3 个连接 P0 修复 | — | 小 | ✅ PR #1 |
 | 1 | 协议核心抽成 Rust crate + 黄金向量 | — | 中 | ✅ PR #1 |
 | 2 | 安卓经 UniFFI 调 Rust | 1 | 中 | ✅ PR #2 |
-| 3 | 安卓真机验收与架构收尾 | 2 | 中 | 进行中 |
-| 4 | 核心扩充：型号表、合帧规则、数据格式、C ABI | 2 | 中 | 待做 |
+| 3 | 安卓真机验收与架构收尾 | 2 | 中 | ◐ PR #3；HomeScreen 拆分暂缓 |
+| 4 | 核心扩充：型号表、合帧规则、数据格式、C ABI | 2 | 中 | ◐ 部分完成，见第 5 节 |
 | 5 | 各平台能力实测（spike） | 4 的 C ABI | 小 | 待做 |
 | 6 | ESP32-S3 小灯控台 | 4、5 | 大 | 待做 |
 | 7 | Apple 三端 | 4、5 | 大 | 待做 |
@@ -111,7 +111,7 @@
 
 - 更新后的接入进度表、P1 四项代码与单测。
 - 一个 PR；合并前在至少一台真机上跑一遍 3.1 的回归。
-- 3.1 真灯验收需要你在场配合真灯，尚未开始。
+- 3.1 真灯验收：你已用手头全部灯具实测完成（2026-12-01）。逐品牌结论尚未记入接入进度表，待补。
 
 ---
 
@@ -121,26 +121,26 @@
 
 ### 4.1 搬进核心的内容
 
-| 内容 | 现在在哪 | 搬进核心后 |
-| --- | --- | --- |
-| 型号表 | `core/model/ProductCatalog.kt`、`driver/godox/GodoxProduct.kt` | 一份数据表：型号 → 能力、色温范围、G/M 范围、0.1% 亮度 |
-| 合帧与节拍规则 | `GcsyncDriver`、`FramePacer`、各 Mesh 驱动里的 `FRAME_GAP_MS`、广播保持时长 | 核心给出「这次要发哪些帧、每帧间隔多少、广播保持多久」；各端只负责按计划发送 |
-| `applySettings` 合帧 | `LightDriver.applySettings` 默认实现 + 各驱动覆写 | 核心函数：设置 → 帧序列 |
-| 魔棒特效默认值 | `WandEffectSettings.defaults` | 核心提供默认值，Kotlin 改为调用 |
-| 设备/场景数据格式 | `DeviceRepository`、`HomeRepository` 手写 JSON | 定义带版本号的 JSON v1（设备、群组、场景、快捷操作）和读写函数；为跨设备导入导出做准备 |
-| 状态回包解析 | 已在核心 | 补齐尚在驱动里的零散解析 |
+| 内容 | 现在在哪 | 搬进核心后 | 状态 |
+| --- | --- | --- | --- |
+| 型号表 | `core/model/ProductCatalog.kt`、`driver/godox/GodoxProduct.kt` | 一份数据表：型号 → 能力、色温范围、G/M 范围、0.1% 亮度 | ✅ `catalog.rs` + Godox 218 个型号 |
+| 合帧与节拍规则 | `GcsyncDriver`、`FramePacer`、各 Mesh 驱动里的 `FRAME_GAP_MS`、广播保持时长 | 核心给出「这次要发哪些帧、每帧间隔多少、广播保持多久」；各端只负责按计划发送 | ◐ `FramePacer` 已进核心（`pacer.rs`）；各驱动的间隔与保持时长仍在 Kotlin |
+| `applySettings` 合帧 | `LightDriver.applySettings` 默认实现 + 各驱动覆写 | 核心函数：设置 → 帧序列 | ⏸ 与驱动状态耦合，等第二个平台需要时再搬 |
+| 魔棒特效默认值 | `WandEffectSettings.defaults` | 核心提供默认值，Kotlin 改为调用 | ✅ |
+| 设备/场景数据格式 | `DeviceRepository`、`HomeRepository` 手写 JSON | 定义带版本号的 JSON v1（设备、群组、场景、快捷操作）和读写函数；为跨设备导入导出做准备 | ⏸ 涉及已存数据迁移，单独做 |
+| 状态回包解析 | 已在核心 | 补齐尚在驱动里的零散解析 | — |
 
 做法：每搬一块，先在 Kotlin 侧补黄金向量（或在现有向量里加用例），再改 Rust，安卓改为调用，向量不变即通过。
 
 ### 4.2 C ABI 层
 
-- 新建 `protocol/capi`：用 cbindgen 生成 `lighthub_protocol.h`，导出与 `ffi` 等价的函数（字节缓冲区由调用方分配或配对释放函数）。
-- 给鸿蒙（NAPI）、ESP32 固件（C/C++）、以及 Windows 可选用。
-- 单测：C 语言小程序链接静态库，跑一遍黄金向量的子集。
+- ✅ 已建 `protocol/capi`（静态库 + 手写头文件 `include/lighthub_console.h`）。**范围按方案 A 收窄**：灯控台不直接控灯，固件只需要灯控台协议，所以 C 接口目前只导出它（编码 Hello / ListDevices / Set，流式解码手机发来的消息）。固定大小结构体、不跨边界分配堆内存，适合单片机。
+- ✅ C 冒烟测试 `capi/tests/smoke.c`：对照独立算出的字节校验结构体布局，并验证逐字节喂入的流式解码；已加进 CI。
+- ⏸ 灯具帧编解码的 C 接口留到阶段 8（鸿蒙）需要时再加，届时再评估是否引入 cbindgen 自动生成头文件。
 
 ### 4.3 灯控台通信协议（为阶段 6 准备）
 
-在核心里定义手机 App ↔ 小灯控台之间的消息格式（版本号、设备列表同步、设置命令、状态回报、快门命令），两端共用同一份编解码。具体走 BLE GATT 还是 Wi-Fi 在阶段 5 定。
+✅ 已在核心实现 v1（`protocol/src/console.rs`），规格见 `docs/console-protocol.md`：Hello、设备列表、状态推送、设置命令、回执；帧带魔数与 CRC，可在拆包 / 粘包 / 乱码中重新对齐。相机快门不经手机，不在本协议内。走 BLE GATT 还是 Wi-Fi 仍在阶段 5 定。手机 App 侧的接入（UniFFI 导出与蓝牙连接）在阶段 6.2 做。
 
 ### 4.4 验收
 

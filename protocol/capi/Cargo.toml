@@ -1,0 +1,12 @@
+[package]
+name = "lighthub-protocol-capi"
+version = "0.1.0"
+edition = "2021"
+description = "C interface to the console protocol of lighthub-protocol, for the ESP32-S3 console firmware."
+publish = false
+
+[lib]
+crate-type = ["staticlib", "lib"]
+
+[dependencies]
+lighthub-protocol = { path = ".." }

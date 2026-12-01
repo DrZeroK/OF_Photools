@@ -294,6 +294,13 @@ name = "lighthub-protocol"
 version = "0.1.0"
 
 [[package]]
+name = "lighthub-protocol-capi"
+version = "0.1.0"
+dependencies = [
+ "lighthub-protocol",
+]
+
+[[package]]
 name = "lighthub-protocol-ffi"
 version = "0.1.0"
 dependencies = [
