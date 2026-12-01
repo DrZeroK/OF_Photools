@@ -1,0 +1,39 @@
+[
+  {
+    "id": "sample-white-1",
+    "name": "示例白棚 A（虚构）",
+    "kind": "WHITE",
+    "lat": 39.9612,
+    "lng": 116.4553,
+    "address": "示例路 1 号（虚构地址，仅用于界面调试）",
+    "floor": "B1",
+    "entrance": "示例：货梯下 B1，右转第二个门",
+    "areaSqm": 180,
+    "ceilingM": 5.2,
+    "cycWall": "6×4 m 弧形无影墙",
+    "power": "220V 32A",
+    "priceNote": "示例价格 ¥0/时（虚构）",
+    "bookingUrl": "https://example.com/booking",
+    "parking": "示例：地面停车",
+    "gearRental": true,
+    "updatedAt": "2026-11-18",
+    "source": { "type": "AUTHORIZED", "name": "示例数据（虚构）", "authorizedAt": "2026-11-01" },
+    "sample": true
+  },
+  {
+    "id": "sample-set-1",
+    "name": "示例置景棚 B（虚构）",
+    "kind": "SET",
+    "lat": 39.9488,
+    "lng": 116.4321,
+    "address": "示例路 2 号（虚构地址，仅用于界面调试）",
+    "floor": "3F",
+    "entrance": "示例：楼梯上三楼",
+    "areaSqm": 120,
+    "naturalLight": true,
+    "priceNote": "示例价格（虚构）",
+    "updatedAt": "2026-03-01",
+    "source": { "type": "PUBLIC", "name": "示例公开页面（虚构）", "url": "https://example.com/studio" },
+    "sample": true
+  }
+]

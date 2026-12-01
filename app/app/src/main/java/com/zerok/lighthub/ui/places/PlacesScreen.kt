@@ -114,6 +114,9 @@ import com.zerok.lighthub.core.model.SpotRules
 import com.zerok.lighthub.core.model.SpotOrigin
 import com.zerok.lighthub.core.model.SpotQuery
 import com.zerok.lighthub.core.model.SpotSort
+import com.zerok.lighthub.core.model.Studio
+import com.zerok.lighthub.core.model.StudioKind
+import java.time.LocalDate
 import com.zerok.lighthub.core.model.SPOT_TIME_PRESETS
 import com.zerok.lighthub.ui.theme.ChoiceChip
 import java.time.ZonedDateTime
@@ -190,7 +193,15 @@ fun PlacesScreen(
     var collectionsOpen by remember { mutableStateOf(false) }
     // 选中的点默认只出折叠卡；换到另一个点时收回，避免一进来就顶满屏（§4.16）。
     var cardExpanded by remember { mutableStateOf(false) }
-    val showMap = active && mode == PlaceMode.SPOT && !listOpen && !collectionsOpen
+    // 影棚公开目录（§4.21）：只读目录 + 本机收藏
+    val studioStars by places.studioStars.collectAsState()
+    var studioKind by remember { mutableStateOf<StudioKind?>(null) }
+    var studioId by remember { mutableStateOf<String?>(null) }
+    var studioDetail by remember { mutableStateOf(false) }
+    val visibleStudios = remember(studioKind) { places.studios.filter { studioKind == null || it.kind == studioKind } }
+    val studio = visibleStudios.firstOrNull { it.id == studioId }
+    val studioMode = mode == PlaceMode.STUDIO
+    val showMap = active && !collectionsOpen && !(studioMode && studioDetail) && (studioMode || !listOpen)
     LaunchedEffect(selectedId) { cardExpanded = false }
     LaunchedEffect(mapEngine, dark, showMap) {
         if (showMap) mapEngine.setDarkAppearance(dark)
@@ -321,7 +332,7 @@ fun PlacesScreen(
         (listOpen && mapEngine.available) || selected != null || searchResult != null)) {
         when {
             collectionsOpen -> collectionsOpen = false
-            mode == PlaceMode.STUDIO -> mode = PlaceMode.SPOT
+            mode == PlaceMode.STUDIO -> if (studioId != null) studioId = null else mode = PlaceMode.SPOT
             pinning -> pinning = false
             listOpen -> listOpen = false
             else -> {
@@ -337,19 +348,22 @@ fun PlacesScreen(
         val panelWidth = if (wide) (maxWidth / 2 - 44.dp).coerceAtMost(420.dp) else 460.dp
         SpotMap(
             engine = mapEngine,
-            spots = visibleSpots,
-            selectedId = selected?.id,
-            searchResult = searchResult,
+            spots = if (studioMode) emptyList() else visibleSpots,
+            studios = if (studioMode) visibleStudios else emptyList(),
+            selectedId = if (studioMode) studio?.id else selected?.id,
+            searchResult = searchResult.takeUnless { studioMode },
             locationEnabled = showMap && locationAllowed,
             interactive = showMap,
             pageVisible = active,
             pinning = showMap && pinning,
             onMarkerClick = { id ->
-                if (showMap && !pinning && id != SEARCH_MARKER_ID) {
+                if (studioMode) {
+                    if (showMap) studioId = id
+                } else if (showMap && !pinning && id != SEARCH_MARKER_ID) {
                     visibleSpots.firstOrNull { it.id == id }?.let { openSpot(it, fromList = false) }
                 }
             },
-            onLongPress = { point -> if (showMap && !pinning) newSpot(point) },
+            onLongPress = { point -> if (showMap && !pinning && !studioMode) newSpot(point) },
             onLocation = { fix ->
                 val point = fix.point?.takeUnless { it.lat == 0.0 && it.lng == 0.0 }
                 if (showMap && point != null) {
@@ -378,6 +392,7 @@ fun PlacesScreen(
                 if (showMap && !pinning) {
                     selectedId = null
                     searchResult = null
+                    studioId = null
                 }
             },
         )
@@ -409,7 +424,7 @@ fun PlacesScreen(
         }
 
         AnimatedVisibility(
-            visible = showMap,
+            visible = showMap && !studioMode,
             modifier = Modifier.align(if (wide) Alignment.BottomStart else Alignment.BottomCenter),
             enter = fadeIn(tween(LovelyTokens.FadeInMs)),
             exit = fadeOut(tween(LovelyTokens.FadeOutMs)),
@@ -488,7 +503,7 @@ fun PlacesScreen(
                             onRepin = { startRepin(spot) },
                             onClose = { selectedId = null },
                             onToggleStar = { places.toggleStar(spot.id) },
-                            onNavigate = { openExternalNavigation(context, spot) },
+                            onNavigate = { openExternalNavigation(context, spot.name.ifBlank { "拍摄点位" }, spot.lat, spot.lng) },
                             onApplyScene = { scene?.let(onApplyScene) },
                             onUncollect = {
                                 spot.sourceCollectionId?.let { cid -> places.uncollect(cid, spot.id) }
@@ -519,9 +534,34 @@ fun PlacesScreen(
             }
         }
 
-        if (mode == PlaceMode.STUDIO) {
-            StudioPlaceholder(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).blockMapTouches()) {
-                mode = PlaceMode.SPOT
+        if (showMap && studioMode) {
+            Box(
+                Modifier
+                    .align(if (wide) Alignment.BottomStart else Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(start = 14.dp, end = 14.dp, bottom = 34.dp)
+                    .widthIn(max = panelWidth),
+            ) {
+                val today = remember { LocalDate.now() }
+                if (studio == null) {
+                    StudioBrowsePanel(
+                        total = places.studios.size,
+                        shown = visibleStudios.size,
+                        kind = studioKind,
+                        onKind = { studioKind = it; studioId = null },
+                    )
+                } else {
+                    StudioCard(
+                        studio = studio,
+                        distanceMeters = myLocation?.let { GeoUtils.distanceMeters(it, GeoPoint(studio.lat, studio.lng)) },
+                        starred = studio.id in studioStars,
+                        today = today,
+                        onDetail = { studioDetail = true },
+                        onNavigate = { openExternalNavigation(context, studio.name, studio.lat, studio.lng) },
+                        onClose = { studioId = null },
+                        onToggleStar = { places.toggleStudioStar(studio.id) },
+                    )
+                }
             }
         }
 
@@ -543,16 +583,16 @@ fun PlacesScreen(
             Spacer(Modifier.weight(1f))
         }
 
-        if (mode == PlaceMode.SPOT && !collectionsOpen) {
+        if (!collectionsOpen) {
             val buttons = buildList<@Composable () -> Unit> {
-                if (!pinning && mapEngine.available) add {
+                if (!studioMode && !pinning && mapEngine.available) add {
                     MapRoundButton(
                         if (listOpen) Lucide.Map else Lucide.List,
                         if (listOpen) "返回地图" else "查看点位列表",
                         plain = true,
                     ) { listOpen = !listOpen }
                 }
-                if (!pinning) add {
+                if (!studioMode && !pinning) add {
                     PlaceFilter(
                         query = query,
                         onSelect = {
@@ -561,7 +601,7 @@ fun PlacesScreen(
                         },
                     )
                 }
-                if (!pinning) add {
+                if (!studioMode && !pinning) add {
                     MapRoundButton(Lucide.Layers, "地点合集", plain = true) {
                         collectionsOpen = true
                         selectedId = null
@@ -623,6 +663,17 @@ fun PlacesScreen(
                 onCollect = { cid, itemId -> places.collect(cid, itemId) },
                 onCollectAll = { cid -> places.collectAll(cid) },
                 onUncollect = { cid, itemId -> places.uncollect(cid, itemId) },
+            )
+        }
+
+        if (studioMode && studioDetail && studio != null) {
+            StudioDetailOverlay(
+                studio = studio,
+                starred = studio.id in studioStars,
+                distanceMeters = myLocation?.let { GeoUtils.distanceMeters(it, GeoPoint(studio.lat, studio.lng)) },
+                today = remember { LocalDate.now() },
+                onBack = { studioDetail = false },
+                onToggleStar = { places.toggleStudioStar(studio.id) },
             )
         }
     }
@@ -755,6 +806,7 @@ private fun PlaceFilter(query: SpotQuery, onSelect: (SpotQuery) -> Unit) {
 private fun SpotMap(
     engine: MapEngine,
     spots: List<Spot>,
+    studios: List<Studio>,
     selectedId: String?,
     searchResult: MapSearchResult?,
     locationEnabled: Boolean,
@@ -781,8 +833,15 @@ private fun SpotMap(
     val markerClick by rememberUpdatedState(onMarkerClick)
     var loaded by remember(engine) { mutableStateOf(false) }
 
-    val markers = remember(spots, selectedId, searchResult) {
+    val markers = remember(spots, studios, selectedId, searchResult) {
         buildList {
+            studios.forEach { studio -> add(MapMarker(
+                id = studio.id,
+                point = GeoPoint(studio.lat, studio.lng),
+                kind = if (studio.kind == StudioKind.WHITE) MarkerKind.STUDIO_WHITE else MarkerKind.STUDIO_SET,
+                selected = studio.id == selectedId,
+                label = studio.name,
+            )) }
             spots.forEach { spot -> add(MapMarker(
                 id = spot.id,
                 point = GeoPoint(spot.lat, spot.lng),
@@ -1261,23 +1320,6 @@ private fun PinningBar(
     }
 }
 
-// ---- 影棚占位 --------------------------------------------------------------
-
-@Composable
-private fun StudioPlaceholder(modifier: Modifier = Modifier, onSwitchToSpot: () -> Unit) {
-    Column(
-        modifier.padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(Lucide.MapPin, null, Modifier.size(36.dp), tint = SecondaryLabel)
-        Spacer(Modifier.height(14.dp))
-        Text("影棚尚未开放", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(20.dp))
-        IosSecondaryButton(onClick = onSwitchToSpot) { Text("去看外景点位") }
-    }
-}
-
 // ---- 小组件 ----------------------------------------------------------------
 
 /**
@@ -1286,7 +1328,7 @@ private fun StudioPlaceholder(modifier: Modifier = Modifier, onSwitchToSpot: () 
  * 阴影、圆角、透明度统一取自 [LovelyTokens]。
  */
 @Composable
-private fun Modifier.mapPanel(shape: Shape = LovelyTokens.PanelShape): Modifier =
+internal fun Modifier.mapPanel(shape: Shape = LovelyTokens.PanelShape): Modifier =
     shadow(
         LovelyTokens.PanelElevation,
         shape,
@@ -1341,7 +1383,7 @@ private fun MapRoundButton(
 }
 
 @Composable
-private fun IconButtonSmall(icon: ImageVector, tint: Color, description: String, onClick: () -> Unit) {
+internal fun IconButtonSmall(icon: ImageVector, tint: Color, description: String, onClick: () -> Unit) {
     Box(
         Modifier.size(LovelyTokens.TouchTarget).clip(CircleShape).pressable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -1362,12 +1404,12 @@ private fun HintPill(text: String) {
 }
 
 /** 唤起第三方地图。只导到点位，室内目标靠点位的入口说明兜底。 */
-private fun openExternalNavigation(context: Context, spot: Spot) {
-    val name = Uri.encode(spot.name.ifBlank { "拍摄点位" })
+internal fun openExternalNavigation(context: Context, title: String, lat: Double, lng: Double) {
+    val name = Uri.encode(title)
     val candidates = listOf(
-        "androidamap://viewMap?sourceApplication=OFPhotools&poiname=$name&lat=${spot.lat}&lon=${spot.lng}&dev=0",
-        "qqmap://map/marker?marker=coord:${spot.lat},${spot.lng};title:$name&referer=OFPhotools",
-        "geo:${spot.lat},${spot.lng}?q=${spot.lat},${spot.lng}($name)",
+        "androidamap://viewMap?sourceApplication=OFPhotools&poiname=$name&lat=$lat&lon=$lng&dev=0",
+        "qqmap://map/marker?marker=coord:$lat,$lng;title:$name&referer=OFPhotools",
+        "geo:$lat,$lng?q=$lat,$lng($name)",
     ).map(Uri::parse)
     candidates.forEach { uri ->
         val launched = runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }.isSuccess

@@ -13,6 +13,8 @@ import com.zerok.lighthub.core.model.CollectSummary
 import com.zerok.lighthub.core.model.PlaceCollection
 import com.zerok.lighthub.core.model.Spot
 import com.zerok.lighthub.core.model.SpotRules
+import com.zerok.lighthub.core.model.Studio
+import com.zerok.lighthub.core.model.StudioDirectory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +43,25 @@ class PlaceRepository(private val context: Context) {
 
     private val _collections = MutableStateFlow(loadCollections())
     val collections: StateFlow<List<PlaceCollection>> = _collections.asStateFlow()
+
+    /**
+     * 影棚公开目录：随 App 打包的只读数据（`assets/places/studios.json`），不联网、不写回。
+     * 没有这个文件 = 目录为空；没有可核对来源的条目在解析时被丢弃（§4.21）。
+     */
+    val studios: List<Studio> by lazy {
+        val raw = runCatching { context.assets.open(STUDIO_ASSET).bufferedReader().use { it.readText() } }.getOrNull()
+        raw?.let { StudioDirectory.parse(it).studios }.orEmpty()
+    }
+
+    // 收藏只存影棚 id，属于本机私有数据，与目录分开放
+    private val _studioStars = MutableStateFlow(prefs.getStringSet(KEY_STUDIO_STARS, emptySet()).orEmpty())
+    val studioStars: StateFlow<Set<String>> = _studioStars.asStateFlow()
+
+    fun toggleStudioStar(id: String) {
+        val next = _studioStars.value.let { if (id in it) it - id else it + id }
+        _studioStars.value = next
+        prefs.edit().putStringSet(KEY_STUDIO_STARS, next).apply()
+    }
 
     /** 返回 false = 新点位已到 [MAX_SPOTS] 上限，没有写入。 */
     fun upsert(spot: Spot): Boolean {
@@ -203,6 +224,8 @@ class PlaceRepository(private val context: Context) {
     companion object {
         private const val KEY_SPOTS = "spots"
         private const val KEY_COLLECTIONS = "collections"
+        private const val KEY_STUDIO_STARS = "studio_stars"
+        private const val STUDIO_ASSET = "places/studios.json"
         private const val MAX_EDGE_PX = 1600
         private const val MAX_SPOTS = 2000
     }
