@@ -104,6 +104,34 @@ object ProductCatalog {
         ),
     )
 
+    /**
+     * MODE2 遥控广播设备可在详情页里切换的灯型。
+     *
+     * MODE2 的 23 字节广播帧与型号无关，型号只决定 App 里开放哪些控制项
+     * （彩色 / 特效）和色温范围；CH、分组等广播地址完全不随型号变化。
+     * 色温范围按 MODE2 协议能力给到 2500–9900K，而不是 MODE1 直连的 2700–6500K。
+     */
+    private val LYD_MODE2 = listOf(
+        ProductOption(
+            model = "Mi150（双色温）",
+            detail = "150W 双色温 · 2700–6500K · 色温 / 特效",
+            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.EFFECTS),
+            minKelvin = 2700,
+            maxKelvin = 6500,
+            namePrefix = "轻装时代 ",
+        ),
+        ProductOption(
+            model = "其它 LTF / LYD 灯具",
+            detail = "双色温 2500–9900K + 全彩 HSI + 特效（MODE2 协议全范围）",
+            capabilities = setOf(
+                Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS,
+            ),
+            minKelvin = 2500,
+            maxKelvin = 9900,
+            namePrefix = "轻装时代 ",
+        ),
+    )
+
     fun of(brand: Brand): List<ProductOption> = when (brand) {
         Brand.NANLINK -> NANLINK
         Brand.GCSYNC -> GCSYNC
@@ -111,6 +139,28 @@ object ProductCatalog {
         else -> emptyList()
     }
 
+    /** MODE2 详情页三点菜单里的型号列表。 */
+    fun lydMode2(): List<ProductOption> = LYD_MODE2
+
+    /** 老设备 / 刚添加的设备没有 model 字段时，默认按最后一项（通用全功能）处理。 */
+    fun defaultLydMode2(): ProductOption = LYD_MODE2.last()
+
     /** 只有一个候选时不必让用户多走一步。 */
     fun single(brand: Brand): ProductOption? = of(brand).takeIf { it.size == 1 }?.first()
 }
+
+/**
+ * 把选中的型号应用到设备上：只改能力、色温范围与型号标记，
+ * 保留 id / name / CH / 分组 / 地址，避免切换型号后广播地址丢失。
+ */
+fun LightDevice.withLydModel(product: ProductOption): LightDevice = copy(
+    model = product.model,
+    capabilities = product.capabilities,
+    minKelvin = product.minKelvin,
+    maxKelvin = product.maxKelvin,
+)
+
+/** 当前型号；未记录的旧设备按通用全功能型号处理。 */
+fun LightDevice.currentLydModel(): ProductOption =
+    ProductCatalog.lydMode2().firstOrNull { it.model == model }
+        ?: ProductCatalog.defaultLydMode2()

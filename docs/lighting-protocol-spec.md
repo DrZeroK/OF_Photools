@@ -13,6 +13,7 @@
 | 南光豌豆 | NANLINK 2.13.0 | FeasyMesh (SIG Mesh) + 串口 | Vendor opcode 0xC1 | `reverse/jadx/nanlink/` |
 | 神牛常亮灯 | Godox Light 4.2.3 | SIG Mesh (Telink) / 直连 GATT | vendor opcode 0x0211F0 | `reverse/jadx/godox_light/` |
 | amaran | amaran (Sidus Link) 1.0.80 | SIG Mesh (Telink) | vendor opcode 0x26 | `reverse/jadx/amaran_real14/` |
+| 智能精灵 ELFIN | 智能精灵（`com.warpfuture.wfiot`），未逆向官方 | BLE 广播（手机发） | WFTX 24 字节 TLV 帧（实验，见 `reference-app-lightlink-6.0.1.md`） | 竞品 LightLink 6.0.1 |
 
 纠正（2026-11-30）：手机上显示名 "LEDLYD" 的 App 是 uni-app `uni.UNI6FB700B`（v2.0.15），这才是轻装时代 150W 的控制端；`com.sjty.bs_lamp1` 的显示名是 "BSC Link"（v1.0.23），面向 BF/BSC 命名的灯。轻装时代 150W 的 BLE 名是 `LTF_MWRGB`（MAC 12:22:33:44:6A:D2），并不以 BF/BSC 开头。
 
@@ -37,8 +38,8 @@
 - 其他带校验命令（`AA cmd len data… sum`）：`04` 调色板(area,r,g,b)、`08` DEVICE_SWITCH(area,val)、`09` RGB_SWITCH(area,val)、`0A` SET_PWM、`0B` OPEN_CODE、`0C` CLOSE_CODE、`02` 速度、`03` 固定模式、`07` 麦克风灵敏度、`06` 音乐模式（多帧，需匹配应答 `AA (cmd|0x80) len data 01 sum`）。
 - 连接流程：`createBLEConnection` → 延迟 1.5s → 取服务/特征 → 订阅 `FFF4` → 灯开始周期广播状态帧；App 另会 `readBLECharacteristicValue(FFF4)` 一次。
 - 灯的两种工作方式（官方 App 顶部按钮）：
-  - **MODE1** = 蓝牙直连（本页协议，单灯 GATT 控制）。
-  - **MODE2** = 遥控广播（`ibe` 原生插件把手机变成 iBeacon 发射端，带 CH 通道与 A–F 分组、可设指令发送间隔；进入该页会主动断开 GATT）。此模式尚未逆向。
+  - **MODE1** = 蓝牙直连（本页协议，单灯 GATT 控制）。本项目 `LtfFrame` / `LtfDriver`，已真机验证。
+  - **MODE2** = 遥控广播（`ibe` 原生插件把手机变成 iBeacon 发射端，带 CH 通道与 A–F 分组、可设指令发送间隔；进入该页会主动断开 GATT）。协议见 §1.1.1，本项目 `LydFrame` / `LydBroadcastDriver`。
 - 特效：特效页仍是 10 字节状态帧，`mode=3`，`modsub` 选效果。官方 eff-picker 是 24 个效果
   （A1…H3 图标，Flash/Flash2/TV/Candle/Flame1/Flame2/Police/AMB/FireTruck/Strobe1-3/Chase1-3/
   Firework1-3/Club1-2/Romantic/Music/Wave1-2），网格槽位→modsub 映射
@@ -48,6 +49,94 @@
   亮度滑块在三个页面统一走 `AA 01 02 …` 亮度帧。
 - 其他命令（`AA cmd len data… sum`，已实现编解码、UI 暂未用）：`02` 速度、`04` 调色板(area,r,g,b)、`07` 麦克风灵敏度、`08` DEVICE_SWITCH、`09` RGB_SWITCH、`0A` SET_PWM、`0B` OPEN、`0C` CLOSE。
 - 亮度/色温/色相从状态帧回读；本项目 `LtfFrame`/`LtfDriver` 已按此实现并经真机验证（连接、开关、亮度、色温、色彩/特效页签与常见预设）。
+
+### 1.1.1 MODE2 遥控广播（`LydFrame` / `LydBroadcastDriver`）
+
+**逆向来源**：竞品「片场灯光台」1.0.20 / 1.0.22 的 `assets/lyd.js`（`encode`）+
+Java 层 `LightingBluetoothBridge.lydBroadcast` / `validLydFrame`。1.0.20→1.0.22 两版 `lyd.js`
+完全一致（对方长期在用的稳定协议）；JS 编码与 native 校验（正则 `0215faa5...[0-9a-f]{18}`、
+`(major & 7) >= 6` 判非法）互相印证。2026-12-01 已用 root 三星平板 `btsnoop_hci.log`
+抓本项目自研 App 发出的 `LE Set Extended Advertising Data (0x2037)` 命令完成真机复核
+（见本节末尾「真机验证」）。
+
+与 MODE1 完全不同：MODE2 不扫描、不配对、不建 GATT 连接，手机直接以
+Manufacturer ID `0xFFFF` 广播 23 字节厂商数据，灯按 CH 频道 + 分组匹配。添加设备时
+**只需要填 CH（1..100）和 Gr（A..F）**，同频道同组的灯一起响应。
+
+帧布局（全大端）：
+
+```
+偏移  长度  内容
+0     14    固定头 02 15 FA A5 00 00 11 11 AB CD 01 23 BE 89
+14    4     CH 频道，uint32，1..100
+18    2     major，uint16
+20    2     minor，uint16
+22    1     P 亮度 0..100；关灯 / 黑场时恒为 0
+```
+
+`major` 低 3 位恒为分组下标（`A`=0 .. `F`=5），native 用 `(major & 7) >= 6` 校验：
+
+| 模式 | major | minor |
+|---|---|---|
+| CCT（色温） | `group` | `(K/100)*512`，K 按 100K 取整并钳到 2500..9900 |
+| HSI（彩色） | `0x8000 + (S<<8) + group` | 色相 `H` 0..360 |
+| FX（特效） | `effectId*8 + group` | `0` |
+
+`effectId` 就是竞品 `lyd.js` 里 24 个特效数组的下标 +1，与本项目
+`LtfFrame.effectModsub` 恰好一一对应：Flash=1、Flash2=2、TV=3、Strobe1/2/3=12/13/14。
+
+实抓黄金样本（用 Node 直接跑竞品 `lyd.js` 的 `encode` 产出，已固化为 `LydFrameTest` 单测）：
+
+```
+CCT  CH12 A 5600K 100%   0215faa500001111abcd0123be890000000c0000700064
+CCT  CH12 A 2700K 关灯   0215faa500001111abcd0123be890000000c0000360000
+CCT  CH100 F 9900K 50%   0215faa500001111abcd0123be89000000640005c60032
+HSI  CH3 C H180 S75 50%  0215faa500001111abcd0123be8900000003cb0200b432
+FX   CH7 B Flash 80%     0215faa500001111abcd0123be89000000070009000050
+FX   CH1 D Strobe1 100%  0215faa500001111abcd0123be89000000010063000064
+```
+
+关键性质：**这是全量状态帧，不是命令帧**。每次广播都带着电源 / 亮度 / 模式 / 颜色的
+完整目标状态，灯靠持续收到同一帧维持状态。因此驱动每次状态变化都要重编码整帧，
+且广播要持续一小段时间（本项目 `HOLD_MILLIS = 1600`，对应竞品 `replayWindowMs`），
+连续调节时窗口自动续期。竞品还用「差异驱动 + 350ms 重放 + 指数退避」保证可靠性，
+本项目暂用 `AdvertisingSet` 热更新 + 100ms 间隔由控制器自动重发覆盖。
+
+广播参数（竞品 `startBroadcast`）：legacy、`ADVERTISE_MODE_LOW_LATENCY`、`TX_POWER_HIGH`、
+`connectable=true`、单次 250ms burst；本项目用 `AdvertisingSet` + 100ms 间隔
+（`ADV_INTERVAL_UNITS = 160`）+ `TX_POWER_HIGH`，与影器广播同一套机制。
+
+**真机验证（2026-12-01，root 三星 Tab S7 FE 跑自研 App，读自身 `btsnoop_hci.log` 的 0x2037 命令）**：
+添加 `CH07-A` MODE2 设备 → 进控制页 → 点电源 / 色温预设 / 常用颜色 / 特效，
+每次操作都抓到一条 `LE Set Extended Advertising Data`，AD 结构恒为
+`02 01 02 | 1A FF FF FF | <23 字节帧>`（`0x1A`=26 长度、`0xFF`=manufacturer、`FF FF`=company 0xFFFF）：
+
+```
+点击操作                完整厂商数据（去 AD 头后 23 字节）
+电源（默认 CCT 5600K 100%）  0215faa500001111abcd0123be89000000070000700064
+色温预设 2700K                0215faa500001111abcd0123be89000000070000360064
+色温预设 6500K                0215faa500001111abcd0123be89000000070000820064
+特效 A-1 Flash               0215faa500001111abcd0123be89000000070008000064
+特效 D-1 StrobeLight1         0215faa500001111abcd0123be89000000070060000064
+常用颜色 蓝（H240 S100）      0215faa500001111abcd0123be8900000007e40000f064
+常用颜色 绿（H120 S100）      0215faa500001111abcd0123be8900000007e400007864
+```
+
+逐条与上方竞品黄金向量对齐：CCT `minor=(K/100)*512`（56→7000、27→3600、65→8200）、
+FX `major=effectId*8+group`（A 组 Flash=8、Strobe1=96，对应竞品 B 组 9 / D 组 99）、
+HSI `major=0x8000+(100<<8)+0=E400`、`minor=H`（240→00F0、120→0078），
+CH 恒为 `00000007`。CCT / HSI / FX 三种编码全部真机通过，`DriverFactory` 按
+`lydAddress` 分流到 `LydBroadcastDriver` 亦已确认。
+
+**型号与帧无关**：MODE2 控制页右上角三点菜单可切换灯型（`ProductCatalog.lydMode2()`，
+`Mi150（双色温）` / `其它 LTF / LYD 灯具`）。型号只改变 App 开放的控制项（彩色 / 特效）
+与色温范围（2700–6500K 或 2500–9900K），**CH、分组和 23 字节帧完全不变**；切换后
+只重建该设备的 driver，其它灯的连接不受影响，型号持久化在 `lighthub_devices` 的
+`model` 字段。真机复核：切到 Mi150 后彩色 / 特效页签消失、色温起点变 2700K，
+再点 2700K 预设仍发出 `…00000007 0000 3600 64`。
+
+> 注意：本次验证的是「手机发出的帧字节正确」，**灯的物理响应尚未验证**——
+> 需要把 LTF 灯切到 MODE2、CH/Gr 与 App 一致后观察灯是否跟随，见 §7 待办。
 
 ## 1.2 BSC Link（`com.sjty.bs_lamp1`，旧版）
 
@@ -99,7 +188,7 @@
 | `42` | **关** | `00 01 01 00 00` |
 | `43` | 亮度 | `00 01 00 V 00`，V = 0..100（抓包：10% → `0A`、99% → `63`、100% → `64`） |
 | `46` | 色温 | `00 01 V 00 00`，V = (K-2700)/38，2700K → `00`、6500K → `64` |
-| `4A` | HSI | `00 01 H S I`（抓包：H=3°、S=73%、I=0% → `03 49 00`） |
+| `4A` | HSI | `Hhi 01 Hlo S I`（抓包：H=3°、S=73%、I=0% → `00 01 03 49 00`；H≥256° 高字节进 `params[0]`，按 LightLink 6.0.1 已实现，待真机抓 300° 复核） |
 | `A0` | 白光组特效 M1..M12 | `00 03 IDX BRI SPEED`，IDX = 1..12（9 → `09`、10 → `0A`，BRI=99、SPEED=100） |
 | `B0` | 彩色组特效 M21..M24（仅彩色灯） | `00 MODE IDX BRI SPEED`；IDX = 21..24（`15`..`18`），21/22 用 MODE `04`，23/24 用 MODE `03` |
 | `A1` | Turbo | `00 01 01 00 00` |
@@ -163,6 +252,58 @@ Turbo    7F6D3F65 24 06 497001 02 A1 00 01 01 00 00
 4. 控制失效就重复一次（灯断电重上电 + 再点配对）。
 
 `addr[3]` 由 App 侧生成后写进灯里，因此本 App 可以自选（建议首次使用时随机生成并存档，全网灯共用同一组）。
+
+### 2.5 App 侧时序与切页（2026-12-01 两个真机缺陷的记录）
+
+影器是单向广播，没有「当前页面」这种可读状态，App 必须自己保证「界面切到哪儿，灯就在哪儿」。踩过两个坑：
+
+1. **切页要补帧，且「常亮」是白光组 M1。**
+   从特效页切回色温页，只改界面 tab 是不够的 —— 单独发 `46`（色温）或 `43`（亮度）只是改参数，
+   灯照旧跑特效。官方 App 里「常亮」本身就是特效网格的第 1 个图标，所以回常亮发的是一帧
+   `A0 00 03 01 BRI CCT档位`（`GcsyncDriver.setMode(LightMode.CCT)`），一次把亮度 + 色温带回白光输出。
+   `setCct` / `setHsi` 也要顺手把 `LightState.mode` 改回 `CCT` / `HSI`，否则 tab 和灯的真实状态会永远对不上。
+
+2. **同一时刻只能有一个 legacy 广播集，且 `stopAdvertisingSet` 是异步的。**
+   添加设备页原本每次点「测试开灯 / 关灯」都 `new` 一个 `GcsyncDriver`，即又建一个广播集。
+   配对广播还挂着时系统会直接拒绝第二个 legacy 集合（`ADVERTISE_FAILED_ALREADY_STARTED`），
+   这一帧根本不上空口，界面却照样提示「已发帧」。现象很有迷惑性：**测试关灯完全没反应，
+   测试开灯看着正常** —— 因为灯刚上电本来就是亮的。
+   现在配对广播与测试帧共用同一个驱动 / 同一个广播集，停广播后要等 `onAdvertisingSetStopped`
+   回调再开新集合（`bindStopAndWait()`）；一次性测试帧的广播窗口也从 1.2 秒拉到 2.5 秒
+   （官方 App 的开关帧在空中待约 5 秒）。
+
+3. **界面不能显示「在线 / 离线」。**
+   灯不回任何 ACK 或状态包，手机这边唯一知道的是「广播集有没有在跑」，跟灯的死活无关 ——
+   把灯电源拔掉，App 照样能一路显示「已连接」并继续发帧。所以 `LightDevice.hasStateFeedback`
+   对影器（以及同为单向 iBeacon 遥控的 LTF MODE2）返回 false，界面据此：
+   - 首页卡片不画连接图标，菜单里不提供「连接 / 断开」；
+   - 详情页顶部只写「单向广播 · 型号」，不写「已连接 / 已断开」；
+   - 控制区不随连接状态置灰（手机任何时候都能发帧），发帧前用 `LightDriver.ensureReady()`
+     补一次 `connect()`（它只做「校验蓝牙 + 拿 advertiser」，不建链路）。
+   代价是亮度 / 开关只能乐观更新：App 显示的是「最后一次发出去的值」，不是灯的真实输出。
+   要显示真实状态只能靠反向解析，协议里没有这个通道。
+
+4. **连发多条命令只有最后一帧上空口（2026-12-01 快捷操作缺陷）。**
+   影器是「一条命令一帧」的协议，和 MODE2 的全量状态帧不同：`setBrightness` → `setCct`
+   之间只隔了几毫秒，两次 `setAdvertisingData` 热更新挤在同一个广播周期（100~131ms）里，
+   亮度帧一次都没发出去就被色温帧替换。用户看到的现象是「快捷操作只改了色温，亮度完全没反应」，
+   而单独拖亮度滑杆反而是好的（只有一帧）。
+   现在两条路一起解决：`GcsyncDriver.applySettings()` 把亮度 + 色温并进白光组 M1 那一帧
+   （官方「常亮」本来就是 `A0 00 03 01 BRI CCT`），剩下真正需要分开发的命令交给
+   `FramePacer` 排节奏 —— 不同命令之间隔 `FRAME_AIR_MILLIS = 600ms`（≈5 次重发），
+   同一命令的连续帧（拖动亮度）直通不排队。
+   另外一加 12 实测（同日）两台影器可以各自跑一个 `AdvertisingSet` 同时广播（两次都是 status=0），
+   所以一个动作里连发两台不需要额外错开；`startAdvertising` 仍保留
+   `ADVERTISE_FAILED_ALREADY_STARTED` 的重试（控制器集合数因机型而异 + 停广播是异步的）。
+
+5. **「先补一帧开灯」会让灯从 0% 先跳到最低档 4%（2026-12-01）。**
+   上一条修完后，`applySettings()` 仍先发一帧 `41`（开灯）。`41` 的 params 是
+   `00 01 01 00 00`，**不带亮度**，灯会按自己记住的亮度点亮；记忆值为 0 时被硬件夹到最低档
+   **4%**，隔 600ms 才收到带目标亮度的 M1 帧 —— 于是灯在 0% 时点快捷操作会看到
+   「0 → 4% → 目标值」两跳。灯本来就是亮的时 `41` 是空操作，所以这个缺陷只在 0% 时暴露。
+   现在 `applySettings()` 不再单独发 `41`，只用一帧 M1 / 特效帧把「常亮 + 目标亮度」
+   一起交出去（与官方 App 点 FX 图标每次只发一帧、`seq` 只 +1 的抓包一致）；
+   只有不支持特效帧的机型才走「先开灯再补参数」的后备路径。
 
 ## 3. Godox Light（SIG Mesh）
 
@@ -302,13 +443,15 @@ GET POWER (read)                 26 0B 01 00 00 00 00 00 00 00 0A
 
 ```
 com.zerok.lighthub
- ├─ core/model        Brand / Capability / LightState / LightDevice / ConnectionState
+ ├─ core/model        Brand / Capability / LightState / LightDevice(+LydAddress) / ConnectionState
  ├─ core/driver       LightDriver 接口、BaseLightDriver、DriverFactory
  ├─ ble               BleClient（扫描 + 协程化 GATT）、BlePermissions
  ├─ mesh              MeshTransport 接口、MeshNetworkConfig、MeshCredentialsProvider（当前为占位实现）
  ├─ driver/gcsync     GcsyncFrame（广播 payload）+ GcsyncDriver（BluetoothLeAdvertiser）
- ├─ driver/ltf        LtfFrame（0xAA 帧 + 10B 状态帧）+ LtfDriver（FFF3 写 / FFF4 通知，已真机验证）
+ ├─ driver/ltf        MODE1：LtfFrame（0xAA 帧 + 10B 状态帧）+ LtfDriver（FFF3/FFF4，已真机验证）
+ │                    MODE2：LydFrame（23B iBeacon 帧）+ LydBroadcastDriver（0xFFFF 广播，发帧已真机复核）
  ├─ driver/sjty       SjtyFrame（CC..FF）+ SjtyDriver（BSC Link，FFF0/FFF2）
+ ├─ driver/elfin      WftxFrame（24B WFTX 帧）+ ElfinBroadcastDriver（UUID128 + ServiceData 广播，未真机验证）
  ├─ driver/sidus      SidusPayload（0x26 + 10B）+ SidusMeshDriver
  ├─ driver/godox      GodoxFrame（V2/V3 + CRC8）+ GodoxMeshDriver
  ├─ driver/nanlink    NanlinkCmd（亮度/色温）+ NanlinkMeshDriver（Nordic SIG Mesh）
@@ -338,7 +481,8 @@ Mesh 品牌还需实现 `MeshTransport`（Nordic Android BLE-Mesh 或 Telink 栈
 3. 各品牌灯型能力表（哪些灯支持 HSI/CCT/GM/风扇）→ 从 VersionProtocol / 设备 DB 读取。
 4. Mesh 密钥导入路径（Godox/NANLINK/amaran 均需 root 或重配网）。
 5. amaran 部分命令（cmd 24/25/28/30 等）的解析类尚未逐个核对。
-6. LTF：色温/亮度档位与灯的实际输出对应关系（K=kelvin/100、P=0..100）需用测光表校准；HSI/特效帧未验证。
+6. LTF MODE1：色温/亮度档位与灯的实际输出对应关系（K=kelvin/100、P=0..100）需用测光表校准；HSI/特效帧未验证。
+7. LTF MODE2（§1.1.1）：**手机发帧已真机复核完成**（2026-12-01，CCT/HSI/FX 共 7 条帧与竞品黄金向量一致，见 §1.1.1）。剩余是把灯切到 MODE2、CH/Gr 与 App 一致后验证灯的物理响应；`LydFrameTest` 12 条黄金向量已锁死字节布局。
 
 ## 8. 工具与产物
 
@@ -353,3 +497,4 @@ Mesh 品牌还需实现 `MeshTransport`（Nordic Android BLE-Mesh 或 Telink 栈
   - 解析：`python3 tools/gcsync_sniff.py <b.log> --marks marks.txt`（`gcsync_sniff.py` 负责拆 `0x2037` 广播数据、取 `0x004E` 厂商负载并按操作时间点标注）。
   - 官方 App 必须先给「附近设备」权限（`BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`），否则界面在动、灯不动。
   - 界面坐标换算：本机 `wm size` 1600×2560，`uiautomator dump` 的 bounds 才是 input 可用坐标（截图经过缩放，不能直接量）。
+- 竞品参考：`docs/reference-app-multibrand-1.0.20.md`（片场灯光台）、`docs/reference-app-lightlink-6.0.1.md`（LightLink：智能精灵 WFTX 广播协议、影器 HSI 色相高字节疑点）。

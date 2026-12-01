@@ -31,10 +31,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.zerok.lighthub.ui.theme.GlassSegmented
-import com.zerok.lighthub.ui.theme.GlassThumb
-import com.zerok.lighthub.ui.theme.GlassTrack
-import com.zerok.lighthub.ui.theme.glass
+import com.zerok.lighthub.ui.theme.SegmentedControl
+import com.zerok.lighthub.ui.theme.BarThumb
+import com.zerok.lighthub.ui.theme.BarTrack
+import com.zerok.lighthub.ui.theme.subtleFill
 import com.zerok.lighthub.ui.theme.pressable
 import com.zerok.lighthub.driver.nanlink.BadBulb
 import com.zerok.lighthub.driver.nanlink.Explosion
@@ -57,7 +57,6 @@ private val hueBrush = Brush.horizontalGradient(
 private val temperatureBrush = Brush.horizontalGradient(
     listOf(Color(0xFFF2A53B), Color(0xFFF6DA9B), Color(0xFFF1EAD0), Color(0xFFF1F0EE), Color(0xFFECEDF2)),
 )
-private val dimBrush = Brush.horizontalGradient(listOf(Color(0xFF161616), Color(0xFFC4CCDB)))
 private val tintBrush = Brush.horizontalGradient(
     listOf(Color(0xFFF36B76), Color(0xFFE4F1FC), Color(0xFF63E182)),
 )
@@ -84,7 +83,7 @@ internal fun WandEffectGrid(
                     .weight(1f, fill = false)
                     .pressable(enabled) { onSelect(effect) }
                     .clip(shape)
-                    .glass(shape, selected = active)
+                    .subtleFill(shape, selected = active)
                     .padding(vertical = 10.dp, horizontal = 4.dp)
                     .semantics { contentDescription = effect.label },
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -99,7 +98,7 @@ internal fun WandEffectGrid(
                 Text(
                     effect.label,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
                 )
             }
         }
@@ -137,7 +136,7 @@ private fun HueLoopControls(value: HueLoop, enabled: Boolean, apply: (WandEffect
     EffectRange("色相范围", value.hues[0]..value.hues[1], 0f..360f, hueBrush, enabled) {
         apply(value.copy(hues = listOf(it.first, it.last)))
     }
-    EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+    EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     EffectSlider("速度", value.seconds, 1..30, "秒", null, enabled) { apply(value.copy(seconds = it)) }
     EffectSegments("循环方向", listOf(1 to "单向循环", 2 to "双向循环", 3 to "反向循环"), value.direction, enabled) {
         apply(value.copy(direction = it))
@@ -153,7 +152,7 @@ private fun HueLoopControls(value: HueLoop, enabled: Boolean, apply: (WandEffect
 @Composable
 private fun FlashControls(value: Flash, enabled: Boolean, apply: (WandEffectSettings) -> Unit) {
     EffectSlider("时间间隔", value.intervalMs, 100..5000, "毫秒", null, enabled) { apply(value.copy(intervalMs = it)) }
-    EffectSlider("亮暗比例", value.ratio, 0..100, "%", dimBrush, enabled) { apply(value.copy(ratio = it)) }
+    EffectSlider("亮暗比例", value.ratio, 0..100, "%", null,enabled) { apply(value.copy(ratio = it)) }
     EffectSegments("暂停", listOf(1 to "关闭", 2 to "开启"), value.pause, enabled) { apply(value.copy(pause = it)) }
     ColorModeTabs(value.colorMode, enabled) { mode ->
         apply(value.copy(colorMode = mode))
@@ -162,7 +161,7 @@ private fun FlashControls(value: Flash, enabled: Boolean, apply: (WandEffectSett
         EffectSlider("色温", value.kelvin, 2700..7500, "K", temperatureBrush, enabled) { apply(value.copy(kelvin = it)) }
     } else {
         EffectSlider("色相", value.hue, 0..359, "°", hueBrush, enabled) { apply(value.copy(hue = it)) }
-        EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+        EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     }
 }
 
@@ -177,7 +176,7 @@ private fun PulseControls(value: Pulse, enabled: Boolean, apply: (WandEffectSett
         }
     } else {
         EffectSlider("色相", value.hue, 0..359, "°", hueBrush, enabled) { apply(value.copy(hue = it)) }
-        EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+        EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     }
 }
 
@@ -209,7 +208,7 @@ private fun PoliceControls(value: Police, enabled: Boolean, apply: (WandEffectSe
 
 @Composable
 private fun TvControls(value: Tv, enabled: Boolean, apply: (WandEffectSettings) -> Unit) {
-    EffectRange("亮度范围", value.brightness, 0f..100f, dimBrush, enabled) { apply(value.copy(brightness = it)) }
+    EffectRange("亮度范围", value.brightness, 0f..100f, null,enabled) { apply(value.copy(brightness = it)) }
     EffectSlider("速度", value.speed, 0..100, "", null, enabled) { apply(value.copy(speed = it)) }
     ColorModeTabs(value.colorMode, enabled) { apply(value.copy(colorMode = it)) }
     if (value.colorMode == 1) {
@@ -220,7 +219,7 @@ private fun TvControls(value: Tv, enabled: Boolean, apply: (WandEffectSettings) 
         EffectSlider("色温偏移", value.kelvinOffset, 0..2000, "K", null, enabled) { apply(value.copy(kelvinOffset = it)) }
     } else {
         EffectSlider("色相", value.hue, 0..359, "°", hueBrush, enabled) { apply(value.copy(hue = it)) }
-        EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+        EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
         EffectSlider("色相偏移", value.hueOffset, 0..359, "°", hueBrush, enabled) { apply(value.copy(hueOffset = it)) }
     }
 }
@@ -236,7 +235,7 @@ private fun PaparazziControls(value: Paparazzi, enabled: Boolean, apply: (WandEf
 
 @Composable
 private fun FireControls(value: Fire, enabled: Boolean, apply: (WandEffectSettings) -> Unit) {
-    EffectRange("亮度范围", value.brightness, 0f..100f, dimBrush, enabled) { apply(value.copy(brightness = it)) }
+    EffectRange("亮度范围", value.brightness, 0f..100f, null,enabled) { apply(value.copy(brightness = it)) }
     EffectSlider("速度", value.speed, 0..100, "", null, enabled) { apply(value.copy(speed = it)) }
     EffectSegments("闪烁", listOf(1 to "关闭", 2 to "开启"), value.flicker, enabled) { apply(value.copy(flicker = it)) }
     ColorModeTabs(value.colorMode, enabled) { apply(value.copy(colorMode = it)) }
@@ -247,7 +246,7 @@ private fun FireControls(value: Fire, enabled: Boolean, apply: (WandEffectSettin
         }
     } else {
         EffectSlider("色相", value.hue, 0..359, "°", hueBrush, enabled) { apply(value.copy(hue = it)) }
-        EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+        EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     }
 }
 
@@ -259,7 +258,7 @@ private fun PartyControls(value: Party, enabled: Boolean, apply: (WandEffectSett
         apply(value.copy(source = it))
     }
     EffectSlider("颜色数量", value.count, 1..9, "", null, enabled) { apply(value.copy(count = it)) }
-    EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+    EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     if (value.source == 7) {
         PresetSwatches(value.count, enabled)
     } else {
@@ -284,7 +283,7 @@ private fun BadBulbControls(value: BadBulb, enabled: Boolean, apply: (WandEffect
         }
     } else {
         EffectSlider("色相", value.hue, 0..359, "°", hueBrush, enabled) { apply(value.copy(hue = it)) }
-        EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+        EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     }
 }
 
@@ -313,7 +312,7 @@ private fun FireworkControls(value: Firework, enabled: Boolean, apply: (WandEffe
         }
         else -> {
             EffectSlider("颜色数量", value.count, 1..9, "", null, enabled) { apply(value.copy(count = it)) }
-            EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) {
+            EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) {
                 apply(value.copy(saturation = it))
             }
             if (value.source == 7) {
@@ -343,14 +342,14 @@ private fun ExplosionControls(value: Explosion, enabled: Boolean, apply: (WandEf
         }
     } else {
         EffectSlider("色相", value.hue, 0..359, "°", hueBrush, enabled) { apply(value.copy(hue = it)) }
-        EffectSlider("饱和度", value.saturation, 0..100, "%", dimBrush, enabled) { apply(value.copy(saturation = it)) }
+        EffectSlider("饱和度", value.saturation, 0..100, "%", null,enabled) { apply(value.copy(saturation = it)) }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ColorModeTabs(current: Int, enabled: Boolean, onSelect: (Int) -> Unit) {
-    GlassSegmented(listOf("色温", "彩色"), current - 1, { onSelect(it + 1) }, enabled = enabled)
+    SegmentedControl(listOf("色温", "彩色"), current - 1, { onSelect(it + 1) }, enabled = enabled)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -363,7 +362,7 @@ private fun EffectSegments(
     onSelect: (Int) -> Unit,
 ) {
     Text(title, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    GlassSegmented(
+    SegmentedControl(
         options.map { it.second },
         options.indexOfFirst { it.first == selected },
         { onSelect(options[it].first) },
@@ -390,7 +389,7 @@ private fun EffectRange(
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        Text("${value.first} – ${value.last}", style = MaterialTheme.typography.titleMedium)
+        Text("${local.start.toInt()} – ${local.endInclusive.toInt()}", style = MaterialTheme.typography.titleMedium)
     }
     RangeSlider(
         value = local,
@@ -401,10 +400,10 @@ private fun EffectRange(
         },
         valueRange = range,
         enabled = enabled,
-        startThumb = { GlassThumb(Color.White, enabled) },
-        endThumb = { GlassThumb(Color.White, enabled) },
+        startThumb = { BarThumb(enabled) },
+        endThumb = { BarThumb(enabled) },
         track = {
-            GlassTrack(
+            BarTrack(
                 gradient,
                 ((local.start - range.start) / span).coerceIn(0f, 1f),
                 ((local.endInclusive - range.start) / span).coerceIn(0f, 1f),
@@ -426,7 +425,7 @@ private fun EffectSlider(
 ) {
     SliderRow(
         title = title,
-        valueText = "$value$unit",
+        format = { "${it.toInt()}$unit" },
         value = value.toFloat(),
         range = range.first.toFloat()..range.last.toFloat(),
         enabled = enabled,

@@ -3,10 +3,12 @@ package com.zerok.lighthub.core.driver
 import android.content.Context
 import com.zerok.lighthub.core.model.Brand
 import com.zerok.lighthub.core.model.LightDevice
+import com.zerok.lighthub.driver.elfin.ElfinBroadcastDriver
 import com.zerok.lighthub.driver.gcsync.GcsyncDriver
 import com.zerok.lighthub.driver.godox.GodoxMeshDriver
 import com.zerok.lighthub.driver.jinbei.JinbeiMeshDriver
 import com.zerok.lighthub.driver.ltf.LtfDriver
+import com.zerok.lighthub.driver.ltf.LydBroadcastDriver
 import com.zerok.lighthub.driver.lumin.LuminMeshDriver
 import com.zerok.lighthub.driver.nanlink.NanlinkMeshDriver
 import com.zerok.lighthub.driver.sidus.SidusMeshDriver
@@ -23,7 +25,12 @@ class DriverFactory(private val context: Context) {
     fun create(device: LightDevice): LightDriver = when (device.brand) {
         Brand.GCSYNC -> GcsyncDriver(context, device)
         Brand.SJTY -> SjtyDriver(context, device)
-        Brand.LTF -> LtfDriver(context, device)
+        // LTF 有两种工作方式：MODE1 蓝牙直连（GATT），MODE2 遥控广播（CH + 分组）。
+        Brand.LTF -> if (device.lydAddress != null) {
+            LydBroadcastDriver(context, device)
+        } else {
+            LtfDriver(context, device)
+        }
         Brand.NANLINK -> NanlinkMeshDriver(context, device)
         Brand.GODOX -> GodoxMeshDriver(
             device,
@@ -54,5 +61,6 @@ class DriverFactory(private val context: Context) {
 
         Brand.ULANZI -> UlanziDriver(context, device)
         Brand.YONGNUO -> YongnuoDriver(context, device)
+        Brand.ELFIN -> ElfinBroadcastDriver(context, device)
     }
 }

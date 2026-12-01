@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_launcher_background">#FAFAFC</color>
+    <color name="ic_launcher_background">@color/launcher_light</color>
+    <color name="launcher_light">#FAFAFC</color>
+    <color name="launcher_dark">#2C2C2E</color>
 </resources>

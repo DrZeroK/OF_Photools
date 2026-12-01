@@ -6,6 +6,10 @@ import com.zerok.lighthub.core.driver.LightDriver
 import com.zerok.lighthub.core.model.Brand
 import com.zerok.lighthub.core.model.Capability
 import com.zerok.lighthub.core.model.LightDevice
+import com.zerok.lighthub.core.model.LydAddress
+import com.zerok.lighthub.core.model.currentLydModel
+import com.zerok.lighthub.core.model.withLydModel
+import com.zerok.lighthub.driver.ltf.LydBroadcastDriver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -16,25 +20,25 @@ import org.json.JSONObject
 object DeviceCatalog {
     val devices: List<LightDevice> = listOf(
         LightDevice(
-            id = "gc150", name = "INKEE GC150", brand = Brand.GCSYNC, address = "",
+            id = "gc150", name = "INKEE GC150", brand = Brand.GCSYNC, address = "", model = "GC150",
             capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS),
         ),
         LightDevice(
-            id = "gc30", name = "INKEE GC30", brand = Brand.GCSYNC, address = "",
+            id = "gc30", name = "INKEE GC30", brand = Brand.GCSYNC, address = "", model = "GC30",
             capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS),
         ),
         LightDevice(
-            id = "gca30c", name = "INKEE GCA30C", brand = Brand.GCSYNC, address = "",
+            id = "gca30c", name = "INKEE GCA30C", brand = Brand.GCSYNC, address = "", model = "GCA30C",
             capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS),
         ),
         LightDevice(
-            id = "ltf150w", name = "轻装时代 150W", brand = Brand.LTF, address = "",
+            id = "ltf150w", name = "轻装时代 150W", brand = Brand.LTF, address = "", model = "Mi150（双色温）",
             capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.EFFECTS),
             minKelvin = 2700, maxKelvin = 6500,
         ),
         LightDevice(
             // wand 豌豆是全彩棒灯：RGBW + G/M，2700–7500K，支持 NANLINK 场景特效。
-            id = "nanlink-pod", name = "南光 豌豆", brand = Brand.NANLINK, address = "",
+            id = "nanlink-pod", name = "南光 豌豆", brand = Brand.NANLINK, address = "", model = "wand 豌豆",
             capabilities = setOf(
                 Capability.BRIGHTNESS, Capability.CCT, Capability.GM,
                 Capability.HSI, Capability.EFFECTS,
@@ -88,11 +92,51 @@ class DeviceRepository(context: Context) {
         _drivers.value = buildDrivers()
     }
 
+    /**
+     * 更新一台自定义设备（目前用于 MODE2 详情页切换灯型）。
+     *
+     * 只替换这一台对应的 driver：换型号不该让首页其它正在连接的灯掉线。
+     * 旧的 MODE2 驱动可能仍在 1.6s 广播窗口内，先同步停掉再换，避免残留广播。
+     */
+    fun updateDevice(id: String, transform: (LightDevice) -> LightDevice) {
+        val current = custom.value.firstOrNull { it.id == id } ?: return
+        val updated = transform(current)
+        (_drivers.value.firstOrNull { it.device.id == id } as? LydBroadcastDriver)?.shutdown()
+        custom.value = custom.value.map { if (it.id == id) updated else it }
+        persist()
+        _drivers.value = _drivers.value.map {
+            if (it.device.id == id) factory.create(updated) else it
+        }
+    }
+
+    /** Renames a device. A built-in preset is copied into the user's list (same id) so the name persists. */
+    fun renameDevice(id: String, name: String) {
+        if (custom.value.any { it.id == id }) return updateDevice(id) { it.copy(name = name) }
+        val preset = DeviceCatalog.devices.firstOrNull { it.id == id } ?: return
+        val renamed = preset.copy(name = name)
+        hiddenPresets.value = hiddenPresets.value + id
+        persistHidden()
+        custom.value = custom.value + renamed
+        persist()
+        // Rebuild only this light's driver so other lights stay connected.
+        _drivers.value = _drivers.value.map { if (it.device.id == id) factory.create(renamed) else it }
+    }
+
     fun driver(id: String): LightDriver? = drivers.value.firstOrNull { it.device.id == id }
+
+    /** User order from the home list's long-press drag; keeps the existing drivers so nothing reconnects. */
+    fun reorderDevices(ids: List<String>) {
+        _drivers.value = _drivers.value.reorderedBy(ids) { it.device.id }
+        prefs.edit().putString("order", _drivers.value.joinToString(",") { it.device.id }).apply()
+    }
 
     private fun buildDrivers(): List<LightDriver> {
         val hidden = hiddenPresets.value
-        return (DeviceCatalog.devices.filterNot { it.id in hidden } + custom.value).map(factory::create)
+        val order = prefs.getString("order", null)?.split(',').orEmpty()
+        // Devices missing from the saved order (newly added) go last; sortedBy is stable.
+        return (DeviceCatalog.devices.filterNot { it.id in hidden } + custom.value)
+            .sortedBy { order.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i } }
+            .map(factory::create)
     }
 
     private fun persist() {
@@ -107,7 +151,10 @@ class DeviceRepository(context: Context) {
                     .put("meshAddress", d.meshAddress)
                     .put("minKelvin", d.minKelvin)
                     .put("maxKelvin", d.maxKelvin)
-                    .put("capabilities", JSONArray(d.capabilities.map { it.name })),
+                    .put("capabilities", JSONArray(d.capabilities.map { it.name }))
+                    .put("lydChannel", d.lydAddress?.channel ?: 0)
+                    .put("lydGroup", d.lydAddress?.group?.toString() ?: "")
+                    .put("model", d.model ?: ""),
             )
         }
         prefs.edit().putString("custom", array.toString()).apply()
@@ -150,7 +197,18 @@ class DeviceRepository(context: Context) {
                     .let { if (brand == Brand.GCSYNC) it + Capability.EFFECTS else it },
                 minKelvin = o.getInt("minKelvin"),
                 maxKelvin = o.getInt("maxKelvin"),
-            )
+                // 老版本没有这两个键 → null，走 MODE1 蓝牙直连，天然兼容。
+                lydAddress = runCatching {
+                    val ch = o.optInt("lydChannel")
+                    val gr = o.optString("lydGroup").firstOrNull()
+                    if (ch in 1..100 && gr != null && gr in 'A'..'F') LydAddress(ch, gr) else null
+                }.getOrNull(),
+                // 老版本没有 model 键 → null，由 currentLydModel() 回落为通用全功能型号。
+                model = o.optString("model").takeIf { it.isNotBlank() },
+            ).let { d ->
+                // MODE2 capabilities follow the model table, so catalog changes (e.g. Mi150 gaining effects) reach saved lights.
+                if (d.lydAddress != null && d.model != null) d.withLydModel(d.currentLydModel()) else d
+            }
         }
     }.getOrDefault(emptyList())
 }

@@ -11,8 +11,18 @@ import com.zerok.lighthub.core.model.LightMode
 import com.zerok.lighthub.core.model.PowerState
 import com.zerok.lighthub.mesh.nordic.NordicMeshStack
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -24,6 +34,10 @@ class NanlinkMeshDriver(context: Context, device: LightDevice) : BaseLightDriver
     private val ble = BleClient(context)
     private val stack = NordicMeshStack.get(context)
     private val commands = Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @Volatile private var wanted = false
+    private var watcher: Job? = null
+    private var recovery: Job? = null
     private var roll = 0
     private lateinit var protocol: NanlinkProtocol
     private var activeMode: Int? = null
@@ -35,15 +49,42 @@ class NanlinkMeshDriver(context: Context, device: LightDevice) : BaseLightDriver
     internal val wandChannel: Int?
         get() = if (::protocol.isInitialized && protocol.wandCctMode) protocol.channel else null
 
+    // Last brightness / colour temperature sent to this lamp, shown again after an app restart.
+    private val savedState = context.getSharedPreferences("lighthub_nanlink_state", Context.MODE_PRIVATE)
+
+    init {
+        savedState.getString(device.id, null)?.let(NanlinkSavedState::parse)?.let { saved ->
+            lastNonzeroPercent = saved.lastNonzeroPercent
+            _tint.value = saved.tint
+            updateState {
+                it.copy(brightness = saved.percent * 10, kelvin = saved.kelvin, power = powerFor(saved.percent))
+            }
+        }
+        scope.launch {
+            combine(state, _tint) { s, t ->
+                NanlinkSavedState(
+                    percent = s.brightness?.div(10) ?: return@combine null,
+                    lastNonzeroPercent = lastNonzeroPercent,
+                    kelvin = s.kelvin,
+                    tint = t,
+                )
+            }.filterNotNull().distinctUntilChanged().collect {
+                savedState.edit().putString(device.id, it.encode()).apply()
+            }
+        }
+    }
+
     override suspend fun connect() {
+        wanted = true
+        recovery?.cancel()
         setConnection(ConnectionState.Connecting)
         try {
-            if (device.address.isBlank()) throw BleUnavailableException("缺少蓝牙地址，请重新添加设备")
-            val dst = device.meshAddress ?: throw BleUnavailableException("缺少 Mesh 地址，请在南光扫描页恢复")
-            protocol = NanlinkProtocol.fromUuid(stack.connectNanlink(ble.device(device.address), dst))
-            activeMode = null
+            open()
             setConnection(ConnectionState.Connected)
+            watchLink()
         } catch (e: CancellationException) {
+            // The caller's screen went away mid-connect; "connecting" would block every later retry.
+            setConnection(ConnectionState.Disconnected)
             throw e
         } catch (e: Exception) {
             setConnection(ConnectionState.Failed(e.message ?: "连接失败"))
@@ -51,8 +92,50 @@ class NanlinkMeshDriver(context: Context, device: LightDevice) : BaseLightDriver
     }
 
     override suspend fun disconnect() {
+        wanted = false
+        recovery?.cancel()
+        watcher?.cancel()
         stack.disconnect()
         setConnection(ConnectionState.Disconnected)
+    }
+
+    private suspend fun open() {
+        if (device.address.isBlank()) throw BleUnavailableException("缺少蓝牙地址，请重新添加设备")
+        val dst = device.meshAddress ?: throw BleUnavailableException("缺少 Mesh 地址，请在南光扫描页恢复")
+        protocol = NanlinkProtocol.fromUuid(stack.connectNanlink(ble.device(device.address), dst))
+        activeMode = null
+    }
+
+    /** Waits for the shared proxy link to drop while this light is in use, then reconnects. */
+    private fun watchLink() {
+        watcher?.cancel()
+        watcher = scope.launch {
+            stack.proxyConnected.first { !it }
+            if (wanted) recover()
+        }
+    }
+
+    /** Reconnects with the reference app's backoff; stays "connecting" until it gives up. */
+    private fun recover() {
+        recovery?.cancel()
+        recovery = scope.launch {
+            setConnection(ConnectionState.Connecting)
+            var lastError: Exception? = null
+            for (wait in RECOVERY_DELAYS_MS) {
+                delay(wait)
+                try {
+                    open()
+                    setConnection(ConnectionState.Connected)
+                    watchLink()
+                    return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            setConnection(ConnectionState.Failed(lastError?.message ?: "连接已断开"))
+        }
     }
 
     override suspend fun setPower(on: Boolean) = commands.withLock {
@@ -161,4 +244,24 @@ class NanlinkMeshDriver(context: Context, device: LightDevice) : BaseLightDriver
     }
 
     private fun nextRoll(): Int = roll.also { roll = (roll + 1) % 8 }
+
+    /** [kelvin] is null until a colour temperature was sent (stored as 0). */
+    internal data class NanlinkSavedState(val percent: Int, val lastNonzeroPercent: Int, val kelvin: Int?, val tint: Int) {
+        fun encode(): String = "$percent:$lastNonzeroPercent:${kelvin ?: 0}:$tint"
+
+        companion object {
+            fun parse(text: String): NanlinkSavedState? =
+                text.split(':').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 4 }
+                    ?.let { (p, last, k, t) -> NanlinkSavedState(p, last, k.takeIf { it != 0 }, t) }
+                    ?.takeIf {
+                        it.percent in 0..100 && it.lastNonzeroPercent in 1..100 &&
+                            (it.kelvin == null || it.kelvin in 1000..20000) && it.tint in -150..150
+                    }
+        }
+    }
+
+    private companion object {
+        /** Reconnect delays after a dropped link, as in the reference app's fixture recovery. */
+        val RECOVERY_DELAYS_MS = longArrayOf(150, 500, 1_200, 2_500, 5_000, 10_000)
+    }
 }

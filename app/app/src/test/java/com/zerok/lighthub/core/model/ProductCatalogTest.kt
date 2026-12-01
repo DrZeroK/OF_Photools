@@ -3,6 +3,7 @@ package com.zerok.lighthub.core.model
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -91,5 +92,98 @@ class ProductCatalogTest {
                 assertTrue("${brand.name}/${p.model} 名称重复", ProductCatalog.of(brand).count { it.model == p.model } == 1)
             }
         }
+    }
+
+    // ---- MODE2 详情页「切换设备型号」 ----
+
+    private fun mode2Device(model: String? = null) = LightDevice(
+        id = "custom:ltf:mode2:CH07-C",
+        name = "轻装时代 CH07-C",
+        brand = Brand.LTF,
+        address = "",
+        capabilities = setOf(
+            Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS,
+        ),
+        minKelvin = 2500,
+        maxKelvin = 9900,
+        lydAddress = LydAddress(7, 'C'),
+        model = model,
+    )
+
+    @Test
+    fun lydMode2HasTwoModelsAndIsWellFormed() {
+        val models = ProductCatalog.lydMode2()
+        assertEquals(2, models.size)
+        models.forEach { p ->
+            assertTrue("${p.model} 没能力", p.capabilities.isNotEmpty())
+            assertTrue("${p.model} 色温范围反了", p.minKelvin <= p.maxKelvin)
+        }
+        assertEquals(models.last(), ProductCatalog.defaultLydMode2())
+    }
+
+    @Test
+    fun lydMi150HasCctAndEffectsButNoColour() {
+        val mi150 = ProductCatalog.lydMode2().first { it.model == "Mi150（双色温）" }
+        assertEquals(setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.EFFECTS), mi150.capabilities)
+        assertEquals(2700, mi150.minKelvin)
+        assertEquals(6500, mi150.maxKelvin)
+    }
+
+    @Test
+    fun lydGenericCoversFullProtocolRange() {
+        val generic = ProductCatalog.defaultLydMode2()
+        assertEquals("其它 LTF / LYD 灯具", generic.model)
+        assertEquals(
+            setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS),
+            generic.capabilities,
+        )
+        assertEquals(2500, generic.minKelvin)
+        assertEquals(9900, generic.maxKelvin)
+    }
+
+    @Test
+    fun applyingModelKeepsChGroupIdAndName() {
+        val before = mode2Device()
+        val after = before.withLydModel(ProductCatalog.lydMode2().first())
+        assertEquals(before.id, after.id)
+        assertEquals(before.name, after.name)
+        assertEquals(before.address, after.address)
+        assertSame(before.lydAddress, after.lydAddress)
+        assertEquals("Mi150（双色温）", after.model)
+        assertEquals(setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.EFFECTS), after.capabilities)
+        assertEquals(2700, after.minKelvin)
+        assertEquals(6500, after.maxKelvin)
+        // 原设备不可变，不能就地改掉列表里的对象。
+        assertNull(before.model)
+        assertEquals(9900, before.maxKelvin)
+    }
+
+    @Test
+    fun switchingBackRestoresFullCapabilities() {
+        val compact = mode2Device().withLydModel(ProductCatalog.lydMode2().first())
+        val restored = compact.withLydModel(ProductCatalog.defaultLydMode2())
+        assertEquals(
+            setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS),
+            restored.capabilities,
+        )
+        assertEquals(2500, restored.minKelvin)
+        assertEquals(9900, restored.maxKelvin)
+        assertEquals(LydAddress(7, 'C'), restored.lydAddress)
+    }
+
+    @Test
+    fun currentModelFallsBackForLegacyAndUnknownModel() {
+        assertEquals(ProductCatalog.defaultLydMode2().model, mode2Device().currentLydModel().model)
+        assertEquals(
+            ProductCatalog.defaultLydMode2().model,
+            mode2Device("早已下架的型号").currentLydModel().model,
+        )
+    }
+
+    @Test
+    fun currentModelRespectsSelection() {
+        val device = mode2Device("Mi150（双色温）")
+        assertEquals("Mi150（双色温）", device.currentLydModel().model)
+        assertEquals(3, device.currentLydModel().capabilities.size)
     }
 }

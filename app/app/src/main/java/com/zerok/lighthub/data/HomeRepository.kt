@@ -2,7 +2,6 @@ package com.zerok.lighthub.data
 
 import android.content.Context
 import com.zerok.lighthub.core.driver.LightDriver
-import com.zerok.lighthub.core.model.Capability
 import com.zerok.lighthub.core.model.ConnectionState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,8 +23,17 @@ class HomeRepository(context: Context) {
     fun addGroup(group: DeviceGroup) = update(_groups, "groups") { it + group }
     fun removeGroup(id: String) = update(_groups, "groups") { list -> list.filterNot { it.id == id } }
     fun addScene(scene: Scene) = update(_scenes, "scenes") { it + scene }
-    fun removeScene(id: String) = update(_scenes, "scenes") { list -> list.filterNot { it.id == id } }
+    fun updateScene(scene: Scene) = update(_scenes, "scenes") { list -> list.map { if (it.id == scene.id) scene else it } }
+    fun removeScene(id: String) {
+        update(_scenes, "scenes") { list -> list.filterNot { it.id == id } }
+        update(_shortcuts, "shortcuts") { list -> list.filterNot { it.sceneId == id } }
+    }
     fun addShortcut(shortcut: Shortcut) = update(_shortcuts, "shortcuts") { it + shortcut }
+    fun updateShortcut(shortcut: Shortcut) =
+        update(_shortcuts, "shortcuts") { list -> list.map { if (it.id == shortcut.id) shortcut else it } }
+    fun reorderGroups(ids: List<String>) = update(_groups, "groups") { list -> list.reorderedBy(ids) { it.id } }
+    fun reorderScenes(ids: List<String>) = update(_scenes, "scenes") { list -> list.reorderedBy(ids) { it.id } }
+    fun reorderShortcuts(ids: List<String>) = update(_shortcuts, "shortcuts") { list -> list.reorderedBy(ids) { it.id } }
     fun removeShortcut(id: String) = update(_shortcuts, "shortcuts") { list -> list.filterNot { it.id == id } }
 
     /** 删除设备时清掉群组/场景/快捷操作里对它的引用，避免留下指向已删除设备的幽灵项。 */
@@ -49,18 +57,14 @@ class HomeRepository(context: Context) {
             val driver = byId[action.deviceId] ?: continue
             try {
                 if (driver.connectionState.value !is ConnectionState.Connected) driver.connect()
-                if (!action.power) {
-                    driver.setPower(false)
-                } else {
-                    driver.setPower(true)
-                    action.brightness?.let { driver.setBrightness(it.coerceIn(0, 1000)) }
-                    action.kelvin?.takeIf { driver.device.supports(Capability.CCT) }?.let {
-                        driver.setCct(it.coerceIn(driver.device.minKelvin, driver.device.maxKelvin), 100)
-                    }
-                    action.effect?.takeIf { driver.device.supports(Capability.EFFECTS) }?.let {
-                        driver.setEffect(it)
-                    }
-                }
+                // 整个动作交给驱动一次下发：影器的亮度 / 色温必须并进同一帧，
+                // 逐条 setXxx 会让前一帧被后一帧顶掉（见 GcsyncDriver.applySettings）。
+                driver.applySettings(
+                    power = action.power,
+                    brightness = action.brightness,
+                    kelvin = action.kelvin,
+                    effect = action.effect,
+                )
                 applied++
             } catch (_: Exception) {
             }

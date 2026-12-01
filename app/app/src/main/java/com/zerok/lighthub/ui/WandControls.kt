@@ -31,7 +31,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -63,9 +62,10 @@ import com.zerok.lighthub.core.model.PowerState
 import com.zerok.lighthub.driver.nanlink.NanlinkEffect
 import com.zerok.lighthub.driver.nanlink.NanlinkMeshDriver
 import com.zerok.lighthub.driver.nanlink.WandEffectSettings
-import com.zerok.lighthub.ui.theme.GlassCard
-import com.zerok.lighthub.ui.theme.GlassChip
-import com.zerok.lighthub.ui.theme.GlassSegmented
+import com.zerok.lighthub.ui.theme.SurfaceCard
+import com.zerok.lighthub.ui.theme.IosSwitch
+import com.zerok.lighthub.ui.theme.ChoiceChip
+import com.zerok.lighthub.ui.theme.SegmentedControl
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -73,7 +73,6 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val dimTrack = listOf(Color(0xFF161616), Color(0xFFC4CCDB))
 private val temperatureTrack = listOf(
     Color(0xFFF2A53B), Color(0xFFF2BB56), Color(0xFFF3CE7D), Color(0xFFF6DA9B),
     Color(0xFFF3E1B9), Color(0xFFF1EAD0), Color(0xFFF2EEE3), Color(0xFFF1F0EE),
@@ -81,7 +80,6 @@ private val temperatureTrack = listOf(
 )
 private val tintTrack = listOf(Color(0xFFF36B76), Color(0xFFE4F1FC), Color(0xFF63E182))
 private val hueTrack = (0..6).map { Color.hsv((it % 6) * 60f, 0.6f, 1f) }
-private val saturationTrack = listOf(Color(0xFF1C1F28), Color(0xFFCECFD1))
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -97,21 +95,20 @@ internal fun WandControls(driver: NanlinkMeshDriver, online: Boolean, run: (susp
     LaunchedEffect(state.mode) { state.mode?.let { pane = it } }
 
     val on = state.power == PowerState.ON
-    GlassCard(
-        glow = if (on) lightColor(state) else null,
+    SurfaceCard(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("灯光输出", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            GlassChip(
+            ChoiceChip(
                 selected = fade,
                 enabled = online,
                 onClick = { fade = !fade },
                 label = if (fade) "渐变 2 秒" else "即时",
                 modifier = Modifier.padding(end = 10.dp),
             )
-            Switch(
+            IosSwitch(
                 checked = on,
                 enabled = online,
                 modifier = Modifier.semantics { contentDescription = "灯光输出" },
@@ -121,15 +118,15 @@ internal fun WandControls(driver: NanlinkMeshDriver, online: Boolean, run: (susp
             )
         }
 
-        WandSlider("亮度", (state.brightness ?: 0) / 10, 0..100, 1, "%", online, dimTrack) {
+        WandSlider("亮度", (state.brightness ?: 0) / 10, 0..100, 1, "%", online, null) {
             run { driver.setBrightness(it * 10) }
         }
     }
 
     val panes = listOf(LightMode.CCT to "色温", LightMode.HSI to "彩色", LightMode.EFFECTS to "特效")
-    GlassSegmented(panes.map { it.second }, panes.indexOfFirst { it.first == pane }, { pane = panes[it].first })
+    SegmentedControl(panes.map { it.second }, panes.indexOfFirst { it.first == pane }, { pane = panes[it].first })
 
-    GlassCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    SurfaceCard(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
     when (pane) {
         LightMode.CCT -> {
             WandSlider("色温", state.kelvin ?: 5600, 2700..7500, 100, "K", online, temperatureTrack) {
@@ -178,12 +175,12 @@ private fun WandSlider(
     step: Int,
     unit: String,
     enabled: Boolean,
-    trackColors: List<Color>,
+    trackColors: List<Color>?,
     onCommit: (Int) -> Unit,
 ) {
     SliderRow(
         title = title,
-        valueText = "$value$unit",
+        format = { v -> "${(range.first + ((v - range.first) / step).roundToInt() * step).coerceIn(range)}$unit" },
         value = value.toFloat(),
         range = range.first.toFloat()..range.last.toFloat(),
         enabled = enabled,
@@ -224,7 +221,7 @@ private fun WandColorControls(
         WandColorPicker(channel, online, onDismiss = { picking = false }) { h, s -> apply(h, s) }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        GlassSegmented(listOf("色轮", "数值"), if (wheel) 0 else 1, { wheel = it == 0 }, Modifier.weight(1f))
+        SegmentedControl(listOf("色轮", "数值"), if (wheel) 0 else 1, { wheel = it == 0 }, Modifier.weight(1f))
         TextButton(enabled = !saving, onClick = { picking = true }) { Text("拍照取色") }
     }
     WandPresetPalette(current, pending, presets, online, onAdd = {
@@ -246,7 +243,10 @@ private fun WandColorControls(
         }
     } else {
         WandSlider("色相", hue, 0..359, 1, "°", online && !saving, hueTrack) { apply(it, saturation) }
-        WandSlider("饱和度", saturation, 0..100, 1, "%", online && !saving, saturationTrack) { apply(hue, it) }
+        WandSlider(
+            "饱和度", saturation, 0..100, 1, "%", online && !saving,
+            listOf(Color(0xFF3A3A3C), Color.hsv(hue.toFloat().mod(360f), 1f, 1f)),
+        ) { apply(hue, it) }
     }
 }
 
@@ -272,7 +272,7 @@ private fun WandPresetPalette(
         )
     } else null
 
-    GlassCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
+    SurfaceCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(32.dp).background(preview.asColor(), RoundedCornerShape(10.dp)))

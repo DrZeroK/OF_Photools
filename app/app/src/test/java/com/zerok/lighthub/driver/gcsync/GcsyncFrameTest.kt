@@ -79,6 +79,15 @@ class GcsyncFrameTest {
     }
 
     @Test
+    fun hsiHueAbove255UsesHighByte() {
+        // 300° = 0x012C → params[0]=01、params[2]=2C（LightLink 编码，未真机抓包）
+        assertArrayEquals(
+            hex(0x7F, 0x6D, 0x3F, 0x65, 0x1D, 0x06, 0x49, 0x70, 0x01, 0x02, 0x4A, 0x01, 0x01, 0x2C, 0x64, 0x32),
+            GcsyncFrame.hsi(0x1D, addr, group, 300, 100, 50),
+        )
+    }
+
+    @Test
     fun fxMatchesCapture() {
         assertArrayEquals(
             hex(0x7F, 0x6D, 0x3F, 0x65, 0x1F, 0x06, 0x49, 0x70, 0x01, 0x02, 0xA0, 0x00, 0x03, 0x09, 0x63, 0x64),
@@ -90,9 +99,26 @@ class GcsyncFrameTest {
         )
     }
 
+    /**
+     * 「常亮」= 白光组 M1（官方 App 特效网格里 01 号图标）。
+     *
+     * 影器帧里没有「当前页面」这一项，从特效切回色温页时驱动发的就是这一帧：
+     * `A0 00 03 01 BRI CCT档位`，一次把亮度 + 色温带回常亮白光。
+     * 这条用例锁住「切页回常亮」用的编号与参数位置，改协议时不会悄悄漂。
+     */
     @Test
-    fun turboMatchesCapture() {
+    fun continuousWhiteIsWhiteGroupM1() {
+        // 100% 亮度、5600K → 档位 (5600-2700)/38 ≈ 76 = 0x4C
         assertArrayEquals(
+            hex(0x7F, 0x6D, 0x3F, 0x65, 0x20, 0x06, 0x49, 0x70, 0x01, 0x02, 0xA0, 0x00, 0x03, 0x01, 0x64, 0x4C),
+            GcsyncFrame.fx(0x20, addr, group, 1, 100, GcsyncFrame.cctStep(5600)),
+        )
+        assertEquals(0x4C, GcsyncFrame.cctStep(5600))
+        assertEquals(0x64, GcsyncFrame.cctStep(6500))
+    }
+
+    @Test
+    fun turboMatchesCapture() {        assertArrayEquals(
             hex(0x7F, 0x6D, 0x3F, 0x65, 0x24, 0x06, 0x49, 0x70, 0x01, 0x02, 0xA1, 0x00, 0x01, 0x01, 0x00, 0x00),
             GcsyncFrame.turbo(0x24, addr, group),
         )

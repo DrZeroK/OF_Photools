@@ -35,6 +35,12 @@ class NordicVendorTransport(
 
     init {
         scope.launch {
+            // A dropped proxy link must not look connected, or commands vanish silently.
+            stack.proxyConnected.collect { up ->
+                if (!up && _state.value is ConnectionState.Connected) _state.value = ConnectionState.Disconnected
+            }
+        }
+        scope.launch {
             stack.vendorMessages.collect { message ->
                 if (message.companyIdentifier == profile.companyIdentifier) {
                     _incoming.emit(

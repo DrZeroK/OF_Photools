@@ -43,7 +43,7 @@ private fun logoRes(brand: Brand): Int? = when (brand) {
     Brand.ZHIYUN -> R.drawable.logo_zhiyun
     Brand.ULANZI -> R.drawable.logo_ulanzi
     Brand.YONGNUO -> R.drawable.logo_yongnuo
-    Brand.SJTY -> null
+    Brand.SJTY, Brand.ELFIN -> null
 }
 
 /** 超宽字标（>4:1）留边收窄，否则在固定牌位里会被压得很小。 */
@@ -78,7 +78,7 @@ fun BrandLogo(brand: Brand, height: Dp = 34.dp) {
             )
         } else {
             Text(
-                text = "BSC",
+                text = if (brand == Brand.ELFIN) "ELFIN" else "BSC",
                 color = Color(0xFF2B3238),
                 fontSize = (height.value * 0.3f).sp,
                 fontWeight = FontWeight.Bold,

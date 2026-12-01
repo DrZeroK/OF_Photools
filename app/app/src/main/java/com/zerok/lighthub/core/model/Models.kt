@@ -13,6 +13,7 @@ enum class Brand(val displayName: String) {
     JINBEI("Jinbei"),
     VILTROX("Viltrox"),
     ZHIYUN("Zhiyun"),
+    ELFIN("智能精灵"),
 }
 
 enum class Capability { BRIGHTNESS, CCT, GM, HSI, FAN, EFFECTS }
@@ -120,6 +121,21 @@ data class LightState(
     val effect: EffectType? = null,
 )
 
+/**
+ * 轻装时代 / 利亚迪 LTF「MODE2 遥控广播」地址：频道 CH 1..100 + 分组 A..F。
+ *
+ * 灯切到 MODE2 后靠这两个值匹配手机发出的 iBeacon 广播，同频道同组的灯一起响应，
+ * 不需要扫描、配对或 GATT 连接。MODE1（蓝牙直连）设备此字段为 null。
+ */
+data class LydAddress(val channel: Int, val group: Char) {
+    init {
+        require(channel in 1..100) { "CH 必须是 1..100" }
+        require(group in 'A'..'F') { "分组必须是 A..F" }
+    }
+
+    val label: String get() = "CH${channel.toString().padStart(2, '0')}-$group"
+}
+
 data class LightDevice(
     val id: String,
     val name: String,
@@ -131,8 +147,38 @@ data class LightDevice(
     val capabilities: Set<Capability>,
     val minKelvin: Int = 2700,
     val maxKelvin: Int = 8500,
+    /** 非 null = 该设备走 LTF MODE2 广播遥控，而不是 GATT 直连。 */
+    val lydAddress: LydAddress? = null,
+    /**
+     * MODE2 设备当前选中的灯型（[ProductOption.model]）。null = 老数据 / 未指定，
+     * 由 `currentLydModel()` 回落为通用全功能型号。型号只影响 App 开放的控制项。
+     */
+    val model: String? = null,
 ) {
     fun supports(capability: Capability) = capability in capabilities
+
+    /**
+     * 是否能点进控制页。
+     * 有 BLE 地址的设备走 GATT 直连；LTF MODE2 设备没有 BLE 地址（只有 CH / Gr），
+     * 但走广播遥控，同样必须能进控制页。两者都没有的 GCSync 预设连不上，不给控制页。
+     * 早期这里只判断 `address.isBlank()`，导致 MODE2 设备点卡片只触发 connect、
+     * 永远进不了控制页（2026-12-01 真机验证发现并修复）。
+     */
+    val canOpenControl: Boolean
+        get() = address.isNotBlank() || lydAddress != null
+
+    /**
+     * 灯是否会回传状态。
+     *
+     * 影器 GCSync 和 LTF MODE2 都是纯单向 BLE 广播：手机是外设、只管往空中发帧，
+     * 灯不回任何 ACK、状态包或连接事件。也就是说「是否在线」在协议层就不存在，
+     * 界面不能拿本地广播集的状态冒充灯的在线状态（灯断电了 App 也照样显示「已连接」）。
+     * 这类设备的控制全靠乐观更新，连接图标 / 「已连接」文案一律不显示。
+     *
+     * 其余品牌走 GATT 直连（或 Mesh），链路断了能收到回调，才是有意义的在线状态。
+     */
+    val hasStateFeedback: Boolean
+        get() = brand != Brand.GCSYNC && lydAddress == null
 }
 
 sealed interface ConnectionState {

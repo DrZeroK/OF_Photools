@@ -150,7 +150,7 @@ internal fun WandColorPicker(channel: Int?, online: Boolean, onDismiss: () -> Un
                         Modifier.weight(1f).padding(horizontal = 8.dp),
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Button(enabled = online && color != null, onClick = {
+                    com.zerok.lighthub.ui.theme.IosButton(enabled = online && color != null, onClick = {
                         color?.let { apply(it.hue, it.saturation) }
                         onDismiss()
                     }) { Text("应用取色") }

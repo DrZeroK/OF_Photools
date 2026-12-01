@@ -23,9 +23,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
@@ -47,8 +51,13 @@ import no.nordicsemi.android.mesh.transport.ConfigStatusMessage
 import no.nordicsemi.android.mesh.transport.ControlMessage
 import no.nordicsemi.android.mesh.transport.MeshMessage
 import no.nordicsemi.android.mesh.transport.ProvisionedMeshNode
+import no.nordicsemi.android.mesh.transport.ProxyConfigAddAddressToFilter
+import no.nordicsemi.android.mesh.transport.ProxyConfigFilterStatus
+import no.nordicsemi.android.mesh.transport.ProxyConfigSetFilterType
 import no.nordicsemi.android.mesh.transport.VendorModelMessageStatus
 import no.nordicsemi.android.mesh.transport.VendorModelMessageUnacked
+import no.nordicsemi.android.mesh.utils.AddressArray
+import no.nordicsemi.android.mesh.utils.ProxyFilterType
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -107,7 +116,13 @@ class NordicMeshStack private constructor(private val context: Context) {
     private var inUuid: UUID? = null
     private var outUuid: UUID? = null
     private var mtu = 23
-    private val writeMutex = Mutex()
+    // One consumer keeps proxy SAR segments in order (separate launches could reorder them).
+    private val writes = Channel<ByteArray>(Channel.UNLIMITED)
+
+    private val _proxyConnected = MutableStateFlow(false)
+
+    /** True while a proxy link is up and the lamp answered our proxy filter setup. */
+    val proxyConnected: StateFlow<Boolean> = _proxyConnected.asStateFlow()
 
     private var connectDeferred: CompletableDeferred<Unit>? = null
     private var descriptorDeferred: CompletableDeferred<Boolean>? = null
@@ -117,13 +132,44 @@ class NordicMeshStack private constructor(private val context: Context) {
     private val setupMutex = Mutex()
 
     private data class ConfigRequest(
-        val source: Int,
+        /** null accepts any source (proxy configuration replies). */
+        val source: Int?,
         val accepts: (MeshMessage) -> Boolean,
         val reply: CompletableDeferred<MeshMessage> = CompletableDeferred(),
     )
 
     @Volatile
     private var configRequest: ConfigRequest? = null
+
+    internal data class Binding(val element: Int, val model: Int, val appKeyIndex: Int)
+
+    /**
+     * What configureNode bound on each lamp. The library does not keep the composition/bindings on
+     * the node record (seen on the 豌豆: bind succeeded, the node still had no models), so we persist
+     * it ourselves; a restart then reconnects without re-running the configuration.
+     */
+    private val bindings = ConcurrentHashMap<Int, Binding>()
+    private val bindingPrefs = context.getSharedPreferences("lighthub_mesh_bindings", Context.MODE_PRIVATE)
+
+    private fun binding(unicast: Int): Binding? = bindings[unicast]
+        ?: bindingPrefs.getString(unicast.toString(), null)?.let(::parseBinding)?.also { bindings[unicast] = it }
+
+    private fun saveBinding(unicast: Int, binding: Binding) {
+        bindings[unicast] = binding
+        bindingPrefs.edit().putString(unicast.toString(), encodeBinding(binding)).apply()
+    }
+
+    private fun forgetBinding(unicast: Int) {
+        bindings.remove(unicast)
+        bindingPrefs.edit().remove(unicast.toString()).apply()
+    }
+
+    /** The saved binding, only if its AppKey still exists in our network. */
+    private fun liveBinding(meshNetwork: MeshNetwork, unicast: Int): Pair<Binding, ApplicationKey>? {
+        val b = binding(unicast) ?: return null
+        val key = meshNetwork.appKeys.firstOrNull { it.keyIndex == b.appKeyIndex } ?: return null
+        return b to key
+    }
 
     @Volatile
     var provisionStep: String = "空闲"
@@ -183,7 +229,18 @@ class NordicMeshStack private constructor(private val context: Context) {
             Log.i(TAG, "mesh provisioning: $state")
             if (state == ProvisioningState.States.PROVISIONING_CAPABILITIES) {
                 // The library requires identifyNode() first; once capabilities are in we continue.
-                runCatching { api.startProvisioning(node) }
+                runCatching {
+                    network?.let { net ->
+                        // The library handed out our own source address (1) to a lamp once a stale
+                        // node was removed; a lamp sharing the phone's address drops every reply.
+                        val address = nextFreeUnicast(
+                            net.selectedProvisioner?.provisionerAddress,
+                            net.nodes.map { it.lastUnicastAddress },
+                        )
+                        net.assignUnicastAddress(address)
+                    }
+                    api.startProvisioning(node)
+                }
                     .onFailure { provisionDeferred?.takeIf { d -> d.isActive }?.completeExceptionally(it) }
             }
         }
@@ -234,7 +291,7 @@ class NordicMeshStack private constructor(private val context: Context) {
                 )
             }
             val request = configRequest
-            if (request != null && request.source == src && request.accepts(meshMessage)) {
+            if (request != null && (request.source == null || request.source == src) && request.accepts(meshMessage)) {
                 request.reply.complete(meshMessage)
             }
         }
@@ -302,13 +359,9 @@ class NordicMeshStack private constructor(private val context: Context) {
                     val buffer = java.nio.ByteBuffer.wrap(sd, offset, 16)
                     val uuid = UUID(buffer.long, buffer.long)
                     val name = record.deviceName ?: result.device.name ?: "Mesh 灯"
-                    val address = result.device.address
-                    val saved = network?.nodes?.lastOrNull { it.uuid.equals(uuid.toString(), ignoreCase = true) }
-                    if (saved != null) {
-                        provisioned.putIfAbsent(address, Provisioned(name, address, result.rssi, saved.unicastAddress))
-                    } else {
-                        found[address] = Beacon(uuid, name, address, result.rssi)
-                    }
+                    // A pairing beacon means the lamp dropped its keys, even if we provisioned it
+                    // before (reference app: freshBeacons), so it must be provisioned again.
+                    found[result.device.address] = Beacon(uuid, name, result.device.address, result.rssi)
                 } catch (e: Exception) {
                     Log.w(TAG, "mesh beacon parse failed", e)
                 }
@@ -339,6 +392,13 @@ class NordicMeshStack private constructor(private val context: Context) {
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectDeferred?.takeIf { it.isActive }
                     ?.completeExceptionally(BleUnavailableException("mesh 断开 ($status)"))
+                if (g === gatt) {
+                    // Lamp went away: release the client slot and tell drivers so they can reconnect.
+                    runCatching { g.close() }
+                    gatt = null
+                    dataIn = null
+                    _proxyConnected.value = false
+                }
             }
         }
 
@@ -347,8 +407,11 @@ class NordicMeshStack private constructor(private val context: Context) {
             val service = serviceUuid?.let { g.getService(it) }
             val out = outUuid?.let { service?.getCharacteristic(it) }
             if (service == null || out == null) {
+                val pairing = serviceUuid == PROXY_SERVICE && g.getService(PROV_SERVICE) != null
                 connectDeferred?.takeIf { it.isActive }?.completeExceptionally(
-                    BleUnavailableException("未找到 mesh 服务"),
+                    BleUnavailableException(
+                        if (pairing) "灯具处于配对模式（已退出本机 Mesh），请在「添加设备 → 南光」重新配网" else "未找到 mesh 服务",
+                    ),
                 )
                 return
             }
@@ -374,23 +437,26 @@ class NordicMeshStack private constructor(private val context: Context) {
                     BleUnavailableException("写入 mesh CCC 失败"),
                 )
             }
-            g.requestMtu(247)
         }
 
+        @SuppressLint("MissingPermission")
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             descriptorDeferred?.takeIf { it.isActive }?.complete(status == BluetoothGatt.GATT_SUCCESS)
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                connectDeferred?.takeIf { it.isActive }?.complete(Unit)
-            } else {
+            if (status != BluetoothGatt.GATT_SUCCESS) {
                 connectDeferred?.takeIf { it.isActive }?.completeExceptionally(
                     BleUnavailableException("订阅 mesh 通知失败 ($status)"),
                 )
+                return
             }
+            // MTU only after the CCC write: Android drops a second GATT request while one is pending,
+            // and the link counts as ready only once the MTU is settled so no write races it.
+            if (!g.requestMtu(247)) connectDeferred?.takeIf { it.isActive }?.complete(Unit)
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            this@NordicMeshStack.mtu = mtu
-            Log.i(TAG, "mesh mtu=$mtu")
+            if (status == BluetoothGatt.GATT_SUCCESS) this@NordicMeshStack.mtu = mtu
+            Log.i(TAG, "mesh mtu=$mtu status=$status")
+            if (descriptorDeferred?.isCompleted == true) connectDeferred?.takeIf { it.isActive }?.complete(Unit)
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
@@ -420,20 +486,71 @@ class NordicMeshStack private constructor(private val context: Context) {
     }
 
     private suspend fun connect(device: BluetoothDevice, provisioning: Boolean) {
+        // Android often fails the first attempt right away (status 133 / 62) after a link was just
+        // closed; one quick retry hides that, a real timeout (lamp off) is not retried.
+        for (attempt in 0..1) {
+            val started = System.currentTimeMillis()
+            try {
+                connectOnce(device, provisioning)
+                return
+            } catch (e: CancellationException) {
+                disconnect()
+                throw e
+            } catch (e: BleUnavailableException) {
+                disconnect()
+                if (attempt == 1 || System.currentTimeMillis() - started > 3_000) throw e
+                Log.i(TAG, "mesh connect dropped early (${e.message}), retrying")
+                delay(300)
+            }
+        }
+    }
+
+    private suspend fun connectOnce(device: BluetoothDevice, provisioning: Boolean) {
         disconnect()
         serviceUuid = if (provisioning) PROV_SERVICE else PROXY_SERVICE
         inUuid = if (provisioning) PROV_DATA_IN else PROXY_DATA_IN
         outUuid = if (provisioning) PROV_DATA_OUT else PROXY_DATA_OUT
         mtu = 23
+        descriptorDeferred = null
         connectDeferred = CompletableDeferred()
         val g = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             ?: throw BleUnavailableException("connectGatt 失败")
         gatt = g
         withTimeoutOrNull(9_000) { connectDeferred?.await() }
-            ?: throw BleUnavailableException("mesh 连接超时")
+            ?: throw BleUnavailableException("连接灯具超时，请确认灯具已开机且在附近")
     }
 
-    suspend fun connectProxy(device: BluetoothDevice) = connect(device, provisioning = false)
+    /**
+     * Opens the proxy link and sets its filter the way NANLINK and the reference app do:
+     * accept list + our provisioner address. The encrypted filter status is also the proof that
+     * the lamp still belongs to this network; without it the lamp was re-provisioned elsewhere.
+     */
+    private suspend fun connectProxy(device: BluetoothDevice) {
+        connect(device, provisioning = false)
+        val source = network?.selectedProvisioner?.provisionerAddress
+            ?: throw BleUnavailableException("mesh 网络未就绪")
+        try {
+            requestProxyFilter(ProxyConfigSetFilterType(ProxyFilterType(ProxyFilterType.INCLUSION_LIST_FILTER)))
+            requestProxyFilter(
+                ProxyConfigAddAddressToFilter(listOf(AddressArray((source shr 8).toByte(), source.toByte()))),
+            )
+        } catch (e: CancellationException) {
+            disconnect()
+            throw e
+        } catch (e: Exception) {
+            disconnect()
+            throw BleUnavailableException(
+                "灯具没有回应本机 Mesh 网络，可能已被南光 App 或其它 App 重新配网。" +
+                    "请让灯具进入配对模式，在「添加设备 → 南光」重新配网",
+            )
+        }
+        _proxyConnected.value = true
+        Log.i(TAG, "mesh proxy ready ${device.address} src=$source")
+    }
+
+    private suspend fun requestProxyFilter(message: MeshMessage) {
+        requestConfig(null, message, timeoutMs = 3_000) { it is ProxyConfigFilterStatus }
+    }
 
     fun disconnect() {
         gatt?.let {
@@ -442,6 +559,7 @@ class NordicMeshStack private constructor(private val context: Context) {
         }
         gatt = null
         dataIn = null
+        _proxyConnected.value = false
     }
 
     // ------------------------------------------------------------ provisioning
@@ -455,8 +573,14 @@ class NordicMeshStack private constructor(private val context: Context) {
         profile: VendorProfile,
     ): ProvisionedMeshNode = setupMutex.withLock {
         val meshNetwork = ensureNetwork()
-        val saved = meshNetwork.nodes.lastOrNull { it.uuid.equals(uuid.toString(), ignoreCase = true) }
-        if (saved != null) return@withLock configureNode(device, saved.unicastAddress, meshNetwork, profile)
+        // The lamp is advertising as unprovisioned, so any old record of it holds dead keys.
+        val bare = uuid.toString().replace("-", "")
+        meshNetwork.nodes.filter { it.uuid.replace("-", "").equals(bare, ignoreCase = true) }
+            .forEach { stale ->
+                Log.i(TAG, "mesh: dropping stale node ${stale.unicastAddress} for re-provisioning")
+                forgetBinding(stale.unicastAddress)
+                meshNetwork.deleteNode(stale)
+            }
         provisionUuid = uuid
         provisionStep = "连接灯具"
         connect(device, provisioning = true)
@@ -472,6 +596,10 @@ class NordicMeshStack private constructor(private val context: Context) {
             provisionUuid = null
             disconnect()
         }
+        // The lamp restarts its GATT service after provisioning; the reference app (and NANLINK)
+        // wait 2.6 s before reconnecting to the proxy service on the same device.
+        provisionStep = "等待灯具重启蓝牙"
+        delay(2_600)
         configureNode(device, provisioned.unicastAddress, meshNetwork, profile)
     }
 
@@ -501,8 +629,10 @@ class NordicMeshStack private constructor(private val context: Context) {
             val meshNetwork = ensureNetwork()
             val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast }
                 ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
-            if (meshNetwork.appKeys.any { it.keyIndex in boundAppKeyIndexes(node, profile) }) {
-                connectProxy(device)
+            if (liveBinding(meshNetwork, unicast) != null || meshNetwork.appKeys.any { it.keyIndex in boundAppKeyIndexes(node, profile) }) {
+                // Any live proxy reaches every node of our network (as in the reference app), so a
+                // second light or a reconnect after a race does not tear down a working link.
+                if (!_proxyConnected.value) connectProxy(device)
             } else {
                 configureNode(device, unicast, meshNetwork, profile, keepConnected = true)
             }
@@ -548,7 +678,7 @@ class NordicMeshStack private constructor(private val context: Context) {
         var configured = false
         try {
             provisionStep = "连接 Mesh 代理"
-            connectProxy(device)
+            if (!keepConnected || !_proxyConnected.value) connectProxy(device)
             provisionStep = "读取灯具模型"
             val composition = requestConfig(unicast, ConfigCompositionDataGet()) {
                 it is ConfigCompositionDataStatus
@@ -593,6 +723,7 @@ class NordicMeshStack private constructor(private val context: Context) {
                 }
             }
             if (!bound) throw lastError ?: BleUnavailableException("模型绑定失败")
+            saveBinding(unicast, Binding(element.elementAddress, bindable.first(), appKey.keyIndex))
             Log.i(TAG, "mesh: ${profile.label} ready dst=$unicast element=${element.elementAddress} appKeyIndex=${appKey.keyIndex}")
             provisionStep = "配网完成"
             configured = true
@@ -614,15 +745,17 @@ class NordicMeshStack private constructor(private val context: Context) {
     }
 
     private suspend fun requestConfig(
-        source: Int,
+        source: Int?,
         command: MeshMessage,
+        timeoutMs: Long = 6_000,
         accepts: (MeshMessage) -> Boolean,
     ): MeshMessage {
         val request = ConfigRequest(source, accepts)
         configRequest = request
         try {
-            api.createMeshPdu(source, command)
-            return withTimeoutOrNull(6_000) { request.reply.await() }
+            // Proxy configuration goes to the proxy itself (unassigned destination).
+            api.createMeshPdu(source ?: 0, command)
+            return withTimeoutOrNull(timeoutMs) { request.reply.await() }
                 ?: throw BleUnavailableException("等待灯具响应超时")
         } finally {
             configRequest = null
@@ -632,7 +765,16 @@ class NordicMeshStack private constructor(private val context: Context) {
     // ------------------------------------------------------------------ vendor
 
     suspend fun sendVendor(dst: Int, payload: ByteArray, profile: VendorProfile = VendorProfile.NANLINK) {
+        if (!_proxyConnected.value) throw BleUnavailableException("灯具蓝牙连接已断开，正在重连")
         val meshNetwork = ensureNetwork()
+        liveBinding(meshNetwork, dst)?.let { (b, key) ->
+            Log.i(TAG, "${profile.label} vendor dst=${b.element}: ${payload.toHex()}")
+            api.createMeshPdu(
+                b.element,
+                VendorModelMessageUnacked(key, b.model, profile.companyIdentifier, profile.opcode, payload),
+            )
+            return
+        }
         val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == dst }
             ?: throw BleUnavailableException("本机 Mesh 缺少该灯具的入网记录")
         val models = candidateModels(node, profile)
@@ -649,15 +791,7 @@ class NordicMeshStack private constructor(private val context: Context) {
     }
 
     private fun enqueueWrite(pdu: ByteArray) {
-        scope.launch {
-            writeMutex.withLock {
-                try {
-                    writeChunk(pdu)
-                } catch (e: Exception) {
-                    Log.w(TAG, "mesh write failed", e)
-                }
-            }
-        }
+        writes.trySend(pdu)
     }
 
     @SuppressLint("MissingPermission")
@@ -706,6 +840,17 @@ class NordicMeshStack private constructor(private val context: Context) {
         api.setMeshStatusCallbacks(statusCallbacks)
         api.loadMeshNetwork()
         scope.launch {
+            for (pdu in writes) {
+                try {
+                    writeChunk(pdu)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "mesh write failed", e)
+                }
+            }
+        }
+        scope.launch {
             delay(1_000)
             if (api.meshNetwork == null) {
                 Log.i(TAG, "mesh: creating a new network")
@@ -715,6 +860,16 @@ class NordicMeshStack private constructor(private val context: Context) {
     }
 
     companion object {
+        internal fun encodeBinding(b: Binding): String = "${b.element}:${b.model}:${b.appKeyIndex}"
+
+        internal fun parseBinding(text: String): Binding? =
+            text.split(':').mapNotNull { it.toIntOrNull() }.takeIf { it.size == 3 }
+                ?.let { (element, model, key) -> Binding(element, model, key) }
+
+        /** First unicast above both the phone's address and every node's last element address. */
+        internal fun nextFreeUnicast(provisionerAddress: Int?, nodeLastAddresses: List<Int>): Int =
+            maxOf(provisionerAddress ?: 0, nodeLastAddresses.maxOrNull() ?: 0) + 1
+
         private const val TAG = "LightHub"
         private const val COMPANY_ID = 0x1111
         private const val MODEL_ID = 0x11111111

@@ -56,11 +56,18 @@ data class DeviceGroup(
     }
 }
 
+/** A named set of device actions: scenes and shortcuts. */
+interface Plan {
+    val id: String
+    val name: String
+    val actions: List<DeviceAction>
+}
+
 data class Scene(
-    val id: String = UUID.randomUUID().toString(),
-    val name: String,
-    val actions: List<DeviceAction>,
-) {
+    override val id: String = UUID.randomUUID().toString(),
+    override val name: String,
+    override val actions: List<DeviceAction>,
+) : Plan {
     fun toJson() = JSONObject().put("id", id).put("name", name).put("actions", JSONArray().putAll(actions))
 
     companion object {
@@ -73,17 +80,31 @@ data class Scene(
 }
 
 data class Shortcut(
-    val id: String = UUID.randomUUID().toString(),
-    val name: String,
-    val actions: List<DeviceAction>,
-) {
+    override val id: String = UUID.randomUUID().toString(),
+    override val name: String,
+    override val actions: List<DeviceAction>,
+    /** 所属场景；null = 首页「快捷操作」。 */
+    val sceneId: String? = null,
+) : Plan {
     fun toJson() = JSONObject().put("id", id).put("name", name).put("actions", JSONArray().putAll(actions))
+        .putOpt("sceneId", sceneId)
 
     companion object {
         fun fromJson(o: JSONObject) = Shortcut(
             id = o.getString("id"),
             name = o.getString("name"),
             actions = o.getJSONArray("actions").toActions(),
+            sceneId = o.optString("sceneId").takeIf { it.isNotEmpty() },
         )
     }
+}
+
+/**
+ * Puts the items whose key is in [keys] into that order, reusing the slots they already occupy;
+ * items not listed keep their place. Lets a filtered view (e.g. one scene's shortcuts) be reordered.
+ */
+internal fun <T> List<T>.reorderedBy(keys: List<String>, key: (T) -> String): List<T> {
+    val wanted = keys.toSet()
+    val moving = keys.mapNotNull { k -> firstOrNull { key(it) == k } }.iterator()
+    return map { if (key(it) in wanted && moving.hasNext()) moving.next() else it }
 }

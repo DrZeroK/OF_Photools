@@ -1,0 +1,48 @@
+package com.zerok.lighthub.map
+
+import android.view.ViewGroup
+
+/**
+ * 地图渲染的唯一入口。上层 Compose 只依赖这个接口，
+ * 换供应商（腾讯 / 百度 / 天地图）时只需要再写一个实现。
+ */
+interface MapEngine {
+
+    /** 没有可用 key 时为 false，界面改用降级展示而不是黑屏。 */
+    val available: Boolean
+
+    fun setDarkAppearance(dark: Boolean) = Unit
+    fun onLoaded(handler: () -> Unit) = Unit
+
+    fun attach(container: ViewGroup)
+
+    fun resume()
+    fun pause()
+    fun destroy()
+
+    fun moveCamera(target: GeoPoint, zoom: Float = 16f, animate: Boolean = true, northUp: Boolean = false)
+    fun resetNorth() = Unit
+    fun followLocation(mode: LocationFollow) = Unit
+    fun onLocationChanged(handler: (LocationFix) -> Unit) = Unit
+    fun onBearingChanged(handler: (Float) -> Unit) = Unit
+    fun onMapGesture(handler: () -> Unit) = Unit
+    suspend fun search(keyword: String): List<MapSearchResult> = emptyList()
+
+    fun setMyLocationEnabled(enabled: Boolean)
+
+    fun setMarkers(markers: List<MapMarker>, onMarkerClick: (String) -> Unit)
+
+    fun onMapClick(handler: (GeoPoint) -> Unit)
+
+    fun onMapLongPress(handler: (GeoPoint) -> Unit)
+
+    /** Optional live updates while the crosshair is visible. */
+    fun onCenterMoving(handler: ((GeoPoint) -> Unit)?) = Unit
+
+    fun onCenterChanged(handler: (GeoPoint, Float) -> Unit)
+
+    fun center(): GeoPoint?
+
+    /** 当前比例尺，供「回到我的位置」时沿用。 */
+    fun zoom(): Float
+}

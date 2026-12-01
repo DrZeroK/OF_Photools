@@ -126,12 +126,17 @@ object GcsyncFrame {
     fun cct(seq: Int, address: ByteArray, group: Int, kelvin: Int): ByteArray =
         build(seq, address, group, CMD_CCT, params(MODE_WHITE, cctStep(kelvin)))
 
-    /** @param hue 0..360（官方 App 用 0..360，实测 3° → 0x03），sat / intensity 0..100。 */
-    fun hsi(seq: Int, address: ByteArray, group: Int, hue: Int, sat: Int, intensity: Int = 0) =
-        build(
+    /**
+     * @param hue 0..360（实测 3° → `00 01 03`），sat / intensity 0..100。
+     * 色相高字节放 params[0]：`4A hue>>8 01 hue&FF S I`（LightLink 6.0.1 `sendHsiOfficial`，256°+ 待真机抓包复核）。
+     */
+    fun hsi(seq: Int, address: ByteArray, group: Int, hue: Int, sat: Int, intensity: Int = 0): ByteArray {
+        val h = hue.coerceIn(0, 360)
+        return build(
             seq, address, group, CMD_HSI,
-            params(MODE_WHITE, hue.coerceIn(0, 255), sat.coerceIn(0, 100), intensity.coerceIn(0, 100)),
+            params(MODE_WHITE, h, sat.coerceIn(0, 100), intensity.coerceIn(0, 100)).also { it[0] = (h shr 8).toByte() },
         )
+    }
 
     /**
      * 白光组特效（官方图标 01..12，双色温 / 单色温灯只支持这一组）。
