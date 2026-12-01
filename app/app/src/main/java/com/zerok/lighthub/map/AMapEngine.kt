@@ -378,20 +378,30 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
 
     override suspend fun search(keyword: String): List<MapSearchResult> {
         val near = center()
-        return withContext(Dispatchers.IO) {
+        return searchPoi(PoiSearchV2.Query(keyword, "").apply {
+            pageSize = 12
+            location = near?.let { LatLonPoint(it.lat, it.lng) }
+        })
+    }
+
+    override suspend fun searchNearby(radiusMeters: Int): List<MapSearchResult> {
+        val near = center() ?: return emptyList()
+        // shortcut: 只取高德分类 110000「风景名胜」（含公园广场）；要加桥梁、建筑等类别时再扩。
+        val query = PoiSearchV2.Query("", "110000").apply { pageSize = 20 }
+        return searchPoi(query, PoiSearchV2.SearchBound(LatLonPoint(near.lat, near.lng), radiusMeters))
+    }
+
+    private suspend fun searchPoi(query: PoiSearchV2.Query, bound: PoiSearchV2.SearchBound? = null): List<MapSearchResult> =
+        withContext(Dispatchers.IO) {
             ServiceSettings.updatePrivacyShow(context, true, true)
             ServiceSettings.updatePrivacyAgree(context, true)
-            val query = PoiSearchV2.Query(keyword, "").apply {
-                pageSize = 12
-                location = near?.let { LatLonPoint(it.lat, it.lng) }
-            }
-            PoiSearchV2(context, query).searchPOI()?.pois.orEmpty().mapNotNull { poi ->
+            // 高德 POI 坐标本身就是 GCJ-02，直接入库，不再转换
+            PoiSearchV2(context, query).apply { bound?.let { setBound(it) } }.searchPOI()?.pois.orEmpty().mapNotNull { poi ->
                 val point = poi.latLonPoint ?: return@mapNotNull null
                 val name = poi.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 MapSearchResult(name, poi.snippet.orEmpty(), GeoPoint(point.latitude, point.longitude))
             }
         }
-    }
 
     override fun setMyLocationEnabled(enabled: Boolean) {
         if (locationEnabled == enabled) return

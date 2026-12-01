@@ -704,6 +704,31 @@ App 重启同步，设备 `accelerometer_rotation` 恢复为 1。
 
 蓝调 / 黄金时刻区间、月相、按日期翻看、写回 `bestTime`、地图上画太阳方位线。
 
+### 4.18 POI 候选一键存点位（2026-12-01）
+
+- `MapEngine.searchNearby(radiusMeters = 3000)`：高德 `PoiSearchV2` 周边检索，以**地图中心**为圆心，
+  分类只取 `110000` 风景名胜（含公园广场），20 条，按距离排。与关键词搜索共用 `searchPoi()`。
+  高德 POI 坐标本身就是 GCJ-02，直接入库。客户端 SDK 完成，不起后端。
+- `core/model/PoiLogic.kt`（纯函数）：
+  - `duplicateOf(spots, poi)`：同名（忽略首尾空格与大小写）且 < 50 m，或不论名字 < 5 m，视为已有点位，取最近的一个；
+  - `toSpot(poi)`：名称 / 地址去首尾空格，`source = MINE`、`kind = OTHER`、不带合集来源。
+- `PlaceSearchDialog`：输入框为空时多一个「附近可拍」按钮；地图结果每行尾部是「存为点位」，
+  已有对应点位时显示「已标注」并跳到该点。存完留在对话框里，该行随 `spots` 刷新变成「已标注」，可以连续收几个。
+  点行本身仍是原来的「在地图上看一眼」。
+
+验证：`PoiLogicTest` 5 条（同名近 / 同名远 / 异名叠点 / 多个命中取最近 / 转换字段），全量 **229 条单测 0 失败**。
+
+真机（OnePlus PJD110，23:39）：「附近可拍」返回景山公园观妙亭、周赏亭、绮望楼等；点「存为点位」后
+`lighthub_places.xml` 新增 `景山公园-观妙亭`（39.924613, 116.397681，地址齐全，`source=MINE`），该行变「已标注」。
+**测试数据已逐字节还原**：改动前备份 SHA1 `71f322e2…`，force-stop 后拷回、重启 App 后仍一致，观妙亭 0 条，
+`accelerometer_rotation` 为 1。设备上留有备份副本 `files/r2a_backup_places.xml`（按本机规则不做删除）。
+截图 `output/r2a-{nearby,saved}.png`。
+
+#### 明确没做
+
+POI 分类 → `SpotKind` 自动映射、半径/分类可选、分页加载更多、2000 上限时的失败提示（R2b「假成功」一并修）。
+已知小问题：搜索后软键盘不收起（`LocalFocusManager` 在 Dialog 窗口外，改动前就有）。
+
 ---
 
 ## 5. 模块一 · 外景点位
@@ -906,13 +931,14 @@ app/app/src/main/java/com/zerok/lighthub/
 ├── core/model/
 │   ├── PlaceModels.kt        # Spot / SpotKind / SpotSource / PlaceCollection / JSON / parseTags
 │   ├── CollectionLogic.kt    # 收录复制 / 去重 / 待规划（纯函数，见 4.16）
-│   └── CollectionCatalog.kt  # 内置精选包：2 个示范合集
+│   ├── CollectionCatalog.kt  # 内置精选包：2 个示范合集
+│   └── PoiLogic.kt           # POI 候选判重 / 转点位（纯函数，见 4.18）
 ├── data/places/PlaceRepository.kt  # 两张表 spots + collections；filesDir 参考图压缩导入
 └── ui/places/
     ├── PlacesScreen.kt       # 第 4 页签内容：地图/列表、准星标注、底部卡折叠/展开两态
     ├── CollectionsScreen.kt  # 地点合集浏览 / 收录（见 4.16）
     ├── SpotEditorScreen.kt   # 新建/编辑表单（名称、类型、时段、朝向、标签、参考图、场景）
-    └── PlaceSearchDialog.kt  # 点位 / POI 搜索
+    └── PlaceSearchDialog.kt  # 点位 / POI 关键词与周边搜索、一键存点位（见 4.18）
 ```
 
 三星 SM-T733 上的点位标注表单。
@@ -944,7 +970,7 @@ assets 下的 seed JSON 而不动数据结构。仍未做：`data/places/Studio*
 | **M0 底座** | 依赖 + key 占位 + 权限 + `MapEngine` + 定位 + 夜间底图 + 第 4 页签 | 真机能进地图、看到自己位置、无 key 时显示降级卡不崩 | ✅ 已完成 |
 | **M1 我的点位** | 准星标注 / 长按标注、编辑表单、参考图、列表模式、持久化 | 标点位后杀进程重进仍在；图片重启可读 | ✅ 已完成（真机点过准星标注、拖动对位、保存、卡片、编辑回填、列表筛选、相机恢复） |
 | **M2 影棚** | 白棚/置景棚分类、种子数据、标点、浮动卡、详情页、收藏 | 点标记出卡、进详情、导航唤起第三方地图 | 未开始（页签内是占位说明） |
-| **M3 推荐** | 精选包导入、POI 关键词候选、日出日落卡片、筛选排序 | 卡片正确显示今日日落与顺逆光提示 | 部分完成：精选包以「地点合集 + 收录」落地，底部卡折叠/展开两态同步完成（§4.16）；日出日落卡片已完成（§4.17）；POI 候选、筛选排序仍缺 |
+| **M3 推荐** | 精选包导入、POI 关键词候选、日出日落卡片、筛选排序 | 卡片正确显示今日日落与顺逆光提示 | 部分完成：精选包以「地点合集 + 收录」落地，底部卡折叠/展开两态同步完成（§4.16）；日出日落卡片已完成（§4.17）；POI 候选已完成（§4.18）；筛选排序仍缺 |
 | **M4 联动** | 点位 ↔ 场景一键布光、影棚打卡与备注、导出分享文本 | 点位页点「布光」，灯按场景变化 | 半成品：`Spot.sceneId` 与「布光」按钮已接上，尚无场景时会退化为「补充档案」 |
 
 M0 + M1 已在高德 key 下跑通完整链路：夜间底图、WiFi/基站融合定位、蓝点、准星标注、拖动对位（坐标实时刷新）、保存落盘、标记渲染、卡片、编辑回填、列表按距离排序与筛选、从表单返回后的相机恢复。

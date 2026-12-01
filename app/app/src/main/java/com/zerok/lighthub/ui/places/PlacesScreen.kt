@@ -108,6 +108,7 @@ import com.zerok.lighthub.data.places.PlaceRepository
 import com.zerok.lighthub.map.GeoPoint
 import com.zerok.lighthub.map.GeoUtils
 import com.zerok.lighthub.core.sun.SunCalc
+import com.zerok.lighthub.core.model.PoiLogic
 import java.time.ZonedDateTime
 import com.zerok.lighthub.map.LocationFix
 import com.zerok.lighthub.map.LocationFollow
@@ -360,6 +361,8 @@ fun PlacesScreen(
                     setFollow(LocationFollow.FREE)
                     mapEngine.moveCamera(result.point, PlaceMapSession.DEFAULT_ZOOM)
                 },
+                // 存完留在对话框里，该行随 spots 刷新变成「已标注」，可以连续收几个
+                onSave = { result -> places.upsert(PoiLogic.toSpot(result)) },
             )
         }
 
