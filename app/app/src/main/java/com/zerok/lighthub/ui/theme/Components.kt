@@ -168,15 +168,15 @@ private fun Modifier.liquid(shape: Shape, surface: Color, depth: Dp, shadow: Boo
 fun Modifier.glass(shape: Shape = Capsule): Modifier {
     val dark = LocalDarkAppearance.current
     val t = GlassStyle.tint
-    val surface = if (dark) Color(0xFF121212).copy(alpha = glassCurve(0f, 0.28f, 0.6f, t))
-        else Color.White.copy(alpha = glassCurve(0f, 0.3f, 0.65f, t))
+    val surface = if (dark) Color(0xFF121212).copy(alpha = glassCurve(0.12f, 0.38f, 0.65f, t))
+        else Color.White.copy(alpha = glassCurve(0.14f, 0.42f, 0.7f, t))
     liquid(shape, surface, 16.dp, shadow = true)?.let { return it }
     val overPhoto = LocalBackdrop.current != null
     val dropped = if (dark) this else shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.14f))
     val tint = when {
-        dark && overPhoto -> Color(0xFF6E6E6E).copy(alpha = lerp(0.25f, 0.6f, t))
+        dark && overPhoto -> Color(0xFF6E6E6E).copy(alpha = lerp(0.35f, 0.65f, t))
         dark -> Color(0x596E6E6E)
-        overPhoto -> Color.White.copy(alpha = lerp(0.35f, 0.85f, t))
+        overPhoto -> Color.White.copy(alpha = lerp(0.45f, 0.85f, t))
         else -> Color(0xD9FFFFFF)
     }
     return dropped
@@ -197,9 +197,10 @@ private fun glassCurve(clear: Float, regular: Float, tinted: Float, t: Float) =
 fun Modifier.glassSurface(shape: Shape = RectangleShape): Modifier {
     if (LocalBackdrop.current == null) return background(Fill1, shape)
     val t = GlassStyle.tint
-    liquid(shape, Fill1.copy(alpha = glassCurve(0.06f, 0.4f, 0.78f, t)), 20.dp, shadow = false)?.let { return it }
+    // Cached frosted backdrop instead of a live lens: pages hold many cards, and the Kyant lens
+    // on each one made push/pop transitions stutter. iOS also uses a cached blur for large materials.
     return frosted(shape)
-        .background(Fill1.copy(alpha = lerp(0.45f, 0.9f, t)), shape)
+        .background(Fill1.copy(alpha = glassCurve(0.32f, 0.55f, 0.82f, t)), shape)
         .border(1.dp, glassRim(), shape)
 }
 
@@ -375,7 +376,7 @@ fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClic
 }
 
 /** Keeps headings that sit straight on the picture readable. */
-private const val BackdropScrim = 0.18f
+internal const val BackdropScrim = 0.28f
 
 @Composable
 fun AppBackground(content: @Composable () -> Unit) {

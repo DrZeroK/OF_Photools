@@ -143,6 +143,7 @@ import com.zerok.lighthub.ui.theme.LocalDarkAppearance
 import com.zerok.lighthub.ui.theme.IosButton
 import com.zerok.lighthub.ui.theme.IosSecondaryButton
 import com.zerok.lighthub.ui.theme.LovelyTokens
+import com.zerok.lighthub.ui.theme.GlassStyle
 import com.zerok.lighthub.ui.theme.SecondaryLabel
 import com.zerok.lighthub.ui.theme.SegmentedControl
 import com.zerok.lighthub.ui.theme.SurfaceCard
@@ -157,7 +158,9 @@ import kotlin.math.roundToInt
 
 private enum class PlaceMode(val label: String) { SPOT("外景"), STUDIO("影棚") }
 
-private val MapPanel: Color @Composable get() = MaterialTheme.colorScheme.surface.copy(alpha = LovelyTokens.PanelAlpha)
+// The map has no wallpaper to frost, so the glass setting shows up as a denser panel instead of a blur.
+private val MapPanel: Color @Composable get() =
+    MaterialTheme.colorScheme.surface.copy(alpha = LovelyTokens.PanelAlpha - 0.06f + 0.16f * GlassStyle.tint)
 private val MapMuted: Color @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
 private const val SEARCH_MARKER_ID = "search-result"
 private const val LOCATE_COOLDOWN_MS = 3_000L

@@ -1224,6 +1224,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
                         GlassSlider(
                             value = GlassStyle.tint,
                             onValueChange = { GlassStyle.set(context, it) },
+                            onValueChangeFinished = { relay?.refreshScreensaver() },
                             modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                         )
                         Text("着色", style = MaterialTheme.typography.bodySmall, color = SecondaryLabel)
@@ -2193,11 +2194,14 @@ private fun ProductPickerScreen(
 
             if (isLtf) {
                 item {
-                    ModeSectionHeader(
-                        label = "MODE1",
-                        title = "蓝牙直连 · 选择产品型号",
-                        desc = "扫描灯具广播名 LTF_MWRGB / LYD_MWRGB，一对一 GATT 连接。选完型号再扫描。",
-                    )
+                    SurfaceCard {
+                        ModeSectionHeader(
+                            label = "MODE1",
+                            title = "蓝牙直连 · 选择产品型号",
+                            desc = "扫描灯具广播名 LTF_MWRGB / LYD_MWRGB，一对一 GATT 连接。选完型号再扫描。",
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
                 }
             }
 
@@ -2220,16 +2224,20 @@ private fun ProductPickerScreen(
             if (isLtf) {
                 item {
                     Spacer(Modifier.height(12.dp))
-                    ModeSectionHeader(
-                        label = "MODE2",
-                        title = "遥控广播 · 只填 CH 和 Gr",
-                        desc = "灯切到 MODE2 后，手机用 BLE 广播按频道 + 分组控制，" +
-                            "同频道同组的灯一起响应，不需要扫描、配对或选型号。" +
-                            "CH 与 Gr 必须和灯上设置一致。",
-                    )
+                    SurfaceCard {
+                        ModeSectionHeader(
+                            label = "MODE2",
+                            title = "遥控广播 · 只填 CH 和 Gr",
+                            desc = "灯切到 MODE2 后，手机用 BLE 广播按频道 + 分组控制，" +
+                                "同频道同组的灯一起响应，不需要扫描、配对或选型号。" +
+                                "CH 与 Gr 必须和灯上设置一致。",
+                            modifier = Modifier.padding(14.dp),
+                        )
+                    }
                 }
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SurfaceCard {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         IosTextField(
                             value = channelText,
                             onValueChange = { channelText = it.filter { c -> c.isDigit() }.take(3) },
@@ -2272,6 +2280,7 @@ private fun ProductPickerScreen(
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text("添加 MODE2 灯具") }
                     }
+                    }
                 }
             }
         }
@@ -2280,8 +2289,8 @@ private fun ProductPickerScreen(
 
 /** 产品型号 / 接入方式页里的小节标题，用一条竖色条区分 MODE1 / MODE2。 */
 @Composable
-private fun ModeSectionHeader(label: String, title: String, desc: String) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 4.dp)) {
+private fun ModeSectionHeader(label: String, title: String, desc: String, modifier: Modifier = Modifier) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier) {
         Box(
             Modifier
                 .size(width = 4.dp, height = 34.dp)

@@ -3,7 +3,13 @@ package com.zerok.lighthub.ui.theme
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorFilter
 import android.graphics.ImageDecoder
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.getValue
@@ -141,6 +147,40 @@ object Wallpaper {
         small.setPixels(pixels, 0, width, 0, 0, width, height)
         return small
     }
+}
+
+/**
+ * Window background: shows the wallpaper centre-cropped before Compose draws its first frame,
+ * so resuming the app never flashes a blank page while the composition settles.
+ */
+class WallpaperDrawable(
+    private val photo: Bitmap,
+    private val scrim: Int,
+) : Drawable() {
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    override fun draw(canvas: Canvas) {
+        val bounds = bounds
+        if (bounds.isEmpty || photo.isRecycled) return
+        val scale = max(bounds.width() / photo.width.toFloat(), bounds.height() / photo.height.toFloat())
+        val width = (photo.width * scale).roundToInt()
+        val height = (photo.height * scale).roundToInt()
+        val left = bounds.left + (bounds.width() - width) / 2
+        val top = bounds.top + (bounds.height() - height) / 2
+        canvas.drawBitmap(photo, null, Rect(left, top, left + width, top + height), paint)
+        canvas.drawColor(scrim)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        paint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
 /** One horizontal then one vertical box-blur pass over opaque ARGB [pixels]; three calls approximate a Gaussian. */

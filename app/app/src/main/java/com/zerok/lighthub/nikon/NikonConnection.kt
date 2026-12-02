@@ -34,6 +34,10 @@ internal data class NikonCamera(val name: String, val device: Int, val nonce: In
 
 private const val TAG = "NikonPairing"
 
+/** Nikon pads the local name to a fixed field; drop the NULs so lists and saved prefs read cleanly. */
+internal fun cleanCameraName(raw: String?): String =
+    raw?.trim { it == '\u0000' || it.isWhitespace() }.orEmpty()
+
 /** Classic discovery names can differ from the BLE name: spaces, truncation, serial suffix. */
 internal fun nikonClassicNameMatches(foundName: String?, bleName: String?, serial: String): Boolean {
     val found = foundName?.trim().orEmpty()
@@ -75,7 +79,7 @@ internal class NikonConnection(private val context: Context) {
         val callback = object : ScanCallback() {
             override fun onScanResult(type: Int, result: ScanResult) {
                 val record = result.scanRecord ?: return
-                val name = record.deviceName ?: result.device.name
+                val name = cleanCameraName(record.deviceName ?: result.device.name)
                 val advertised = NikonProtocol.advertisedIdentity(record.getManufacturerSpecificData(NikonProtocol.COMPANY))
                 if (identity != null && !remote && (advertised != null || name?.contains("Z_f", true) == true)) {
                     Log.i(TAG, "scan name=$name addr=${result.device.address} connectable=${result.isConnectable} " +

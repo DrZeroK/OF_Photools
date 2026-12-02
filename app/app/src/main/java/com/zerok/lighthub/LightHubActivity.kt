@@ -32,10 +32,13 @@ import com.zerok.lighthub.ui.ControlScreen
 import com.zerok.lighthub.ui.HomeScreen
 import com.zerok.lighthub.ui.theme.AppearanceMode
 import com.zerok.lighthub.ui.theme.AppBackground
+import com.zerok.lighthub.ui.theme.BackdropScrim
 import com.zerok.lighthub.ui.theme.LightHubTheme
 import com.zerok.lighthub.ui.theme.LocalBackdrop
 import com.zerok.lighthub.ui.theme.Wallpaper
+import com.zerok.lighthub.ui.theme.WallpaperDrawable
 import com.zerok.lighthub.ui.theme.GlassStyle
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.runtime.CompositionLocalProvider
 import com.zerok.lighthub.ui.theme.PushHost
 
@@ -90,6 +93,20 @@ class LightHubActivity : ComponentActivity() {
                 LaunchedEffect(Unit) {
                     GlassStyle.load(applicationContext)
                     Wallpaper.load(applicationContext)
+                }
+                // Repaint the window with the picture as soon as it is known, so resume/show shows it at once.
+                val wallpaper = Wallpaper.current
+                LaunchedEffect(wallpaper, background) {
+                    val scrim = android.graphics.Color.argb(
+                        (BackdropScrim * 255).toInt(),
+                        android.graphics.Color.red(background),
+                        android.graphics.Color.green(background),
+                        android.graphics.Color.blue(background),
+                    )
+                    window.setBackgroundDrawable(
+                        wallpaper?.let { WallpaperDrawable(it.photo.asAndroidBitmap(), scrim) }
+                            ?: ColorDrawable(background),
+                    )
                 }
                 CompositionLocalProvider(LocalBackdrop provides Wallpaper.current) {
                     AppBackground {

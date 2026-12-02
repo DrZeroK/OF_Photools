@@ -91,8 +91,9 @@ class NikonGpsService : Service() {
                         onMessage = { message -> report(message) },
                     )
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString("camera", camera.name).putInt("device", camera.device)
-                        .putInt("nonce", camera.nonce).putString("serial", camera.serial).apply()
+                        .putString("camera", cleanCameraName(camera.name)).putInt("device", camera.device)
+                        .putInt("nonce", camera.nonce).putString("serial", camera.serial)
+                        .putBoolean("connected", false).apply()
                     synchronize(camera)
                 } else if (task?.isActive != true) stopSelf()
             }
@@ -135,6 +136,7 @@ class NikonGpsService : Service() {
             report(if (failures == 0) "正在连接 ${camera.name}。" else "等待 ${camera.name} 重新连接。")
             try {
                 val session = connection.reconnect(camera)
+                markConnected(camera)
                 try {
                     report("相机已连接，正在等待手机 GPS 定位。")
                     sendFixes(session)
@@ -208,6 +210,13 @@ class NikonGpsService : Service() {
         }
     }
 
+    private fun markConnected(camera: NikonCamera) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString("camera", cleanCameraName(camera.name))
+            .putInt("device", camera.device).putInt("nonce", camera.nonce)
+            .putString("serial", camera.serial).putBoolean("connected", true).apply()
+    }
+
     private fun report(message: String) {
         _status.value = NikonGpsStatus(message, active = true)
     }
@@ -246,10 +255,15 @@ class NikonGpsService : Service() {
 
         internal fun savedCamera(context: Context): NikonCamera? {
             val saved = context.getSharedPreferences(PREFS, MODE_PRIVATE)
-            val name = saved.getString("camera", null) ?: return null
+            val name = cleanCameraName(saved.getString("camera", null))
+            if (name.isBlank()) return null
             val serial = saved.getString("serial", null) ?: return null
             return NikonCamera(name, saved.getInt("device", 0), saved.getInt("nonce", 0), serial)
         }
+
+        /** True once a camera has actually connected; records from older builds default to true. */
+        internal fun lastConnected(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("connected", true)
 
         internal fun command(context: Context, action: String, address: String? = null) {
             val intent = Intent(context, NikonGpsService::class.java).setAction(action).putExtra(ADDRESS, address)

@@ -1,6 +1,10 @@
 package com.zerok.lighthub.ble
 
 import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import com.zerok.lighthub.core.driver.LightDriver
 import com.zerok.lighthub.core.model.Brand
 import com.zerok.lighthub.core.model.Capability
@@ -14,6 +18,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import android.net.Uri
+import com.zerok.lighthub.ui.theme.AppearanceMode
+import com.zerok.lighthub.ui.theme.GlassStyle
 import com.zerok.lighthub.ui.theme.Wallpaper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -29,6 +35,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.UUID
@@ -157,9 +164,14 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
         }
         saverJob = scope.launch {
             try {
-                val jpeg = if (uri == null) ByteArray(0) else withContext(Dispatchers.Default) {
+                val jpeg = if (uri == null) {
+                    withContext(Dispatchers.IO) { saverFile().delete() }
+                    ByteArray(0)
+                } else withContext(Dispatchers.Default) {
                     val photo = Wallpaper.decode(appContext, uri, longSide = 1200)
-                    Wallpaper.cropJpeg(photo, CONSOLE_WIDTH, CONSOLE_HEIGHT, SCREENSAVER_MAX)
+                    val cropped = Wallpaper.cropJpeg(photo, CONSOLE_WIDTH, CONSOLE_HEIGHT, SCREENSAVER_MAX)
+                    saverFile().writeBytes(cropped)
+                    veiled(cropped)
                 }
                 _screensaver.value = if (uri == null) "正在恢复文字屏保…" else "正在发送 0%"
                 val result = sendScreensaverChunks(send, acks, jpeg) { percent -> _screensaver.value = "正在发送 $percent%" }
@@ -175,6 +187,60 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
                 _screensaver.value = "无法读取这张图片"
             }
         }
+    }
+
+    /** Re-sends the stored screensaver with the current glass tint; called when the slider is released. */
+    fun refreshScreensaver() {
+        if (saverJob?.isActive == true) return
+        val send = send ?: return
+        saverJob = scope.launch {
+            try {
+                val source = withContext(Dispatchers.IO) { saverFile().takeIf { it.exists() }?.readBytes() }
+                    ?: return@launch
+                val jpeg = withContext(Dispatchers.Default) { veiled(source) }
+                _screensaver.value = "正在按新的玻璃效果更新屏保…"
+                val result = sendScreensaverChunks(send, acks, jpeg) { percent -> _screensaver.value = "正在发送 $percent%" }
+                _screensaver.value = when (result) {
+                    0 -> "屏保已更新"
+                    null -> "灯控台没有响应，请确认固件已支持屏保图片"
+                    3 -> "灯控台无法显示这张图片"
+                    else -> "灯控台保存失败，请重试"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _screensaver.value = "无法更新屏保"
+            }
+        }
+    }
+
+    private fun saverFile() = File(appContext.filesDir, "console-saver.jpg")
+
+    /** Applies the app's glass tint to the photo so the console screensaver follows the same setting. */
+    private fun veiled(jpeg: ByteArray): ByteArray {
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: error("unreadable screensaver")
+        val veiled = bitmap.copy(Bitmap.Config.ARGB_8888, true)
+        val alpha = (0.10f + 0.30f * GlassStyle.tint).coerceIn(0f, 1f)
+        val veil = if (darkMode()) {
+            android.graphics.Color.argb((alpha * 255).toInt(), 0, 0, 0)
+        } else {
+            android.graphics.Color.argb((alpha * 255).toInt(), 255, 255, 255)
+        }
+        Canvas(veiled).drawColor(veil)
+        for (quality in intArrayOf(88, 78, 68, 58, 48)) {
+            val bytes = ByteArrayOutputStream().also { veiled.compress(Bitmap.CompressFormat.JPEG, quality, it) }.toByteArray()
+            if (bytes.size <= SCREENSAVER_MAX) return bytes
+        }
+        error("screensaver too large")
+    }
+
+    private fun darkMode(): Boolean {
+        val mode = AppearanceMode.fromPreference(
+            appContext.getSharedPreferences("appearance", Context.MODE_PRIVATE).getString("mode", null),
+        )
+        val systemDark = (appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        return mode.isDark(systemDark)
     }
 
     private suspend fun apply(driver: LightDriver, data: ByteArray, connectedForRelay: MutableSet<LightDriver>): Int {

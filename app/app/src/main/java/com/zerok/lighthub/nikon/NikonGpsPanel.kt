@@ -60,7 +60,7 @@ internal fun NikonGpsPanel(onClose: () -> Unit) {
         }
     }
 
-    val saved = NikonGpsService.savedCamera(context)
+    val saved = NikonGpsService.savedCamera(context)?.takeIf { NikonGpsService.lastConnected(context) }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("尼康相机定位") },
@@ -78,7 +78,7 @@ internal fun NikonGpsPanel(onClose: () -> Unit) {
                 }
                 if (saved != null && !status.active) {
                     TextButton(onClick = { start(NikonGpsService.CONNECT) }) {
-                        Text("连接 ${saved.name} 并同步")
+                        Text("连接 ${saved.name}（上次使用）并同步")
                     }
                 }
             }
