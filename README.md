@@ -24,7 +24,7 @@ App 后面会继续适配更多常亮灯品牌和型号，也会推出其他端�
 
 ## 从源码构建
 
-用 Android Studio 打开 [`app/`](app/)，使用内置 JBR 和 Android SDK 36 同步项目。Gradle 任务 `:app:assembleDebug` 生成调试 APK，产物在 `app/app/build/outputs/apk/debug/`。单元测试用 `:app:testDebugUnitTest`。
+用 Android Studio 打开 [`app/`](app/)，使用内置 JBR 和 Android SDK 36 同步项目。Gradle 任务 `:app:assembleDebug` 生成调试 APK；已开启 ABI 拆包，产物在 `app/app/build/outputs/apk/debug/` 下的 `app-arm64-v8a-debug.apk`（真机安装用）、`app-armeabi-v7a-debug.apk` 与 `app-universal-debug.apk`。单元测试用 `:app:testDebugUnitTest`。
 
 想接入新灯具，可以先看[灯光协议笔记](docs/lighting-protocol-spec.md)。
 

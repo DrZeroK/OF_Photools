@@ -6,6 +6,7 @@ import com.composables.icons.lucide.Images
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.X
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -27,7 +28,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
@@ -57,8 +57,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.Image
+import com.zerok.lighthub.core.model.SPOT_ICON_PRESETS
 import com.zerok.lighthub.core.model.SPOT_TIME_PRESETS
 import com.zerok.lighthub.core.model.Spot
+import com.zerok.lighthub.core.model.SpotRules
 import com.zerok.lighthub.core.model.SpotKind
 import com.zerok.lighthub.data.Scene
 import com.zerok.lighthub.data.places.PlaceRepository
@@ -68,6 +70,7 @@ import com.zerok.lighthub.ui.theme.ChoiceChip
 import com.zerok.lighthub.ui.theme.Fill1
 import com.zerok.lighthub.ui.theme.Fill2
 import com.zerok.lighthub.ui.theme.IosTextField
+import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.NavIconButton
 import com.zerok.lighthub.ui.theme.SecondaryLabel
 import com.zerok.lighthub.ui.theme.pressable
@@ -93,7 +96,8 @@ fun SpotEditorScreen(
     scenes: List<Scene>,
     isNew: Boolean,
     onBack: () -> Unit,
-    onSave: (Spot) -> Unit,
+    /** 返回 false = 没存上（点位到上限），留在本页。 */
+    onSave: (Spot) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
     var draft by remember(spot.id) { mutableStateOf(spot) }
@@ -102,21 +106,38 @@ fun SpotEditorScreen(
     var sceneOpen by remember { mutableStateOf(false) }
     var importing by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
+    // 参考图按事务处理：本次导入的文件先记下，删图只改列表；保存成功才真删，取消只清本次导入的。
+    val addedPhotos = remember(spot.id) { mutableListOf<String>() }
+
+    fun deletePhotos(names: List<String>) = names.forEach { places.deletePhoto(spot.id, it) }
 
     fun cancel() {
+        if (importing) return // 正在写文件，等导入完再退，避免目录删了又被写回
         if (isNew) runCatching { places.photosDir(spot.id).deleteRecursively() }
+        else deletePhotos(SpotRules.orphanPhotos(spot.photos, addedPhotos, kept = spot.photos))
         onBack()
     }
+    BackHandler(onBack = ::cancel)
 
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickMultipleVisualMedia(MAX_PHOTOS),
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        // 只导入还放得下的张数，超出的不写盘
+        val room = MAX_PHOTOS - draft.photos.size
+        saveError = if (uris.size > room) "参考图最多 $MAX_PHOTOS 张，多选的 ${uris.size - room} 张没有导入" else null
         importing = true
         scope.launch {
-            val added = uris.mapNotNull { uri: Uri -> places.importPhoto(spot.id, uri) }
-            draft = draft.copy(photos = (draft.photos + added).take(MAX_PHOTOS))
-            importing = false
+            try {
+                uris.take(room).forEach { uri: Uri ->
+                    places.importPhoto(spot.id, uri)?.let { file ->
+                        addedPhotos += file
+                        draft = draft.copy(photos = draft.photos + file)
+                    }
+                }
+            } finally {
+                importing = false
+            }
         }
     }
 
@@ -137,12 +158,15 @@ fun SpotEditorScreen(
                                 saveError = "至少填个名字，或加一张参考图"
                                 return@TextButton
                             }
-                            onSave(
-                                draft.copy(
-                                    name = name.trim().ifBlank { "未命名点位" },
-                                    tags = Spot.parseTags(tagsText),
-                                ),
+                            val final = draft.copy(
+                                name = name.trim().ifBlank { "未命名点位" },
+                                tags = Spot.parseTags(tagsText),
                             )
+                            if (onSave(final)) {
+                                deletePhotos(SpotRules.orphanPhotos(spot.photos, addedPhotos, kept = final.photos))
+                            } else {
+                                saveError = "点位已达 2000 个上限，没有保存。先删掉一些旧点位再试。"
+                            }
                         },
                     ) {
                         Text("保存", color = Accent, style = MaterialTheme.typography.titleMedium)
@@ -177,6 +201,35 @@ fun SpotEditorScreen(
                         )
                     }
                 }
+            }
+
+            Section("地图图标") {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ChoiceChip(
+                        selected = draft.icon == null,
+                        onClick = { draft = draft.copy(icon = null) },
+                        label = "默认",
+                    )
+                    SPOT_ICON_PRESETS.forEach { emoji ->
+                        ChoiceChip(
+                            selected = draft.icon == emoji,
+                            onClick = { draft = draft.copy(icon = emoji) },
+                            label = emoji,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                IosTextField(
+                    value = draft.icon.orEmpty(),
+                    onValueChange = { raw -> draft = draft.copy(icon = raw.take(8).takeIf { it.isNotBlank() }) },
+                    label = { Text("或自己输入一个表情符号") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    "缩到城市级只看小圆点，放大到街道级才显示图标和名称。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondaryLabel,
+                )
             }
 
             Section("最佳时段") {
@@ -253,7 +306,7 @@ fun SpotEditorScreen(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(LovelyTokens.FieldShape)
                             .background(Fill1)
                             .pressable { sceneOpen = true }
                             .padding(horizontal = 14.dp, vertical = 13.dp),
@@ -273,7 +326,7 @@ fun SpotEditorScreen(
                         expanded = sceneOpen,
                         onDismissRequest = { sceneOpen = false },
                         containerColor = Fill2,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = LovelyTokens.EditorCardShape,
                     ) {
                         DropdownMenuItem(
                             text = { Text("不关联") },
@@ -312,7 +365,7 @@ fun SpotEditorScreen(
                                 name = photo,
                                 modifier = Modifier
                                     .fillMaxSize()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(LovelyTokens.FieldShape)
                                     .background(Fill1),
                             )
                             Box(
@@ -323,7 +376,7 @@ fun SpotEditorScreen(
                                     .clip(CircleShape)
                                     .background(Color.Black.copy(alpha = 0.6f))
                                     .pressable {
-                                        places.deletePhoto(spot.id, photo)
+                                        // 文件留到保存时再删，取消编辑能原样恢复
                                         draft = draft.copy(photos = draft.photos - photo)
                                     },
                                 contentAlignment = Alignment.Center,
@@ -336,7 +389,7 @@ fun SpotEditorScreen(
                         Box(
                             Modifier
                                 .size(88.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(LovelyTokens.FieldShape)
                                 .background(Fill1)
                                 .pressable(enabled = !importing) {
                                     photoPicker.launch(
@@ -387,7 +440,7 @@ fun SpotEditorScreen(
                 if (draft.accuracyMeters > 20f) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "这次定位精度偏低，建议保存后回到地图用准星再对一次。",
+                        "这次定位精度偏低，建议保存后在地图点位卡里点「重新对位」，用准星再对一次。",
                         style = MaterialTheme.typography.bodySmall,
                         color = Accent,
                     )

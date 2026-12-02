@@ -1,5 +1,6 @@
 package com.zerok.lighthub.ui.places
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
@@ -38,9 +40,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.zerok.lighthub.core.model.PoiLogic
 import com.zerok.lighthub.core.model.Spot
 import com.zerok.lighthub.map.MapEngine
 import com.zerok.lighthub.map.MapSearchResult
+import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.SurfaceCard
 import kotlinx.coroutines.CancellationException
 
@@ -51,6 +55,8 @@ internal fun PlaceSearchDialog(
     onDismiss: () -> Unit,
     onSpot: (Spot) -> Unit,
     onPlace: (MapSearchResult) -> Unit,
+    /** 返回 false = 点位到上限没存上。 */
+    onSave: (MapSearchResult) -> Boolean,
 ) {
     val focus = LocalFocusManager.current
     val fieldFocus = remember { FocusRequester() }
@@ -65,19 +71,24 @@ internal fun PlaceSearchDialog(
             .sortedByDescending { it.name.equals(keyword, ignoreCase = true) }
     }
 
-    fun search() {
-        if (!engine.available || keyword.isEmpty() || loading) return
+    /** [term] 为空串表示「附近可拍」周边检索。 */
+    fun search(term: String = keyword) {
+        if (!engine.available || loading) return
         focus.clearFocus()
-        submitted = keyword
+        submitted = term
         loading = true
     }
 
     LaunchedEffect(submitted) {
         val searchTerm = submitted ?: return@LaunchedEffect
         try {
-            status = "正在搜索地图…"
-            places = engine.search(searchTerm)
-            status = if (places.isEmpty()) "没有找到地图地点" else null
+            status = if (searchTerm.isEmpty()) "正在找附近可拍的地方…" else "正在搜索地图…"
+            places = if (searchTerm.isEmpty()) engine.searchNearby() else engine.search(searchTerm)
+            status = when {
+                places.isNotEmpty() -> null
+                searchTerm.isEmpty() -> "地图中心 3 km 内没有风景名胜类地点"
+                else -> "没有找到地图地点"
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -93,8 +104,14 @@ internal fun PlaceSearchDialog(
     ) {
         LaunchedEffect(Unit) { fieldFocus.requestFocus() }
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-            Box(Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
+            // lovelymaid Modal: 0.1 alpha scrim + 20dp 面板，纯色遮罩不叠 blur。
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = LovelyTokens.ScrimAlpha))
+                    .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
+            )
             SurfaceCard(
+                shape = LovelyTokens.PanelShape,
                 modifier = Modifier.imePadding().navigationBarsPadding().padding(12.dp)
                     .widthIn(max = 520.dp).fillMaxWidth(),
                 contentPadding = PaddingValues(14.dp),
@@ -120,6 +137,16 @@ internal fun PlaceSearchDialog(
                                     }
                                 },
                                 onClick = { onPlace(place) },
+                                trailingIcon = {
+                                    val existing = PoiLogic.duplicateOf(spots, place)
+                                    if (existing != null) {
+                                        TextButton(onClick = { onSpot(existing) }) { Text("已标注") }
+                                    } else {
+                                        TextButton(onClick = {
+                                            if (!onSave(place)) status = "点位已达 2000 个上限，没有保存"
+                                        }) { Text("存为点位") }
+                                    }
+                                },
                             )
                         }
                     }
@@ -143,13 +170,16 @@ internal fun PlaceSearchDialog(
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = {
                         val match = saved.firstOrNull()
-                        if (match != null) onSpot(match) else search()
+                        if (match != null) onSpot(match) else if (keyword.isNotEmpty()) search()
                     }),
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     TextButton(onClick = onDismiss) { Text("关闭") }
                     if (engine.available) {
-                        TextButton(onClick = ::search, enabled = keyword.isNotEmpty() && !loading) {
+                        if (keyword.isEmpty()) {
+                            TextButton(onClick = { search("") }, enabled = !loading) { Text("附近可拍") }
+                        }
+                        TextButton(onClick = { search() }, enabled = keyword.isNotEmpty() && !loading) {
                             Text(if (saved.isEmpty()) "搜索地图" else "继续搜地图")
                         }
                     }
