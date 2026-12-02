@@ -5,6 +5,7 @@
 #include "esp_partition.h"
 #include "esp_rom_crc.h"
 #include "jpeg_decoder.h"
+#include "misc/cache/lv_cache.h"
 
 #define SAVER_MAX (160 * 1024)  // Same limit as SCREENSAVER_MAX in the Android ConsoleRelay.
 #define SIDE_MAX 480
