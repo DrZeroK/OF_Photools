@@ -5,7 +5,7 @@ data class GeoPoint(val lat: Double, val lng: Double)
 
 data class MapSearchResult(val name: String, val address: String, val point: GeoPoint)
 
-enum class LocationFollow { FREE, NORTH_UP, HEADING_UP }
+enum class LocationFollow { FREE, NORTH_UP }
 
 /** 标记的语义类型，决定图标颜色与形状。 */
 enum class MarkerKind {

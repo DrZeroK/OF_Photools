@@ -6,6 +6,7 @@ import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Layers
 import com.composables.icons.lucide.List
+import com.composables.icons.lucide.LocateFixed
 import com.composables.icons.lucide.Map
 import com.composables.icons.lucide.MapPin
 import com.composables.icons.lucide.Navigation
@@ -22,6 +23,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -69,6 +71,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.FloatState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -87,6 +90,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -151,12 +155,14 @@ private enum class PlaceMode(val label: String) { SPOT("外景"), STUDIO("影棚
 private val MapPanel: Color @Composable get() = MaterialTheme.colorScheme.surface.copy(alpha = LovelyTokens.PanelAlpha)
 private val MapMuted: Color @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
 private const val SEARCH_MARKER_ID = "search-result"
+private const val LOCATE_COOLDOWN_MS = 3_000L
 
 @Composable
 fun PlacesScreen(
     places: PlaceRepository,
     scenes: List<Scene>,
     active: Boolean,
+    prewarm: Boolean,
     onNewSpot: (Spot) -> Unit,
     onEditSpot: (Spot) -> Unit,
     onApplyScene: (Scene) -> Unit,
@@ -165,7 +171,10 @@ fun PlacesScreen(
     val spots by places.spots.collectAsState()
     val collections by places.collections.collectAsState()
     val dark = LocalDarkAppearance.current
-    val mapEngine = remember(context) { MapEngines.create(context, dark) }
+    val mapEngine = remember(context) {
+        PlaceMapSession.restore(context)
+        MapEngines.create(context, dark)
+    }
 
     var mode by remember { mutableStateOf(PlaceMode.SPOT) }
     var listOpen by remember { mutableStateOf(!mapEngine.available) }
@@ -180,10 +189,15 @@ fun PlacesScreen(
     // 逆地理编码期间挡住重复点「就这里」/ 长按
     var resolving by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    var myLocation by remember { mutableStateOf(PlaceMapSession.recentFix()) }
+    var lastLocation by remember { mutableStateOf(PlaceMapSession.fix) }
     var locating by remember { mutableStateOf(false) }
     var follow by remember { mutableStateOf(LocationFollow.FREE) }
     var autoCenter by remember { mutableStateOf(PlaceMapSession.camera == null) }
+    // 定位点击按“当前视野”反向切换：小范围→13 大范围，大范围→16 小范围。
+    var pendingLocationFocus by remember { mutableStateOf(false) }
+    // 每次点击都换一个 requestId，避免连续点击时 LaunchedEffect 不重启、复用旧请求。
+    var locationRequestId by remember { mutableStateOf(0) }
+    var lastLocateRequestAt by remember { mutableStateOf(0L) }
     val mapBearing = remember { mutableFloatStateOf(0f) }
     // 准星坐标节流：拖动时相机每帧都在回调，逐帧写状态会让整个地点页跟着重组。
     val pinTick = remember { PinTick() }
@@ -198,10 +212,11 @@ fun PlacesScreen(
     var studioKind by remember { mutableStateOf<StudioKind?>(null) }
     var studioId by remember { mutableStateOf<String?>(null) }
     var studioDetail by remember { mutableStateOf(false) }
+    var studioListOpen by remember { mutableStateOf(false) }
     val visibleStudios = remember(studioKind) { places.studios.filter { studioKind == null || it.kind == studioKind } }
     val studio = visibleStudios.firstOrNull { it.id == studioId }
     val studioMode = mode == PlaceMode.STUDIO
-    val showMap = active && !collectionsOpen && !(studioMode && studioDetail) && (studioMode || !listOpen)
+    val showMap = active && !collectionsOpen && !(studioMode && (studioDetail || studioListOpen)) && (studioMode || !listOpen)
     LaunchedEffect(selectedId) { cardExpanded = false }
     LaunchedEffect(mapEngine, dark, showMap) {
         if (showMap) mapEngine.setDarkAppearance(dark)
@@ -213,6 +228,7 @@ fun PlacesScreen(
     ).any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
 
     var locationAllowed by remember { mutableStateOf(hasLocationPermission()) }
+    val myLocation = lastLocation.takeIf { locationAllowed }
 
     fun setFollow(mode: LocationFollow) {
         follow = mode
@@ -235,6 +251,11 @@ fun PlacesScreen(
     ) { result ->
         locationAllowed = result.values.any { it }
         locating = locationAllowed
+        pendingLocationFocus = locationAllowed
+        if (locationAllowed) {
+            lastLocateRequestAt = SystemClock.elapsedRealtime()
+            locationRequestId++
+        }
         locationError = if (locationAllowed) null else "未开启定位权限"
     }
 
@@ -242,13 +263,28 @@ fun PlacesScreen(
         locationAllowed = hasLocationPermission()
         if (locationAllowed) {
             locationError = null
-            if (follow == LocationFollow.NORTH_UP) {
-                setFollow(LocationFollow.HEADING_UP)
-            } else {
-                // 定位只在这里手动触发：先跳到上次位置，同时重新定位一次。
-                PlaceMapSession.recentFix()?.let(::centerNorth)
-                locating = true
+            val now = SystemClock.elapsedRealtime()
+            val lastFix = PlaceMapSession.fix
+            // 请求在途：有缓存点就只切视野，没有就等本次结果，不重复发起。
+            if (locating) {
+                if (lastFix != null) {
+                    setFollow(LocationFollow.FREE)
+                    mapEngine.focusLocation(lastFix)
+                }
+                return
             }
+            // 冷却期内：只在地图上切 13/16 范围，不重新定位。
+            if (now - lastLocateRequestAt < LOCATE_COOLDOWN_MS) {
+                if (lastFix != null) {
+                    setFollow(LocationFollow.FREE)
+                    mapEngine.focusLocation(lastFix)
+                }
+                return
+            }
+            lastLocateRequestAt = now
+            pendingLocationFocus = true
+            locating = true
+            locationRequestId++
         } else {
             permissionLauncher.launch(
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
@@ -259,16 +295,21 @@ fun PlacesScreen(
     LaunchedEffect(showMap) {
         if (!showMap) {
             locating = false
+            pendingLocationFocus = false
         } else {
             locationAllowed = hasLocationPermission()
         }
     }
 
-    LaunchedEffect(locating) {
-        if (locating) {
-            mapEngine.requestLocation()
-            delay(12_000)
+    LaunchedEffect(locationRequestId) {
+        if (locationRequestId == 0) return@LaunchedEffect
+        val id = locationRequestId
+        mapEngine.requestLocation()
+        delay(12_000)
+        if (locationRequestId == id && locating) {
             locating = false
+            pendingLocationFocus = false
+            lastLocateRequestAt = 0L
             locationError = "无法获取位置，请重试"
         }
     }
@@ -328,11 +369,15 @@ fun PlacesScreen(
         mapEngine.moveCamera(GeoPoint(spot.lat, spot.lng), mapEngine.zoom().coerceAtLeast(17f))
     }
 
-    BackHandler(active && (collectionsOpen || mode == PlaceMode.STUDIO || pinning ||
+    BackHandler(active && (collectionsOpen || mode == PlaceMode.STUDIO || pinning || studioListOpen ||
         (listOpen && mapEngine.available) || selected != null || searchResult != null)) {
         when {
             collectionsOpen -> collectionsOpen = false
-            mode == PlaceMode.STUDIO -> if (studioId != null) studioId = null else mode = PlaceMode.SPOT
+            mode == PlaceMode.STUDIO -> when {
+                studioListOpen -> studioListOpen = false
+                studioId != null -> studioId = null
+                else -> mode = PlaceMode.SPOT
+            }
             pinning -> pinning = false
             listOpen -> listOpen = false
             else -> {
@@ -352,9 +397,9 @@ fun PlacesScreen(
             studios = if (studioMode) visibleStudios else emptyList(),
             selectedId = if (studioMode) studio?.id else selected?.id,
             searchResult = searchResult.takeUnless { studioMode },
-            locationEnabled = showMap && locationAllowed,
+            locationEnabled = locationAllowed,
             interactive = showMap,
-            pageVisible = active,
+            prewarm = prewarm,
             pinning = showMap && pinning,
             onMarkerClick = { id ->
                 if (studioMode) {
@@ -366,10 +411,19 @@ fun PlacesScreen(
             onLongPress = { point -> if (showMap && !pinning && !studioMode) newSpot(point) },
             onLocation = { fix ->
                 val point = fix.point?.takeUnless { it.lat == 0.0 && it.lng == 0.0 }
-                if (showMap && point != null) {
+                if (point != null) {
                     PlaceMapSession.saveFix(point, fix.accuracyMeters, fix.address)
-                    if (myLocation?.let { GeoUtils.distanceMeters(it, point) < 5.0 } != true) myLocation = point
-                    if ((locating || autoCenter) && !pinning && selectedId == null && searchResult == null) {
+                    if (lastLocation?.let { GeoUtils.distanceMeters(it, point) < 5.0 } != true) lastLocation = point
+                    if (pendingLocationFocus) {
+                        pendingLocationFocus = false
+                        // 冷却从拿到结果算起，避免定位耗时较长时结果一到就能再次请求。
+                        lastLocateRequestAt = SystemClock.elapsedRealtime()
+                        if (showMap && !pinning) {
+                            // 先退出 FOLLOW，避免定位图层在动画开始时把相机拉回并取消缩放。
+                            setFollow(LocationFollow.FREE)
+                            mapEngine.focusLocation(point)
+                        }
+                    } else if (showMap && (locating || autoCenter) && !pinning && selectedId == null && searchResult == null) {
                         centerNorth(point)
                     }
                     autoCenter = false
@@ -380,13 +434,12 @@ fun PlacesScreen(
             onGesture = {
                 autoCenter = false
                 locating = false
+                pendingLocationFocus = false
                 setFollow(LocationFollow.FREE)
             },
             onCenterMoving = { center -> if (pinning && pinTick.accept()) pinnedPoint = center },
-            onCenterChanged = { center, zoom ->
+            onCenterChanged = { center, _ ->
                 if (pinning) pinnedPoint = center
-                PlaceMapSession.camera = center
-                PlaceMapSession.zoom = zoom
             },
             onMapTap = {
                 if (showMap && !pinning) {
@@ -576,6 +629,7 @@ fun PlacesScreen(
                     selected = mode.ordinal,
                     onSelect = {
                         pinning = false
+                        studioListOpen = false
                         mode = PlaceMode.entries[it]
                     },
                 )
@@ -585,39 +639,50 @@ fun PlacesScreen(
 
         if (!collectionsOpen) {
             val buttons = buildList<@Composable () -> Unit> {
-                if (!studioMode && !pinning && mapEngine.available) add {
-                    MapRoundButton(
-                        if (listOpen) Lucide.Map else Lucide.List,
-                        if (listOpen) "返回地图" else "查看点位列表",
-                        plain = true,
-                    ) { listOpen = !listOpen }
+                if (!pinning && mapEngine.available) add {
+                    if (studioMode) {
+                        MapRoundButton(
+                            if (studioListOpen) Lucide.Map else Lucide.List,
+                            if (studioListOpen) "返回地图" else "查看影棚列表",
+                            plain = true,
+                        ) { studioListOpen = !studioListOpen }
+                    } else {
+                        MapRoundButton(
+                            if (listOpen) Lucide.Map else Lucide.List,
+                            if (listOpen) "返回地图" else "查看点位列表",
+                            plain = true,
+                        ) { listOpen = !listOpen }
+                    }
                 }
-                if (!studioMode && !pinning) add {
-                    PlaceFilter(
-                        query = query,
-                        onSelect = {
-                            query = it
-                            selectedId = null
-                        },
-                    )
+                if (!pinning) add {
+                    if (studioMode) {
+                        MapRoundButton(Lucide.SlidersHorizontal, "筛选影棚", plain = true) {
+                            studioId = null
+                            studioListOpen = false
+                        }
+                    } else {
+                        PlaceFilter(
+                            query = query,
+                            onSelect = {
+                                query = it
+                                selectedId = null
+                            },
+                        )
+                    }
                 }
-                if (!studioMode && !pinning) add {
+                if (!pinning) add {
                     MapRoundButton(Lucide.Layers, "地点合集", plain = true) {
                         collectionsOpen = true
                         selectedId = null
                         searchResult = null
+                        studioId = null
+                        studioListOpen = false
                     }
                 }
                 if (showMap && !pinning) add {
                     MapRoundButton(
-                        if (follow == LocationFollow.HEADING_UP) Lucide.Navigation2 else Lucide.Navigation,
-                        when {
-                            locating -> "正在定位"
-                            follow == LocationFollow.NORTH_UP -> "按设备朝向旋转"
-                            follow == LocationFollow.HEADING_UP -> "恢复北朝上并定位"
-                            else -> "我的位置"
-                        },
-                        loading = locating,
+                        Lucide.LocateFixed,
+                        "我的位置",
                         tint = if (myLocation == null) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.interactiveBlue,
                         plain = true,
@@ -634,11 +699,6 @@ fun PlacesScreen(
                 horizontalAlignment = Alignment.End,
             ) {
                 if (buttons.isNotEmpty()) MapButtonStack(buttons = buttons)
-                if (showMap) MapCompass(mapBearing) {
-                    autoCenter = false
-                    setFollow(LocationFollow.FREE)
-                    mapEngine.resetNorth()
-                }
             }
         }
 
@@ -663,6 +723,17 @@ fun PlacesScreen(
                 onCollect = { cid, itemId -> places.collect(cid, itemId) },
                 onCollectAll = { cid -> places.collectAll(cid) },
                 onUncollect = { cid, itemId -> places.uncollect(cid, itemId) },
+            )
+        }
+
+        if (studioMode && studioListOpen) {
+            StudioListOverlay(
+                studios = visibleStudios,
+                onOpen = {
+                    studioId = it.id
+                    studioListOpen = false
+                },
+                onClose = { studioListOpen = false },
             )
         }
 
@@ -721,10 +792,15 @@ private fun PlaceSearchBar(modifier: Modifier = Modifier, onSearch: () -> Unit) 
 
 @Composable
 private fun MapCompass(bearingState: FloatState, onNorth: () -> Unit) {
-    val bearing = bearingState.floatValue
-    val fromNorth = (bearing + 180f).mod(360f) - 180f
-    if (abs(fromNorth) < 2f) return
-    val label = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")[(bearing / 45f).roundToInt().mod(8)]
+    val label by remember(bearingState) {
+        val directions = listOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+        derivedStateOf {
+            val bearing = bearingState.floatValue
+            val fromNorth = (bearing + 180f).mod(360f) - 180f
+            if (abs(fromNorth) < 2f) null else directions[(bearing / 45f).roundToInt().mod(8)]
+        }
+    }
+    val direction = label ?: return
     val ticks = MaterialTheme.colorScheme.outline
     Box(
         Modifier.size(48.dp)
@@ -733,10 +809,10 @@ private fun MapCompass(bearingState: FloatState, onNorth: () -> Unit) {
             .semantics { contentDescription = "指南针，点按恢复北朝上" },
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.fillMaxSize()) {
+        Canvas(Modifier.fillMaxSize().graphicsLayer { rotationZ = -bearingState.floatValue }) {
             val r = size.minDimension / 2f
             repeat(12) { tick ->
-                rotate(tick * 30f - bearing) {
+                rotate(tick * 30f) {
                     if (tick == 0) {
                         val y = center.y - r * 0.83f
                         val north = Path().apply {
@@ -753,7 +829,7 @@ private fun MapCompass(bearingState: FloatState, onNorth: () -> Unit) {
                 }
             }
         }
-        Text(label, style = MaterialTheme.typography.labelMedium)
+        Text(direction, style = MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -811,7 +887,7 @@ private fun SpotMap(
     searchResult: MapSearchResult?,
     locationEnabled: Boolean,
     interactive: Boolean,
-    pageVisible: Boolean,
+    prewarm: Boolean,
     pinning: Boolean,
     onMarkerClick: (String) -> Unit,
     onLongPress: (GeoPoint) -> Unit,
@@ -880,10 +956,11 @@ private fun SpotMap(
         }
     }
 
-    // 海外或弱网时 onMapLoaded 可能很晚甚至不来，3 秒后先把已有底图露出来，别一直隐藏。
-    LaunchedEffect(engine) {
-        delay(3_000)
-        loaded = true
+    LaunchedEffect(interactive, loaded) {
+        if (interactive && !loaded) {
+            delay(3_000)
+            loaded = true
+        }
     }
 
     LaunchedEffect(markers) {
@@ -894,9 +971,8 @@ private fun SpotMap(
         engine.setMyLocationEnabled(locationEnabled)
     }
 
-    // 页面不在前台时降帧到 1fps（AMapEngine.syncRender），别让 MapView 在后台空转 30fps。
-    LaunchedEffect(pageVisible) {
-        engine.setVisible(pageVisible)
+    LaunchedEffect(interactive) {
+        engine.setVisible(interactive)
     }
 
     LaunchedEffect(pinning) {
@@ -911,7 +987,8 @@ private fun SpotMap(
         ),
         factory = { ctx ->
             android.widget.FrameLayout(ctx).also {
-                engine.attach(it)
+                engine.setVisible(interactive)
+                engine.attach(it, prewarm)
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) engine.resume()
             }
         },
@@ -921,10 +998,6 @@ private fun SpotMap(
                 else android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         },
     )
-
-    // SurfaceView 的内容走独立 Surface 合成，父容器 View.alpha 挡不住它；
-    // 未加载期用一层不透明的 Compose 遮罩盖住空底图，onMapLoaded（或 3 秒兜底）后移除。
-    if (!loaded) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface))
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (interactive && !loaded) HintPill("正在加载地图…")

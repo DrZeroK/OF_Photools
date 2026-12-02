@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -30,6 +33,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,7 +44,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronLeft
+import com.composables.icons.lucide.ChevronUp
 import com.composables.icons.lucide.Copy
 import com.composables.icons.lucide.ExternalLink
 import com.composables.icons.lucide.Lucide
@@ -84,6 +93,69 @@ internal fun StudioBrowsePanel(total: Int, shown: Int, kind: StudioKind?, onKind
 }
 
 @Composable
+internal fun StudioListOverlay(
+    studios: List<Studio>,
+    onOpen: (Studio) -> Unit,
+    onClose: () -> Unit,
+) {
+    BackHandler(onBack = onClose)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } },
+    ) {
+        Column(Modifier.widthIn(max = 640.dp).fillMaxSize().align(Alignment.TopCenter)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("影棚", style = MaterialTheme.typography.titleLarge)
+                    Text("${studios.size} 家 · 公开目录", style = MaterialTheme.typography.bodySmall, color = SecondaryLabel)
+                }
+                IconButtonSmall(Lucide.X, SecondaryLabel, "关闭影棚列表", onClose)
+            }
+            if (studios.isEmpty()) {
+                Text(
+                    "目录还没有收录影棚。",
+                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondaryLabel,
+                )
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize().navigationBarsPadding(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    items(studios, key = { it.id }) { studio ->
+                        Column(
+                            Modifier.fillMaxWidth().mapPanel().pressable { onOpen(studio) }.padding(14.dp),
+                        ) {
+                            Text(
+                                studio.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                listOf(studio.kind.label, studio.address).filter { it.isNotBlank() }.joinToString(" · "),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SecondaryLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun StudioCard(
     studio: Studio,
     distanceMeters: Double?,
@@ -94,7 +166,9 @@ internal fun StudioCard(
     onClose: () -> Unit,
     onToggleStar: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().mapPanel().pressable(onClick = onDetail).padding(14.dp)) {
+    var expanded by remember(studio.id) { mutableStateOf(false) }
+    val stale = StudioDirectory.isStale(studio, today)
+    Column(Modifier.fillMaxWidth().mapPanel().padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -108,7 +182,7 @@ internal fun StudioCard(
                     listOfNotNull(
                         distanceMeters?.let(StudioDirectory::approxDistance),
                         studio.areaSqm?.let { "$it ㎡" },
-                        studio.ceilingM?.let { "层高 ${it} m" },
+                        studio.ceilingM?.let { "层高 ${it}m" },
                     ).joinToString(" · ").ifEmpty { studio.address },
                     style = MaterialTheme.typography.bodySmall,
                     color = SecondaryLabel,
@@ -118,7 +192,7 @@ internal fun StudioCard(
                 Text(
                     updatedLine(studio, today),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (StudioDirectory.isStale(studio, today)) MaterialTheme.colorScheme.error else SecondaryLabel,
+                    color = if (stale) MaterialTheme.colorScheme.error else SecondaryLabel,
                 )
             }
             IconButtonSmall(
@@ -127,8 +201,44 @@ internal fun StudioCard(
                 description = if (starred) "取消收藏" else "收藏",
                 onClick = onToggleStar,
             )
+            IconButtonSmall(
+                icon = if (expanded) Lucide.ChevronDown else Lucide.ChevronUp,
+                tint = SecondaryLabel,
+                description = if (expanded) "收起档案" else "展开档案",
+                onClick = { expanded = !expanded },
+            )
             IconButtonSmall(Lucide.X, SecondaryLabel, "关闭影棚卡片", onClose)
         }
+
+        if (expanded) {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                listOfNotNull(
+                    studio.areaSqm?.let { "$it ㎡" },
+                    studio.ceilingM?.let { "层高 $it m" },
+                    studio.cycWall.ifBlank { null },
+                    studio.power.ifBlank { null },
+                ).joinToString(" · ").ifBlank { "规格未提供" },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            if (studio.priceNote.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(studio.priceNote, style = MaterialTheme.typography.bodySmall, color = SecondaryLabel)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                listOf(studio.address, studio.floor).filter { it.isNotBlank() }.joinToString(" "),
+                style = MaterialTheme.typography.bodySmall,
+                color = SecondaryLabel,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (studio.entrance.isNotBlank()) {
+                Text(studio.entrance, style = MaterialTheme.typography.labelSmall, color = SecondaryLabel)
+            }
+        }
+
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             IosSecondaryButton(onClick = onDetail, modifier = Modifier.weight(1f)) { Text("详情") }

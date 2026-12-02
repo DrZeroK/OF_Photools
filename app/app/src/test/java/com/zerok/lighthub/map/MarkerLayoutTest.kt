@@ -19,7 +19,32 @@ class MarkerLayoutTest {
         assertEquals(1, groups.size)
         assertEquals(3, groups.single().count)
         assertTrue(groups.single().isCluster)
-        assertTrue(groups.single().id.startsWith("cluster:"))
+        assertEquals("cluster:a,b,c", groups.single().id)
+    }
+
+    @Test
+    fun clusterDiameterIsBounded() {
+        // 三个点等距 10px，半径 14px：p0-p1 可合，p0-p2 已超出直径，p2 必须独立。
+        val degPerPx = 360.0 / (256.0 * 262144.0)
+        fun onLine(i: Int) = MapMarker("p$i", GeoPoint(39.9, 116.4 + i * 10.0 * degPerPx), label = "P$i")
+        val groups = clusterMarkers(listOf(onLine(0), onLine(1), onLine(2)), 18f, CLUSTER_RADIUS_DP)
+        assertEquals(2, groups.size)
+        val cluster = groups.single { it.isCluster }
+        assertEquals("cluster:p0,p1", cluster.id)
+        assertEquals(listOf("p0", "p1"), cluster.members.map { it.id }.sorted())
+        assertTrue(groups.any { it.id == "p2" })
+    }
+
+    @Test
+    fun clusterFindsNeighboursAcrossGridCellBoundary() {
+        // 两点相距 0.2px，但恰好落在 x=14 的网格边界两侧，3x3 邻域必须能把它们合起来。
+        val scale = 256.0 * 262144.0
+        fun lngAt(worldX: Double) = worldX / scale * 360.0 - 180.0
+        val left = MapMarker("g0", GeoPoint(0.0, lngAt(13.9)))
+        val right = MapMarker("g1", GeoPoint(0.0, lngAt(14.1)))
+        val groups = clusterMarkers(listOf(left, right), 18f, CLUSTER_RADIUS_DP)
+        assertEquals(1, groups.size)
+        assertEquals("cluster:g0,g1", groups.single().id)
     }
 
     @Test
@@ -58,7 +83,7 @@ class MarkerLayoutTest {
     fun clusterIsDeterministicAndKeepsInputOrderIndependence() {
         val x = clusterMarkers(listOf(a, b, c), 10f, CLUSTER_RADIUS_DP)
         val y = clusterMarkers(listOf(c, a, b), 10f, CLUSTER_RADIUS_DP)
-        // 组 id 取组内最小成员 id，与输入顺序无关。
+        // 组 id 由成员 id 排序拼接，与输入顺序无关。
         assertEquals(x.map { it.id }, y.map { it.id })
         assertEquals(x.map { it.count }, y.map { it.count })
     }
@@ -96,6 +121,21 @@ class MarkerLayoutTest {
             0f,
         )
         assertEquals(setOf("one", "two"), visible)
+    }
+
+    @Test
+    fun viewportKeepsPartialLabelsAndNearbyObstacles() {
+        val boxes = listOf(
+            box("partly visible", -30f, 0f, 10f, 20f),
+            box("obstacle in margin", 102f, 20f, 120f, 40f, 90),
+            box("far right", 130f, 20f, 140f, 40f),
+            box("far above", 20f, -80f, 40f, -30f),
+        )
+        assertEquals(
+            listOf("partly visible", "obstacle in margin"),
+            boxes.filter { it.intersectsViewport(100, 100, 16f) }.map { it.id },
+        )
+        assertTrue(boxes.last().intersectsViewport(0, 0, 16f))
     }
 
     @Test

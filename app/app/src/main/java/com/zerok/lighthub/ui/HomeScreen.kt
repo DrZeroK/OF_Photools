@@ -1,5 +1,7 @@
 package com.zerok.lighthub.ui
 
+import android.os.Build
+import android.text.format.Formatter
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.ArrowUpDown
 import com.composables.icons.lucide.Boxes
@@ -51,6 +53,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.navigationBars
 import com.zerok.lighthub.R
+import com.zerok.lighthub.BuildConfig
 import com.zerok.lighthub.ui.theme.AppearanceMode
 import com.zerok.lighthub.ui.theme.LocalDarkAppearance
 import com.zerok.lighthub.ui.theme.SegmentedControl
@@ -159,6 +162,7 @@ import com.zerok.lighthub.core.model.ProductOption
 import com.zerok.lighthub.core.model.Spot
 import com.zerok.lighthub.core.model.availableEffects
 import com.zerok.lighthub.core.model.currentLydModel
+import com.zerok.lighthub.map.MapCache
 import com.zerok.lighthub.map.PlaceMapSession
 import com.zerok.lighthub.data.DeviceAction
 import com.zerok.lighthub.data.DeviceGroup
@@ -190,11 +194,13 @@ import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.transparentTopBarColors
 import com.zerok.lighthub.ui.theme.pressable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TITLE_DEVICES = "设备"
 private val HomeGutter = 16.dp
@@ -214,6 +220,7 @@ private sealed interface Overlay {
     data class EditShortcut(val shortcut: Shortcut?, val sceneId: String?) : Overlay
     data object AddDevice : Overlay
     data object ManageDevices : Overlay
+    data object Settings : Overlay
 
     /** 新建 / 编辑拍摄点位（地点页长按地图或点 + 进入）。 */
     data class EditSpot(val draft: Spot, val isNew: Boolean) : Overlay
@@ -299,9 +306,21 @@ fun HomeScreen(
     // Bottom bar: 0 灯光控制, 1 地点推荐, 2 我的. Declared before the overlay return so it survives overlays.
     var section by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     var placesOpened by remember { mutableStateOf(false) }
+    var placesPrewarmed by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var overlay by remember { mutableStateOf<Overlay?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    val prewarmContext = LocalContext.current
+
+    LaunchedEffect(section, overlay, placesOpened) {
+        if (Build.VERSION.SDK_INT >= 34 && BuildConfig.AMAP_KEY.isNotBlank() &&
+            section == 0 && overlay == null && !placesOpened && !placesPrewarmed
+        ) {
+            delay(650)
+            PlaceMapSession.restore(prewarmContext)
+            placesPrewarmed = PlaceMapSession.camera != null
+        }
+    }
 
     LaunchedEffect(message) {
         if (message != null) {
@@ -390,6 +409,8 @@ fun HomeScreen(
                         message = "已删除 ${device.name}"
                     },
                 )
+
+                Overlay.Settings -> SettingsScreen(onBack = back)
 
                 Overlay.AddDevice -> BrandPickerScreen(
                     onBack = back,
@@ -590,13 +611,14 @@ fun HomeScreen(
         var barHeight by remember { mutableStateOf(0.dp) }
         val density = LocalDensity.current
         Box(Modifier.fillMaxSize()) {
-        if (placesOpened) {
+        if (placesOpened || placesPrewarmed) {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
                 Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
                     PlacesScreen(
                         places = places,
                         scenes = scenes,
                         active = section == 1,
+                        prewarm = placesPrewarmed && !placesOpened && section == 0,
                         onNewSpot = { draft -> overlay = Overlay.EditSpot(draft, isNew = true) },
                         onEditSpot = { spot -> overlay = Overlay.EditSpot(spot, isNew = false) },
                         onApplyScene = { scene ->
@@ -806,7 +828,18 @@ fun HomeScreen(
                                     onOpen = onOpen,
                                     applyActions = applyActions,
                                     onRename = { device -> renaming = device.name to { n -> onRenameDevice(device, n) } },
-                                    onDelete = { deleting = it },
+                                    onDelete = { device ->
+                                        // 场景里的「移除」只改该场景的动作列表，不动全局设备清单。
+                                        if (openScene == null) {
+                                            deleting = device
+                                        } else {
+                                            home.updateScene(
+                                                openScene.copy(actions = openScene.actions.filterNot { it.deviceId == device.id }),
+                                            )
+                                            message = "已从场景移除 ${device.name}"
+                                        }
+                                    },
+                                    deleteLabel = if (openScene == null) "删除" else "移除",
                                     onDeleteGroup = { group ->
                                         home.removeGroup(group.id)
                                         message = "已删除群组 ${group.name}"
@@ -861,6 +894,7 @@ fun HomeScreen(
                                     appearance = appearance,
                                     onAppearanceChange = onAppearanceChange,
                                     onManageDevices = { overlay = Overlay.ManageDevices },
+                                    onSettings = { overlay = Overlay.Settings },
                                 )
 
                                 else -> Unit
@@ -913,11 +947,7 @@ fun HomeScreen(
         deleting?.let { device ->
             DeleteDeviceDialog(
                 target = device,
-                drivers = drivers,
-                scope = scope,
-                busy = false,
                 onDismiss = { deleting = null },
-                onBusy = {},
                 onRemove = onRemoveDevice,
                 onResult = { message = it },
             )
@@ -1024,6 +1054,7 @@ private fun MineTab(
     appearance: AppearanceMode,
     onAppearanceChange: (AppearanceMode) -> Unit,
     onManageDevices: () -> Unit,
+    onSettings: () -> Unit,
 ) {
     val context = LocalContext.current
     val version = remember(context) {
@@ -1070,6 +1101,10 @@ private fun MineTab(
         }
         Spacer(Modifier.height(12.dp))
         SurfaceCard {
+            MineRow("设置", onSettings)
+        }
+        Spacer(Modifier.height(12.dp))
+        SurfaceCard {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1089,6 +1124,76 @@ private fun MineRow(title: String, onClick: () -> Unit) {
     ) {
         Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
         Icon(Lucide.ChevronRight, null, tint = SecondaryLabel)
+    }
+}
+
+@Composable
+private fun SettingsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var bytes by remember { mutableStateOf<Long?>(null) }
+    var confirming by remember { mutableStateOf(false) }
+    var clearing by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(context) {
+        bytes = withContext(Dispatchers.IO) { runCatching { MapCache.bytes(context) }.getOrNull() }
+        if (bytes == null) message = "无法读取地图缓存"
+    }
+
+    OverlayScaffold("设置", onBack = { if (!clearing) onBack() }) { modifier ->
+        Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+            SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("地图缓存", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                    bytes?.let { Text(Formatter.formatFileSize(context, it), color = SecondaryLabel) }
+                }
+                Text(
+                    "浏览过的底图会保存在本机，再次打开时可复用。缓存可用范围取决于高德地图。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondaryLabel,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+                TextButton(
+                    onClick = { confirming = true },
+                    enabled = !clearing && (bytes ?: 0L) > 0L,
+                    modifier = Modifier.align(Alignment.End),
+                ) {
+                    Text(if (clearing) "清除中…" else "清除缓存")
+                }
+            }
+            message?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = SecondaryLabel, modifier = Modifier.padding(12.dp))
+            }
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("清除地图缓存？") },
+            text = { Text("当前底图缓存会移入本机归档，仍占用存储空间。下次打开地图时，底图将重新加载。") },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    clearing = true
+                    message = null
+                    scope.launch {
+                        val (result, remaining) = withContext(Dispatchers.IO) {
+                            val result = runCatching { MapCache.clear(context) }
+                            result to runCatching { MapCache.bytes(context) }.getOrNull()
+                        }
+                        bytes = remaining
+                        message = when (result.getOrNull()) {
+                            true -> "地图缓存已归档"
+                            false -> "没有地图缓存"
+                            null -> "无法清除全部地图缓存，请重试"
+                        }
+                        clearing = false
+                    }
+                }) { Text("清除缓存") }
+            },
+        )
     }
 }
 
@@ -1171,6 +1276,7 @@ private fun DevicesTab(
     applyActions: (List<DeviceAction>) -> Unit,
     onRename: (LightDevice) -> Unit,
     onDelete: (LightDevice) -> Unit,
+    deleteLabel: String,
     onDeleteGroup: (DeviceGroup) -> Unit,
     onReorderDevices: (List<String>) -> Unit,
     onReorderGroups: (List<String>) -> Unit,
@@ -1217,7 +1323,7 @@ private fun DevicesTab(
     ) {
         items(deviceOrder.items, key = { it.device.id }) { driver ->
             Box(reorderable(deviceOrder, driver.device.id)) {
-                DeviceCard(driver, grid, onOpen, onRename, onDelete)
+                DeviceCard(driver, grid, onOpen, onRename, onDelete, deleteLabel)
             }
         }
         items(groupOrder.items, key = { "group:" + it.id }) { group ->
@@ -1235,6 +1341,7 @@ private fun DeviceCard(
     onOpen: (LightDriver) -> Unit,
     onRename: (LightDevice) -> Unit,
     onDelete: (LightDevice) -> Unit,
+    deleteLabel: String,
 ) {
     val state by driver.state.collectAsState()
     val connection by driver.connectionState.collectAsState()
@@ -1293,7 +1400,7 @@ private fun DeviceCard(
                 onClick = { close(); onRename(device) },
             )
             DropdownMenuItem(
-                text = { Text("删除", color = MaterialTheme.colorScheme.error) },
+                text = { Text(deleteLabel, color = MaterialTheme.colorScheme.error) },
                 leadingIcon = { Icon(Lucide.Trash2, null, tint = MaterialTheme.colorScheme.error) },
                 onClick = { close(); onDelete(device) },
             )
@@ -2531,9 +2638,8 @@ private fun randomGcsyncAddress(): String {
 /**
  * 设备管理：删除设备。
  *
- * 影器（GCSYNC）删除前必须先广播解绑帧（cmd 0x11）：灯里存着手机地址，
- * 只删 App 记录会让灯屏一直留着手机图标、且不再接受别的手机配对。
- * 解绑帧和绑定帧一样只在灯通电后 10 秒窗口内被接收，所以弹窗会提示用户先上电。
+ * 删除只移除本机记录；影器（GCSYNC）的解绑已移到设备详情页右上角菜单，
+ * 不再随删除广播解绑帧。
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -2542,16 +2648,13 @@ private fun ManageDevicesScreen(
     onBack: () -> Unit,
     onRemove: (LightDevice) -> Unit,
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var pending by remember { mutableStateOf<LightDevice?>(null) }
-    var busyId by remember { mutableStateOf<String?>(null) }
     var note by remember { mutableStateOf<String?>(null) }
 
     OverlayScaffold("设备管理", onBack) { modifier ->
         Column(modifier.padding(16.dp)) {
             Text(
-                "删除设备会同时从群组、场景和快捷操作里移除它。影器（INKEE GC）删除前会先向灯广播解绑帧。",
+                "删除设备会同时从群组、场景和快捷操作里移除它。影器解绑请到设备详情页右上角菜单执行，删除本身不再广播解绑帧。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -2566,7 +2669,6 @@ private fun ManageDevicesScreen(
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(drivers, key = { it.device.id }) { driver ->
                         val device = driver.device
-                        val busy = busyId == device.id
                         SurfaceCard {
                             Row(
                                 Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
@@ -2591,21 +2693,12 @@ private fun ManageDevicesScreen(
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
-                                if (busy) {
-                                    Text(
-                                        "解绑中…",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                IconButton(onClick = { note = null; pending = device }) {
+                                    Icon(
+                                        Lucide.Trash2,
+                                        "删除",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                } else {
-                                    IconButton(onClick = { note = null; pending = device }) {
-                                        Icon(
-                                            Lucide.Trash2,
-                                            "删除",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -2618,90 +2711,44 @@ private fun ManageDevicesScreen(
     pending?.let { target ->
         DeleteDeviceDialog(
             target = target,
-            drivers = drivers,
-            scope = scope,
-            busy = busyId != null,
             onDismiss = { pending = null },
-            onBusy = { busyId = it },
             onRemove = onRemove,
             onResult = { note = it },
         )
     }
 }
 
-/** Confirms deleting [target]; an addressed Inkee light gets its unbind frame broadcast first. */
+/** Confirms deleting [target]; only the local record is removed (影器解绑 lives in the control page menu). */
 @Composable
 private fun DeleteDeviceDialog(
     target: LightDevice,
-    drivers: List<LightDriver>,
-    scope: kotlinx.coroutines.CoroutineScope,
-    busy: Boolean,
     onDismiss: () -> Unit,
-    onBusy: (String?) -> Unit,
     onRemove: (LightDevice) -> Unit,
     onResult: (String) -> Unit,
 ) {
-    val context = LocalContext.current
-    run {
-        val isGcsync = target.brand == Brand.GCSYNC
-        val hasAddress = target.address.isNotBlank()
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("删除 ${target.name}？") },
-            text = {
-                Text(
-                    when {
-                        isGcsync && hasAddress ->
-                            "影器灯只在通电后 10 秒内接收解绑帧。请先把灯断电再上电，" +
-                                "然后点「解绑并删除」：App 会广播解绑帧（cmd 0x11）约 2.5 秒，" +
-                                "再删除本机记录。若灯不在上电窗口内，解绑不会被接收，" +
-                                "可重新上电后再试或用官方 App 解绑。"
-                        isGcsync ->
-                            "这是内置预设，没有绑定地址，无法发送解绑帧。" +
-                                "若灯上仍显示手机图标，请重新配对覆盖或用官方 App 解绑。仍要删除本机记录吗？"
-                        else -> "将把这台设备从清单、群组、场景和快捷操作中移除。"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = !busy,
-                    onClick = {
-                        onDismiss()
-                        scope.launch {
-                            onBusy(target.id)
-                            var result: String? = null
-                            if (isGcsync && hasAddress) {
-                                val gc = drivers.filterIsInstance<GcsyncDriver>()
-                                    .firstOrNull { it.device.id == target.id }
-                                    ?: GcsyncDriver(context, target)
-                                try {
-                                    if (gc.connectionState.value !is ConnectionState.Connected) gc.connect()
-                                    val state = gc.connectionState.value
-                                    if (state is ConnectionState.Connected) {
-                                        gc.unbind()
-                                        result = "已广播解绑帧，${target.name} 已从清单删除"
-                                    } else {
-                                        val reason = (state as? ConnectionState.Failed)?.message ?: "蓝牙不可用"
-                                        result = "无法启动广播（$reason），仅删除本机记录"
-                                    }
-                                } catch (e: Exception) {
-                                    result = "解绑失败：${e.message ?: "未知错误"}，仅删除本机记录"
-                                } finally {
-                                    runCatching { gc.disconnect() }
-                                }
-                            }
-                            onRemove(target)
-                            onResult(result ?: "已删除 ${target.name}")
-                            onBusy(null)
-                        }
-                    },
-                ) { Text(if (isGcsync && hasAddress) "解绑并删除" else "删除") }
-            },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        )
-    }
+    val isGcsync = target.brand == Brand.GCSYNC
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除 ${target.name}？") },
+        text = {
+            Text(
+                when {
+                    isGcsync && target.address.isNotBlank() ->
+                        "只会删除本机记录，不再向灯广播解绑帧。灯上仍保留本机地址；" +
+                            "若要解除绑定，请先在设备详情页右上角菜单执行「解绑」。"
+                    isGcsync -> "这是内置预设，没有绑定地址。删除只移除本机记录。"
+                    else -> "将把这台设备从清单、群组、场景和快捷操作中移除。"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onDismiss(); onRemove(target); onResult("已删除 ${target.name}") }) {
+                Text("删除")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

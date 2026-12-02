@@ -2,6 +2,7 @@ package com.zerok.lighthub.map
 
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.tan
@@ -16,8 +17,11 @@ import kotlin.math.tan
  * （气泡碰撞避让）。只迁移设计思想，不复制对方实现。
  */
 
-/** 聚合半径，单位是「世界像素」＝与 density 无关的逻辑像素：两点在屏幕上相距 <44dp 就合并。 */
-const val CLUSTER_RADIUS_DP = 44f
+/**
+ * 聚合半径，单位 dp。圆周旅迹 `CollectionClusterConfig` 的 `thresholdPx = 14dp`
+ * （`tm/e.java` 的 `h.a(1, 14)`）；调用侧乘 `density` 换成世界像素。
+ */
+const val CLUSTER_RADIUS_DP = 14f
 
 /** 到达该比例尺后不再聚合，保证点开聚合气泡一定能把成员散开，不会卡在死循环里。 */
 const val ZOOM_CLUSTER_MAX = 19f
@@ -51,7 +55,12 @@ data class LabelBox(
     val right: Float,
     val bottom: Float,
     val priority: Int,
-)
+) {
+    fun intersectsViewport(widthPx: Int, heightPx: Int, marginPx: Float): Boolean =
+        widthPx <= 0 || heightPx <= 0 ||
+            (right >= -marginPx && bottom >= -marginPx &&
+                left <= widthPx + marginPx && top <= heightPx + marginPx)
+}
 
 /** 避让排序权重：选中点最高，其次星标 / 精选，草稿最低。 */
 fun labelPriorityOf(marker: MapMarker): Int = when {
@@ -75,13 +84,13 @@ private fun worldXY(point: GeoPoint, zoom: Float): Pair<Double, Double> {
 }
 
 /**
- * 贪心式距离聚合：以未分组的第一个点为种子，把世界像素距离小于 [radiusWorldPx] 的点收进同组。
+ * 直径约束聚合（对齐圆周旅迹 `CollectionClusterCalculator`）：
  *
- * 为什么不用网格聚类：固定网格会把恰好落在网格边界两侧的两个近点拆开，还得做九宫格合并，
- * 代码更长；本项目点位是用户手工标注的（几十个量级），O(n²) 完全够用。
- *
- * - **选中的点永远独立**，否则从列表点开某个点位时会被聚合掉、选中气泡消失；
- * - `zoom >= [ZOOM_CLUSTER_MAX]` 时完全不聚合，保证「点一下散开」有终点。
+ * - 世界像素用 Web Mercator 投影，grid cell = 半径，只查 3x3 邻域；
+ * - union-find 合并前检查两个分量所有交叉对距离都 < 半径，保证簇直径有界，
+ *   不会因为链式相邻把一长串点并成巨簇；
+ * - 选中点永远独立；
+ * - 聚合 id = `cluster:` + 成员 id 排序后逗号拼接，成员不变则 id 稳定。
  */
 fun clusterMarkers(
     markers: List<MapMarker>,
@@ -93,40 +102,90 @@ fun clusterMarkers(
         return markers.map { MarkerGroup(it.id, it.point, listOf(it)) }
     }
 
-    val groups = ArrayList<MarkerGroup>(markers.size)
-    // 选中点（含搜索结果）强制单独渲染，保证选中态与名称气泡不被吞掉。
-    markers.filter { it.selected }.forEach { groups.add(MarkerGroup(it.id, it.point, listOf(it))) }
-
+    val selected = markers.filter { it.selected }
+        .map { MarkerGroup(it.id, it.point, listOf(it)) }
     val rest = markers.filterNot { it.selected }
+    if (rest.isEmpty()) return selected.sortedBy { it.id }
+
     val points = rest.map { worldXY(it.point, zoom) }
-    val used = BooleanArray(rest.size)
-    val r2 = radiusWorldPx.toDouble() * radiusWorldPx.toDouble()
-    for (i in rest.indices) {
-        if (used[i]) continue
-        used[i] = true
-        val bucket = ArrayList<MapMarker>()
-        bucket.add(rest[i])
-        for (j in i + 1 until rest.size) {
-            if (used[j]) continue
-            val dx = points[i].first - points[j].first
-            val dy = points[i].second - points[j].second
-            if (dx * dx + dy * dy <= r2) {
-                used[j] = true
-                bucket.add(rest[j])
+    val n = rest.size
+    val radius = radiusWorldPx.coerceAtLeast(1e-3f)
+    val r2 = radius.toDouble() * radius.toDouble()
+
+    val parent = IntArray(n) { it }
+    val rank = IntArray(n)
+    val members = Array(n) { mutableListOf(it) }
+
+    fun find(x: Int): Int {
+        var root = x
+        while (parent[root] != root) {
+            parent[root] = parent[parent[root]]
+            root = parent[root]
+        }
+        return root
+    }
+
+    fun union(a: Int, b: Int) {
+        val ra = find(a)
+        val rb = find(b)
+        if (ra == rb) return
+        if (rank[ra] < rank[rb]) {
+            parent[ra] = rb
+            members[rb].addAll(members[ra])
+            members[ra].clear()
+        } else {
+            parent[rb] = ra
+            members[ra].addAll(members[rb])
+            members[rb].clear()
+            if (rank[ra] == rank[rb]) rank[ra]++
+        }
+    }
+
+    fun dist2(a: Int, b: Int): Double {
+        val dx = points[a].first - points[b].first
+        val dy = points[a].second - points[b].second
+        return dx * dx + dy * dy
+    }
+
+    fun cellKey(cx: Int, cy: Int): Long =
+        (cx.toLong() shl 32) xor (cy.toLong() and 0xffffffffL)
+
+    val cells = HashMap<Long, MutableList<Int>>()
+    for (i in 0 until n) {
+        val (x, y) = points[i]
+        val cx = floor(x / radius).toInt()
+        val cy = floor(y / radius).toInt()
+        for (dx in -1..1) {
+            for (dy in -1..1) {
+                cells[cellKey(cx + dx, cy + dy)]?.forEach { j ->
+                    if (find(i) == find(j) || dist2(i, j) >= r2) return@forEach
+                    val ri = find(i)
+                    val rj = find(j)
+                    val mergeable = members[ri].all { a ->
+                        members[rj].all { b -> dist2(a, b) < r2 }
+                    }
+                    if (mergeable) union(ri, rj)
+                }
             }
         }
-        var sumLat = 0.0
-        var sumLng = 0.0
-        bucket.forEach { sumLat += it.point.lat; sumLng += it.point.lng }
-        val center = GeoPoint(sumLat / bucket.size, sumLng / bucket.size)
-        val id = if (bucket.size > 1) {
-            "cluster:" + bucket.map { it.id }.sorted().first()
-        } else {
-            bucket.first().id
-        }
-        groups.add(MarkerGroup(id, center, bucket))
+        cells.getOrPut(cellKey(cx, cy)) { ArrayList() }.add(i)
     }
-    return groups
+
+    val restGroups = (0 until n).filter { find(it) == it }.map { root ->
+        val groupMembers = members[root].map { rest[it] }
+        if (groupMembers.size == 1) {
+            val marker = groupMembers.single()
+            MarkerGroup(marker.id, marker.point, listOf(marker))
+        } else {
+            val center = GeoPoint(
+                groupMembers.sumOf { it.point.lat } / groupMembers.size,
+                groupMembers.sumOf { it.point.lng } / groupMembers.size,
+            )
+            val id = groupMembers.map { it.id }.sorted().joinToString(",", prefix = "cluster:")
+            MarkerGroup(id, center, groupMembers)
+        }
+    }
+    return (selected + restGroups).sortedBy { it.id }
 }
 
 /**
