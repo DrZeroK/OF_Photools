@@ -74,6 +74,8 @@ import androidx.compose.animation.togetherWith
 import com.zerok.lighthub.ui.theme.iosSpring
 import com.zerok.lighthub.ui.theme.IosGreen
 import com.zerok.lighthub.ui.theme.Fill2
+import com.zerok.lighthub.ui.theme.MenuShape
+import com.zerok.lighthub.ui.theme.MenuContainer
 import com.zerok.lighthub.ui.theme.Fill3
 import com.zerok.lighthub.ui.theme.IosSwitch
 import com.zerok.lighthub.ui.theme.SurfaceCard
@@ -287,8 +289,8 @@ fun ControlScreen(
                             DropdownMenu(
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false },
-                                shape = RoundedCornerShape(14.dp),
-                                containerColor = Fill2,
+                                shape = MenuShape,
+                                containerColor = MenuContainer,
                             ) {
                                 if (gcsync != null) {
                                     DropdownMenuItem(

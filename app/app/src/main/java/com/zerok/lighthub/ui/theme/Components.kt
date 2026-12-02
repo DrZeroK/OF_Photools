@@ -11,6 +11,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.ui.util.lerp
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -68,6 +70,8 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionOnScreen
@@ -118,9 +122,12 @@ private fun glassRim(): Brush = Brush.verticalGradient(
 fun Modifier.glass(shape: Shape = Capsule): Modifier {
     val dark = LocalDarkAppearance.current
     val overPhoto = LocalBackdrop.current != null
+    val t = GlassStyle.tint
+    // Glisse's --lg-field-glass, thinned or thickened by the 透明 / 着色 setting over a picture.
     val tint = when {
+        dark && overPhoto -> Color(0xFF6E6E6E).copy(alpha = lerp(0.25f, 0.6f, t))
         dark -> Color(0x596E6E6E)
-        overPhoto -> Color.White.copy(alpha = 0.55f)
+        overPhoto -> Color.White.copy(alpha = lerp(0.35f, 0.85f, t))
         else -> Color(0xD9FFFFFF)
     }
     return (if (dark) this else shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.14f)))
@@ -138,7 +145,7 @@ fun Modifier.glassSurface(shape: Shape = RectangleShape): Modifier =
         background(Fill1, shape)
     } else {
         frosted(shape)
-            .background(Fill1.copy(alpha = if (LocalDarkAppearance.current) 0.5f else 0.6f), shape)
+            .background(Fill1.copy(alpha = lerp(0.45f, 0.9f, GlassStyle.tint)), shape)
             .border(1.dp, glassRim(), shape)
     }
 
@@ -153,19 +160,125 @@ fun Modifier.frosted(shape: Shape): Modifier {
     var position by remember { mutableStateOf(Offset.Zero) }
     return onGloballyPositioned { position = it.positionOnScreen() }.drawWithCache {
         val clip = Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithCache)) }
-        val image = backdrop.frosted
         onDrawBehind {
-            val screen = backdrop.size
-            if (screen.width == 0) return@onDrawBehind
-            // Same centre-crop as the full-screen photo, in this node's coordinates.
-            val scale = max(screen.width.toFloat() / image.width, screen.height.toFloat() / image.height)
-            val drawn = IntSize((image.width * scale).roundToInt(), (image.height * scale).roundToInt())
-            val topLeft = backdrop.origin + Offset((screen.width - drawn.width) / 2f, (screen.height - drawn.height) / 2f) - position
             clipPath(clip) {
-                drawImage(image, dstOffset = IntOffset(topLeft.x.roundToInt(), topLeft.y.roundToInt()), dstSize = drawn, filterQuality = FilterQuality.Low)
+                drawBackdrop(backdrop.frosted, backdrop, position)
+                // Clear glass lets some of the sharp picture through, as macOS's Clear setting does.
+                val sharp = (0.5f - GlassStyle.tint) * 0.5f
+                if (sharp > 0f) drawBackdrop(backdrop.photo, backdrop, position, sharp)
             }
         }
     }
+}
+
+/**
+ * Whole-page fill for a page that slides: the page colour plus the background picture (scrimmed like
+ * [AppBackground]), held still on screen so a pushed page looks like it moves over the same wallpaper.
+ */
+@Composable
+fun Modifier.pageFill(): Modifier {
+    val color = MaterialTheme.colorScheme.background
+    val backdrop = LocalBackdrop.current ?: return background(color)
+    var position by remember { mutableStateOf(Offset.Zero) }
+    return onGloballyPositioned { position = it.positionOnScreen() }.drawBehind {
+        drawRect(color)
+        drawBackdrop(backdrop.photo, backdrop, position)
+        drawRect(color.copy(alpha = 0.35f))
+    }
+}
+
+/** Draws [image] with the full-screen background's centre-crop, in the coordinates of a node at [position]. */
+private fun DrawScope.drawBackdrop(image: ImageBitmap, backdrop: Backdrop, position: Offset, alpha: Float = 1f) {
+    val screen = backdrop.size
+    if (screen.width == 0) return
+    val scale = max(screen.width.toFloat() / image.width, screen.height.toFloat() / image.height)
+    val drawn = IntSize((image.width * scale).roundToInt(), (image.height * scale).roundToInt())
+    val topLeft = backdrop.origin + Offset((screen.width - drawn.width) / 2f, (screen.height - drawn.height) / 2f) - position
+    drawImage(
+        image,
+        dstOffset = IntOffset(topLeft.x.roundToInt(), topLeft.y.roundToInt()),
+        dstSize = drawn,
+        alpha = alpha,
+        filterQuality = FilterQuality.Low,
+    )
+}
+
+/** Glisse menu card: 20dp corners, Glisse's --lg-surface (translucent near-white / near-black). */
+val MenuShape = RoundedCornerShape(20.dp)
+val MenuContainer: Color @Composable get() =
+    if (LocalDarkAppearance.current) Color(0xDB1C1C1F) else Color(0xDBFAFAFC)
+
+/**
+ * The thumb of switches and sliders (iOS 26 / Glisse): a white capsule at rest that, while held,
+ * swells and turns into a clear glass lens. [lift] runs 0 (rest) … 1 (held).
+ */
+@Composable
+private fun LiquidThumb(lift: Float, width: Dp, height: Dp, enabled: Boolean = true) {
+    Box(
+        Modifier
+            .size(width, height)
+            .graphicsLayer {
+                scaleX = 1f + 0.4f * lift
+                scaleY = 1f + 0.25f * lift
+            }
+            .shadow(lerp(4f, 1.5f, lift).dp, Capsule, ambientColor = Color.Black.copy(alpha = 0.2f), spotColor = Color.Black.copy(alpha = 0.2f))
+            .background((if (enabled) Color.White else Color(0xFFE5E5EA)).copy(alpha = 1f - 0.8f * lift), Capsule)
+            .border(
+                1.5.dp,
+                Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.5f + 0.4f * lift), Color.White.copy(alpha = 0.25f * lift))),
+                Capsule,
+            ),
+    )
+}
+
+/** Held (pressed or dragged), animated as 0 … 1 with a soft overshoot, for [LiquidThumb]. */
+@Composable
+private fun liftOf(source: MutableInteractionSource): Float {
+    val pressed by source.collectIsPressedAsState()
+    val dragged by source.collectIsDraggedAsState()
+    val lift by animateFloatAsState(
+        if (pressed || dragged) 1f else 0f,
+        spring(dampingRatio = 0.62f, stiffness = Spring.StiffnessMedium),
+        label = "lift",
+    )
+    return lift
+}
+
+/**
+ * Glisse / iOS 26 slider: a 6dp rail, accent fill and a capsule thumb that lifts into glass while dragged.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GlassSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    enabled: Boolean = true,
+    onValueChangeFinished: (() -> Unit)? = null,
+) {
+    val source = remember { MutableInteractionSource() }
+    val lift = liftOf(source)
+    val rail = if (LocalDarkAppearance.current) Color(0x1AFFFFFF) else Color(0x1A000000)
+    val fill = Accent
+    Slider(
+        value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+        onValueChange = onValueChange,
+        modifier = modifier.alpha(if (enabled) 1f else 0.35f),
+        enabled = enabled,
+        valueRange = valueRange,
+        onValueChangeFinished = onValueChangeFinished,
+        interactionSource = source,
+        thumb = { LiquidThumb(lift, 36.dp, 24.dp) },
+        track = { state ->
+            val span = state.valueRange.endInclusive - state.valueRange.start
+            val fraction = if (span == 0f) 0f else (state.value - state.valueRange.start) / span
+            BoxWithConstraints(Modifier.fillMaxWidth().height(6.dp).clip(Capsule).background(rail)) {
+                // The thumb's centre travels 18dp in from each end, so the fill follows it (Glisse's formula).
+                Box(Modifier.width(18.dp + (maxWidth - 36.dp) * fraction).fillMaxHeight().background(fill))
+            }
+        },
+    )
 }
 
 /** Clickable with iOS-style press feedback (soft dim + spring shrink) instead of a ripple. */
@@ -265,26 +378,35 @@ fun SegmentedControl(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val outer = Capsule
-    val inner = Capsule
+    val dark = LocalDarkAppearance.current
+    // Glisse --lg-segment-track / --lg-segment-thumb.
+    val trackColor = if (dark) Color(0x3D767680) else Color(0x1F767680)
+    val thumbColor = if (dark) Color(0x4DEBEBF5) else Color.White
+    // One shared source: any segment held lifts the thumb into glass, as on iOS 26.
+    val source = remember { MutableInteractionSource() }
+    val lift = liftOf(source)
     BoxWithConstraints(
         modifier
             .fillMaxWidth()
             .height(34.dp)
             .alpha(if (enabled) 1f else 0.4f)
-            .clip(outer)
-            .background(Fill2)
+            .clip(Capsule)
+            .background(trackColor)
             .padding(2.dp),
     ) {
         val itemWidth = maxWidth / options.size.coerceAtLeast(1)
         val x by animateDpAsState(
             itemWidth * selected.coerceIn(0, options.lastIndex.coerceAtLeast(0)),
-            spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium),
+            spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
             label = "segment",
         )
         if (selected in options.indices) {
             Box(
-                Modifier.offset(x = x).width(itemWidth).fillMaxHeight().glass(inner),
+                Modifier.offset(x = x).width(itemWidth).fillMaxHeight()
+                    .graphicsLayer { scaleX = 1f + 0.08f * lift; scaleY = 1f + 0.18f * lift }
+                    .shadow(lerp(3f, 1f, lift).dp, Capsule, ambientColor = Color.Black.copy(alpha = 0.12f), spotColor = Color.Black.copy(alpha = 0.12f))
+                    .background(thumbColor.copy(alpha = thumbColor.alpha * (1f - 0.75f * lift)), Capsule)
+                    .border(1.dp, Color.White.copy(alpha = 0.6f * lift), Capsule),
             )
         }
         Row(Modifier.fillMaxSize()) {
@@ -293,7 +415,7 @@ fun SegmentedControl(
                 Box(
                     Modifier.weight(1f).fillMaxHeight()
                         .clickable(
-                            remember { MutableInteractionSource() },
+                            source,
                             indication = null,
                             enabled = enabled,
                             role = Role.Tab,
@@ -304,7 +426,8 @@ fun SegmentedControl(
                     Text(
                         label,
                         style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
                         ),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -483,6 +606,8 @@ fun IosSwitch(
         spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
         label = "switchKnob",
     )
+    val source = remember { MutableInteractionSource() }
+    val lift = liftOf(source)
     Box(
         modifier
             .size(64.dp, 28.dp)
@@ -491,19 +616,13 @@ fun IosSwitch(
                 value = checked,
                 enabled = enabled,
                 role = Role.Switch,
-                interactionSource = remember { MutableInteractionSource() },
+                interactionSource = source,
                 indication = null,
                 onValueChange = onCheckedChange,
             )
             .background(track, CircleShape),
     ) {
-        Box(
-            Modifier
-                .offset(x = knob, y = 2.dp)
-                .size(38.dp, 24.dp)
-                .shadow(2.dp, Capsule)
-                .background(Color.White, Capsule),
-        )
+        Box(Modifier.offset(x = knob, y = 2.dp)) { LiquidThumb(lift, 38.dp, 24.dp, enabled) }
     }
 }
 

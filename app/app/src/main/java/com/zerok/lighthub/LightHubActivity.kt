@@ -35,6 +35,7 @@ import com.zerok.lighthub.ui.theme.AppBackground
 import com.zerok.lighthub.ui.theme.LightHubTheme
 import com.zerok.lighthub.ui.theme.LocalBackdrop
 import com.zerok.lighthub.ui.theme.Wallpaper
+import com.zerok.lighthub.ui.theme.GlassStyle
 import androidx.compose.runtime.CompositionLocalProvider
 import com.zerok.lighthub.ui.theme.PushHost
 
@@ -86,7 +87,10 @@ class LightHubActivity : ComponentActivity() {
                     enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
                     window.setBackgroundDrawable(ColorDrawable(background))
                 }
-                LaunchedEffect(Unit) { Wallpaper.load(applicationContext) }
+                LaunchedEffect(Unit) {
+                    GlassStyle.load(applicationContext)
+                    Wallpaper.load(applicationContext)
+                }
                 CompositionLocalProvider(LocalBackdrop provides Wallpaper.current) {
                     AppBackground {
                         LightHubAppUi(repository, home, places, mode) { next ->

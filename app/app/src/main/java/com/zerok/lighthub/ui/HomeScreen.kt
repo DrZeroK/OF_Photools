@@ -56,6 +56,7 @@ import com.zerok.lighthub.R
 import com.zerok.lighthub.BuildConfig
 import com.zerok.lighthub.ui.theme.AppearanceMode
 import com.zerok.lighthub.ui.theme.LocalBackdrop
+import androidx.compose.runtime.CompositionLocalProvider
 import com.zerok.lighthub.ui.theme.Wallpaper
 import com.zerok.lighthub.ui.theme.glassSurface
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -111,6 +112,14 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import com.zerok.lighthub.ui.theme.Capsule
+import com.zerok.lighthub.ui.theme.glass
+import com.zerok.lighthub.ui.theme.GlassSlider
+import com.zerok.lighthub.ui.theme.GlassStyle
+import com.zerok.lighthub.ui.theme.MenuShape
+import com.zerok.lighthub.ui.theme.MenuContainer
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import com.zerok.lighthub.ui.theme.PushHost
@@ -332,6 +341,36 @@ fun HomeScreen(
         if (message != null) {
             delay(2_000)
             message = null
+        }
+    }
+
+    // Measured tab-bar height: the places map lives under every page and must end where the bar starts.
+    var barHeight by remember { mutableStateOf(0.dp) }
+    Box(Modifier.fillMaxSize()) {
+    // The map sits outside the overlay host: inside it, opening a sub-page such as 设置 disposed the map and
+    // coming back rebuilt it, black until its first frame.
+    if (placesOpened || placesPrewarmed) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
+                // Places pages paint their own opaque background, so glass there has no picture to frost.
+                CompositionLocalProvider(LocalBackdrop provides null) {
+                    PlacesScreen(
+                        places = places,
+                        scenes = scenes,
+                        active = section == 1,
+                        prewarm = placesPrewarmed && !placesOpened && section == 0,
+                        onNewSpot = { draft -> overlay = Overlay.EditSpot(draft, isNew = true) },
+                        onEditSpot = { spot -> overlay = Overlay.EditSpot(spot, isNew = false) },
+                        onApplyScene = { scene ->
+                            scope.launch {
+                                val applied = home.apply(scene.actions, drivers)
+                                message = "已按点位布光：${scene.name}（$applied 台）"
+                            }
+                        },
+                    )
+                }
+            }
+            Spacer(Modifier.height(barHeight))
         }
     }
 
@@ -614,30 +653,8 @@ fun HomeScreen(
 
         val dark = LocalDarkAppearance.current
         // Measured tab-bar height: the places map lives under every page and must end where the bar starts.
-        var barHeight by remember { mutableStateOf(0.dp) }
         val density = LocalDensity.current
         Box(Modifier.fillMaxSize()) {
-        if (placesOpened || placesPrewarmed) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
-                Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
-                    PlacesScreen(
-                        places = places,
-                        scenes = scenes,
-                        active = section == 1,
-                        prewarm = placesPrewarmed && !placesOpened && section == 0,
-                        onNewSpot = { draft -> overlay = Overlay.EditSpot(draft, isNew = true) },
-                        onEditSpot = { spot -> overlay = Overlay.EditSpot(spot, isNew = false) },
-                        onApplyScene = { scene ->
-                            scope.launch {
-                                val applied = home.apply(scene.actions, drivers)
-                                message = "已按点位布光：${scene.name}（$applied 台）"
-                            }
-                        },
-                    )
-                }
-                Spacer(Modifier.height(barHeight))
-            }
-        }
         // iOS push into a scene: like hidesBottomBarWhenPushed, the scene page covers the tab bar too.
         PushHost(
             target = openScene?.id,
@@ -736,8 +753,8 @@ fun HomeScreen(
                                         DropdownMenu(
                                             expanded = sortOpen,
                                             onDismissRequest = { sortOpen = false },
-                                            shape = RoundedCornerShape(14.dp),
-                                            containerColor = Fill2,
+                                            shape = MenuShape,
+                                            containerColor = MenuContainer,
                                         ) {
                                             DeviceSort.entries.forEach { option ->
                                                 DropdownMenuItem(
@@ -784,8 +801,8 @@ fun HomeScreen(
                                     DropdownMenu(
                                         expanded = menuOpen,
                                         onDismissRequest = { menuOpen = false },
-                                        shape = RoundedCornerShape(14.dp),
-                                        containerColor = Fill2,
+                                        shape = MenuShape,
+                                        containerColor = MenuContainer,
                                     ) {
                                         DropdownMenuItem(
                                             text = { Text("添加新设备") },
@@ -963,6 +980,7 @@ fun HomeScreen(
             )
         }
     }
+    }
 }
 
 private fun Modifier.homeBackground(dark: Boolean) = drawWithCache {
@@ -998,22 +1016,26 @@ private val BOTTOM_ITEMS = listOf(
 
 @Composable
 private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
-    Row(
+    // iOS 26 / Glisse tab bar: a floating glass capsule; a selection lens slides between the tabs.
+    val lensColor = if (LocalDarkAppearance.current) Color(0x25FFFFFF) else Color(0x1A000000)
+    Box(
         modifier
             .fillMaxWidth()
-            .glassSurface()
             .navigationBarsPadding()
-            .padding(top = 4.dp, bottom = 12.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp),
     ) {
+    BoxWithConstraints(Modifier.fillMaxWidth().height(62.dp).glass(Capsule).padding(4.dp)) {
+        val itemWidth = maxWidth / BOTTOM_ITEMS.size
+        val lensX by animateDpAsState(
+            itemWidth * selected.coerceIn(0, BOTTOM_ITEMS.lastIndex),
+            spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+            label = "tabLens",
+        )
+        Box(Modifier.offset(x = lensX).width(itemWidth).fillMaxHeight().background(lensColor, Capsule))
+    Row(Modifier.fillMaxSize()) {
         BOTTOM_ITEMS.forEachIndexed { index, (label, icon) ->
             val active = index == selected
-            val color by animateColorAsState(if (active) Accent else SecondaryLabel, tween(120), label = "barColor")
-            // lovelymaid TabBar: 选中项浮起一枚 12dp 胶囊；只做 opacity 过渡，不动布局。
-            val pill by animateColorAsState(
-                if (active) Fill2 else Fill2.copy(alpha = 0f),
-                tween(LovelyTokens.TabSelectMs),
-                label = "tabPill",
-            )
+            val color by animateColorAsState(if (active) Accent else MaterialTheme.colorScheme.onSurface, tween(120), label = "barColor")
             // iOS 17+ tab bar: the picked symbol does a quick bounce; nothing else animates.
             val bounce = remember { Animatable(1f) }
             var shown by remember { mutableStateOf(false) }
@@ -1029,30 +1051,24 @@ private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (I
                     .weight(1f)
                     .pressable(role = androidx.compose.ui.semantics.Role.Tab) { onSelect(index) }
                     .semantics { this.selected = active }
-                    .heightIn(min = 54.dp),
+                    .fillMaxHeight(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                verticalArrangement = Arrangement.spacedBy(1.dp, Alignment.CenterVertically),
             ) {
-                Box(
-                    Modifier
-                        .size(width = 56.dp, height = 32.dp)
-                        .clip(LovelyTokens.SelectedShape)
-                        .background(pill),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        icon,
-                        null,
-                        Modifier.size(24.dp).graphicsLayer {
-                            scaleX = bounce.value
-                            scaleY = bounce.value
-                        },
-                        tint = color,
-                    )
-                }
-                Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp, lineHeight = 17.sp), color = color)
+                Icon(
+                    icon,
+                    null,
+                    Modifier.size(24.dp).graphicsLayer {
+                        scaleX = bounce.value
+                        scaleY = bounce.value
+                    },
+                    tint = color,
+                )
+                Text(label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, lineHeight = 12.sp, fontWeight = FontWeight.Medium), color = color)
             }
         }
+    }
+    }
     }
 }
 
@@ -1193,6 +1209,19 @@ private fun SettingsScreen(onBack: () -> Unit) {
                     color = SecondaryLabel,
                     modifier = Modifier.padding(top = 6.dp),
                 )
+                if (LocalBackdrop.current != null) {
+                    // macOS Tahoe's Liquid Glass Clear / Tinted choice, as a continuous slider.
+                    Text("玻璃效果", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("透明", style = MaterialTheme.typography.bodySmall, color = SecondaryLabel)
+                        GlassSlider(
+                            value = GlassStyle.tint,
+                            onValueChange = { GlassStyle.set(context, it) },
+                            modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                        )
+                        Text("着色", style = MaterialTheme.typography.bodySmall, color = SecondaryLabel)
+                    }
+                }
                 Row(Modifier.align(Alignment.End)) {
                     if (LocalBackdrop.current != null) {
                         TextButton(onClick = { Wallpaper.reset(context) }, enabled = !wallpaperBusy) { Text("恢复默认") }
@@ -1630,8 +1659,8 @@ private fun CardMenu(items: @Composable ColumnScope.(close: () -> Unit) -> Unit)
         DropdownMenu(
             expanded = open,
             onDismissRequest = { open = false },
-            shape = RoundedCornerShape(14.dp),
-            containerColor = Fill2,
+            shape = MenuShape,
+            containerColor = MenuContainer,
         ) { items { open = false } }
     }
 }

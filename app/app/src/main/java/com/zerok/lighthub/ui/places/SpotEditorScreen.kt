@@ -66,6 +66,8 @@ import com.zerok.lighthub.data.Scene
 import com.zerok.lighthub.data.places.PlaceRepository
 import com.zerok.lighthub.map.GeoUtils
 import com.zerok.lighthub.ui.theme.Accent
+import com.zerok.lighthub.ui.theme.MenuShape
+import com.zerok.lighthub.ui.theme.MenuContainer
 import com.zerok.lighthub.ui.theme.ChoiceChip
 import com.zerok.lighthub.ui.theme.Fill1
 import com.zerok.lighthub.ui.theme.Fill2
@@ -325,8 +327,8 @@ fun SpotEditorScreen(
                     DropdownMenu(
                         expanded = sceneOpen,
                         onDismissRequest = { sceneOpen = false },
-                        containerColor = Fill2,
-                        shape = LovelyTokens.EditorCardShape,
+                        containerColor = MenuContainer,
+                        shape = MenuShape,
                     ) {
                         DropdownMenuItem(
                             text = { Text("不关联") },

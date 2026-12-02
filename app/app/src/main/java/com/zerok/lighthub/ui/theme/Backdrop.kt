@@ -7,6 +7,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -33,6 +34,27 @@ class Backdrop(val photo: ImageBitmap, val frosted: ImageBitmap) {
 }
 
 val LocalBackdrop = staticCompositionLocalOf<Backdrop?> { null }
+
+/**
+ * How tinted glass is over the background picture: 0 is clear (more of the picture, less blur),
+ * 1 is tinted (nearly opaque). macOS Tahoe's Liquid Glass Clear / Tinted setting, as a slider.
+ */
+object GlassStyle {
+    private const val KEY = "glass_tint"
+    var tint by mutableFloatStateOf(0.5f)
+        private set
+
+    private fun prefs(context: Context) = context.getSharedPreferences("appearance", Context.MODE_PRIVATE)
+
+    fun load(context: Context) {
+        tint = prefs(context).getFloat(KEY, 0.5f).coerceIn(0f, 1f)
+    }
+
+    fun set(context: Context, value: Float) {
+        tint = value.coerceIn(0f, 1f)
+        prefs(context).edit().putFloat(KEY, tint).apply()
+    }
+}
 
 /** The background picture lives in app storage as one JPEG; null state means the default gradient. */
 object Wallpaper {
