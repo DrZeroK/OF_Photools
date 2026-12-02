@@ -47,18 +47,32 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlin.math.max
 import kotlin.math.roundToInt
+import androidx.compose.foundation.Image
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.addOutline
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionOnScreen
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
@@ -89,22 +103,69 @@ val Capsule = RoundedCornerShape(50)
 fun Modifier.subtleFill(shape: Shape = CardShape, selected: Boolean = false): Modifier =
     background(if (selected) Accent else Fill2, shape)
 
+/** Glass rim after Glisse: light catches the top edge. */
+@Composable
+private fun glassRim(): Brush = Brush.verticalGradient(
+    if (LocalDarkAppearance.current) listOf(Color.White.copy(alpha = 0.27f), Color.White.copy(alpha = 0.08f))
+    else listOf(Color.White, Color.Black.copy(alpha = 0.10f)),
+)
+
 /**
  * Liquid Glass chrome after Glisse: translucent tint, a rim lit from above, and (light mode) a soft drop.
- * shortcut: no backdrop blur or refraction (Compose can't sample what's behind a node cheaply); add a
- * RenderEffect-based backdrop if glass ever floats over photos or maps.
+ * Over a background picture it also frosts what is behind it (see [frosted]); there is no refraction.
  */
 @Composable
 fun Modifier.glass(shape: Shape = Capsule): Modifier {
     val dark = LocalDarkAppearance.current
-    val tint = if (dark) Color(0x596E6E6E) else Color(0xD9FFFFFF)
-    val rim = Brush.verticalGradient(
-        if (dark) listOf(Color.White.copy(alpha = 0.27f), Color.White.copy(alpha = 0.08f))
-        else listOf(Color.White, Color.Black.copy(alpha = 0.10f)),
-    )
+    val overPhoto = LocalBackdrop.current != null
+    val tint = when {
+        dark -> Color(0x596E6E6E)
+        overPhoto -> Color.White.copy(alpha = 0.55f)
+        else -> Color(0xD9FFFFFF)
+    }
     return (if (dark) this else shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.14f)))
+        .frosted(shape)
         .background(tint, shape)
-        .border(1.dp, rim, shape)
+        .border(1.dp, glassRim(), shape)
+}
+
+/**
+ * Grouped-surface fill: opaque [Fill1] normally; translucent frosted glass with a lit rim over a background picture.
+ */
+@Composable
+fun Modifier.glassSurface(shape: Shape = RectangleShape): Modifier =
+    if (LocalBackdrop.current == null) {
+        background(Fill1, shape)
+    } else {
+        frosted(shape)
+            .background(Fill1.copy(alpha = if (LocalDarkAppearance.current) 0.5f else 0.6f), shape)
+            .border(1.dp, glassRim(), shape)
+    }
+
+/**
+ * Draws this node's own patch of the frosted background picture, lined up with the picture on screen,
+ * so the surface looks like blurred glass. The blur was done once in [Wallpaper]; each frame only
+ * draws a bitmap, which keeps the map's per-frame budget intact.
+ */
+@Composable
+fun Modifier.frosted(shape: Shape): Modifier {
+    val backdrop = LocalBackdrop.current ?: return this
+    var position by remember { mutableStateOf(Offset.Zero) }
+    return onGloballyPositioned { position = it.positionOnScreen() }.drawWithCache {
+        val clip = Path().apply { addOutline(shape.createOutline(size, layoutDirection, this@drawWithCache)) }
+        val image = backdrop.frosted
+        onDrawBehind {
+            val screen = backdrop.size
+            if (screen.width == 0) return@onDrawBehind
+            // Same centre-crop as the full-screen photo, in this node's coordinates.
+            val scale = max(screen.width.toFloat() / image.width, screen.height.toFloat() / image.height)
+            val drawn = IntSize((image.width * scale).roundToInt(), (image.height * scale).roundToInt())
+            val topLeft = backdrop.origin + Offset((screen.width - drawn.width) / 2f, (screen.height - drawn.height) / 2f) - position
+            clipPath(clip) {
+                drawImage(image, dstOffset = IntOffset(topLeft.x.roundToInt(), topLeft.y.roundToInt()), dstSize = drawn, filterQuality = FilterQuality.Low)
+            }
+        }
+    }
 }
 
 /** Clickable with iOS-style press feedback (soft dim + spring shrink) instead of a ripple. */
@@ -127,7 +188,21 @@ fun Modifier.pressable(enabled: Boolean = true, role: Role = Role.Button, onClic
 
 @Composable
 fun AppBackground(content: @Composable () -> Unit) {
+    val backdrop = LocalBackdrop.current
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        if (backdrop != null) {
+            Image(
+                backdrop.photo,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().onGloballyPositioned {
+                    backdrop.origin = it.positionOnScreen()
+                    backdrop.size = it.size
+                },
+            )
+            // Keeps headings that sit straight on the picture readable.
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha = 0.35f)))
+        }
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground, content = content)
     }
 }
@@ -145,7 +220,7 @@ fun SurfaceCard(
         modifier
             .then(if (onClick != null) Modifier.pressable(onClick = onClick) else Modifier)
             .clip(shape)
-            .background(Fill1)
+            .glassSurface(shape)
             .padding(contentPadding),
         verticalArrangement = verticalArrangement,
         content = content,

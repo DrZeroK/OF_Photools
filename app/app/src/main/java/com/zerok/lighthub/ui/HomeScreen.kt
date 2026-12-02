@@ -55,6 +55,12 @@ import androidx.compose.foundation.layout.navigationBars
 import com.zerok.lighthub.R
 import com.zerok.lighthub.BuildConfig
 import com.zerok.lighthub.ui.theme.AppearanceMode
+import com.zerok.lighthub.ui.theme.LocalBackdrop
+import com.zerok.lighthub.ui.theme.Wallpaper
+import com.zerok.lighthub.ui.theme.glassSurface
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import com.zerok.lighthub.ui.theme.LocalDarkAppearance
 import com.zerok.lighthub.ui.theme.SegmentedControl
 import com.zerok.lighthub.ui.theme.Fill1
@@ -645,7 +651,11 @@ fun HomeScreen(
                     val page = if (openScene != null) (if (SceneSession.tab == 0) 0 else 2) else if (section == 0) tab else section + 2
                     val shownDrivers = remember(openScene, drivers) { if (openScene == null) drivers else sceneDrivers(openScene, drivers) }
                     val shownShortcuts = remember(openScene, shortcuts) { shortcuts.filter { it.sceneId == openScene?.id } }
-                    val pageBackground = if (section == 0 || openScene != null) Modifier.homeBackground(dark) else Modifier
+                    val pageBackground = if ((section == 0 || openScene != null) && LocalBackdrop.current == null) {
+                        Modifier.homeBackground(dark)
+                    } else {
+                        Modifier
+                    }
                     Column(Modifier.fillMaxSize().then(pageBackground).statusBarsPadding()) {
                     // The bottom bar owns the navigation-bar inset; screens below must not pad for it again.
                     Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
@@ -991,7 +1001,7 @@ private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (I
     Row(
         modifier
             .fillMaxWidth()
-            .background(Fill1)
+            .glassSurface()
             .navigationBarsPadding()
             .padding(top = 4.dp, bottom = 12.dp),
     ) {
@@ -1157,8 +1167,58 @@ private fun SettingsScreen(onBack: () -> Unit) {
         if (bytes == null) message = "无法读取地图缓存"
     }
 
+    var wallpaperBusy by remember { mutableStateOf(false) }
+    val pickWallpaper = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        wallpaperBusy = true
+        scope.launch {
+            message = runCatching { Wallpaper.set(context, uri) }.fold({ null }, { "无法读取这张图片" })
+            wallpaperBusy = false
+        }
+    }
+    val relay = (context as? com.zerok.lighthub.LightHubApp)?.consoleRelay
+    val saverStatus = relay?.screensaver?.collectAsState()?.value
+    val pickScreensaver = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) relay?.sendScreensaver(uri)
+    }
+    val imagesOnly = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+
     OverlayScaffold("设置", onBack = { if (!clearing) onBack() }) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+            SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                Text("背景图片", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "选一张照片作为 App 背景，卡片、按钮和底栏会像磨砂玻璃一样透出它。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecondaryLabel,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+                Row(Modifier.align(Alignment.End)) {
+                    if (LocalBackdrop.current != null) {
+                        TextButton(onClick = { Wallpaper.reset(context) }, enabled = !wallpaperBusy) { Text("恢复默认") }
+                    }
+                    TextButton(onClick = { pickWallpaper.launch(imagesOnly) }, enabled = !wallpaperBusy) {
+                        Text(if (wallpaperBusy) "处理中…" else "选择图片")
+                    }
+                }
+            }
+            if (relay != null) {
+                Spacer(Modifier.height(12.dp))
+                SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text("灯控台屏保", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        saverStatus ?: "先在「我的」连接小灯控台。照片会裁成灯控台屏幕的比例，经蓝牙发送。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondaryLabel,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                    Row(Modifier.align(Alignment.End)) {
+                        TextButton(onClick = { relay.sendScreensaver(null) }) { Text("恢复文字屏保") }
+                        TextButton(onClick = { pickScreensaver.launch(imagesOnly) }) { Text("选择图片") }
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
             SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("地图缓存", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))

@@ -1,6 +1,7 @@
 #include "console.h"
 #include "radio.h"
 #include "relay.h"
+#include "saver.h"
 #include "ui_assets.h"
 #include "bsp/esp-bsp.h"
 #include "driver/i2c_master.h"
@@ -454,10 +455,19 @@ static void show_saver(void)
         lv_obj_set_style_border_width(saver_overlay, 0, 0);
         lv_obj_set_style_bg_color(saver_overlay, lv_color_black(), 0);
         lv_obj_add_event_cb(saver_overlay, wake_saver, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *label = lv_label_create(saver_overlay);
-        lv_label_set_text(label, settings.saver);
-        lv_obj_set_style_text_color(label, lv_color_white(), 0);
-        lv_obj_center(label);
+        const lv_image_dsc_t *picture = saver_image();
+        if (picture) {
+            // The phone sends the panel's own size; anything else sits centred on black.
+            lv_obj_set_style_pad_all(saver_overlay, 0, 0);
+            lv_obj_t *image = lv_image_create(saver_overlay);
+            lv_image_set_src(image, picture);
+            lv_obj_center(image);
+        } else {
+            lv_obj_t *label = lv_label_create(saver_overlay);
+            lv_label_set_text(label, settings.saver);
+            lv_obj_set_style_text_color(label, lv_color_white(), 0);
+            lv_obj_center(label);
+        }
     }
     lv_obj_set_hidden(saver_overlay, false);
 }
@@ -896,6 +906,11 @@ static uint16_t le16(const uint8_t *bytes)
     return bytes[0] | (uint16_t)bytes[1] << 8;
 }
 
+static uint32_t le32(const uint8_t *bytes)
+{
+    return le16(bytes) | (uint32_t)le16(bytes + 2) << 16;
+}
+
 static void read_phone_message(const RelayMessage *message)
 {
     const uint8_t *data = message->data;
@@ -979,6 +994,20 @@ static void read_phone_message(const RelayMessage *message)
             snprintf(text, sizeof(text), "GPS %.6f, %.6f", lat / 1e7, lon / 1e7);
             note(text);
         }
+    } else if (message->type == 8 && message->size >= 8) {
+        uint32_t total = le32(data), offset = le32(data + 4);
+        size_t size = message->size - 8u;
+        uint8_t status = saver_receive(total, offset, data + 8, size);
+        if (status == 0 && offset + size >= total && saver_overlay) {
+            // Rebuilt with the new picture (or the text) the next time the screensaver shows.
+            lv_obj_delete(saver_overlay);
+            saver_overlay = NULL;
+        }
+        if (status == 0 && offset + size >= total) {
+            note(total ? "屏保图片已更新。" : "已恢复文字屏保。");
+        }
+        const uint8_t ack[] = {message->seq, status};
+        relay_send(6, ++relay_seq, ack, sizeof(ack));
     }
 }
 
@@ -1141,6 +1170,7 @@ void app_main(void)
     if (nvs_flash_init() == ESP_OK) {
         load_settings();
     }
+    saver_load();
     lv_display_t *display = bsp_display_start();
     if (!display) {
         ESP_LOGE("console", "AMOLED initialization failed");
