@@ -1,4 +1,5 @@
-/* Host tool. Feed sorted, unique decimal code points on standard input. */
+/* Host tool. Feed sorted, unique decimal code points on standard input.
+ * LVGL limits one font's bitmap to 1 MB, so split large sets into parts chained by FALLBACK. */
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
@@ -13,8 +14,8 @@ typedef struct {
 
 int main(int argc, char **argv)
 {
-    if (argc != 5) {
-        fputs("Expected FONT SIZE WEIGHT NAME and code points on stdin.\n", stderr);
+    if (argc != 5 && argc != 6) {
+        fputs("Expected FONT SIZE WEIGHT NAME [FALLBACK] and code points on stdin.\n", stderr);
         return 1;
     }
     const char *name = argv[4];
@@ -64,7 +65,8 @@ int main(int argc, char **argv)
             printf("%s0x%02x,", bytes++ % 16 == 0 ? "\n    " : " ", packed);
         }
     }
-    assert(count && codes[count - 1] - codes[0] < 65535);
+    // lv_font_fmt_txt_glyph_dsc_t.bitmap_index has 20 bits.
+    assert(count && codes[count - 1] - codes[0] < 65535 && bytes < (1u << 20));
     printf("\n};\n\nstatic const lv_font_fmt_txt_glyph_dsc_t %s_glyphs[] = {\n    {0},\n", name);
     for (unsigned i = 0; i < count; i++) {
         Glyph g = glyphs[i];
@@ -85,8 +87,12 @@ int main(int argc, char **argv)
     printf("const lv_font_t %s = {\n", name);
     printf("    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt, .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,\n");
     printf("    .line_height = %u, .base_line = %u, .static_bitmap = 1,\n", size * 5 / 4, size / 5);
-    // Montserrat supplies the LV_SYMBOL icons at the same size.
-    printf("    .dsc = &%s_data, .fallback = &lv_font_montserrat_%u,\n};\n\n", name, size);
+    // The last part falls back to Montserrat, which supplies the LV_SYMBOL icons at the same size.
+    if (argc == 6) {
+        printf("    .dsc = &%s_data, .fallback = &%s,\n};\n\n", name, argv[5]);
+    } else {
+        printf("    .dsc = &%s_data, .fallback = &lv_font_montserrat_%u,\n};\n\n", name, size);
+    }
     FT_Done_Face(face);
     FT_Done_FreeType(library);
     return 0;

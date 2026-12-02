@@ -7,6 +7,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
+#include "host/ble_store.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "esp_log.h"
@@ -127,6 +128,31 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     if (event->type == BLE_GAP_EVENT_CONNECT) {
         report(event->connect.status, event->connect.conn_handle, 0);
     }
+    if (event->type == BLE_GAP_EVENT_REPEAT_PAIRING) {
+        // The camera forgot an earlier attempt's bond; drop ours so it can pair afresh.
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        ESP_LOGI("nikon", "repeat pairing, old bond deleted");
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
+    if (event->type == BLE_GAP_EVENT_DISCONNECT && event->disconnect.conn.conn_handle == camera_conn) {
+        ESP_LOGI("nikon", "camera disconnected, reason 0x%x", event->disconnect.reason);
+    }
+    if (event->type == BLE_GAP_EVENT_ENC_CHANGE) {
+        ESP_LOGI("nikon", "encryption status %d", event->enc_change.status);
+        if (event->enc_change.conn_handle == camera_conn) {
+            report(event->enc_change.status, event->enc_change.conn_handle, 0);
+        }
+    }
+    if (event->type == BLE_GAP_EVENT_PASSKEY_ACTION) {
+        ESP_LOGI("nikon", "passkey action %d", event->passkey.params.action);
+        if (event->passkey.params.action == BLE_SM_IOACT_NUMCMP) {
+            struct ble_sm_io entry = {.action = BLE_SM_IOACT_NUMCMP, .numcmp_accept = 1};
+            ble_sm_inject_io(event->passkey.conn_handle, &entry);
+        }
+    }
     if (event->type == BLE_GAP_EVENT_NOTIFY_RX &&
         event->notify_rx.conn_handle == camera_indication_conn &&
         event->notify_rx.attr_handle == camera_pair_handle) {
@@ -166,18 +192,24 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
     if (arg) {
         const uint32_t wanted = camera_search_id;
+        bool service = false;
         for (size_t i = 0; i < fields.num_uuids128; i++) {
-            if (ble_uuid_cmp(&fields.uuids128[i].u, &nikon_service.u)) {
-                continue;
-            }
-            uint32_t advertised_id = 0;
-            if (fields.mfg_data_len >= 6 && fields.mfg_data[0] == 0x99 && fields.mfg_data[1] == 0x03) {
-                memcpy(&advertised_id, fields.mfg_data + 2, sizeof(advertised_id));
-            }
-            if ((!wanted && !fields.mfg_data_len) || (wanted && wanted == advertised_id)) {
-                xQueueSend(camera_peers, &event->disc.addr, 0);
-            }
-            break;
+            service |= ble_uuid_cmp(&fields.uuids128[i].u, &nikon_service.u) == 0;
+        }
+        uint32_t advertised_id = 0;
+        const bool nikon = fields.mfg_data_len >= 6 && fields.mfg_data[0] == 0x99 && fields.mfg_data[1] == 0x03;
+        if (nikon) {
+            memcpy(&advertised_id, fields.mfg_data + 2, sizeof(advertised_id));
+        }
+        if (service || nikon) {
+            ESP_LOGI("nikon", "advert service=%d mfg_len=%u id=%08lx wanted=%08lx", service,
+                     fields.mfg_data_len, (unsigned long)advertised_id, (unsigned long)wanted);
+        }
+        // NimBLE reports the advert and the scan response separately, and a paired Zf may carry
+        // its Nikon manufacturer data in a packet without the service UUID, so reconnect matches
+        // on the remote id alone.
+        if ((!wanted && service && !fields.mfg_data_len) || (wanted && nikon && wanted == advertised_id)) {
+            xQueueSend(camera_peers, &event->disc.addr, 0);
         }
         return 0;
     }
@@ -540,9 +572,25 @@ static int wrote_cb(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+// A Zf that has saved the remote refuses writes until the link is encrypted. Like NimBLE-Arduino
+// (used by furble), answer that refusal by securing the link and writing once more.
 static bool write_confirmed(uint16_t handle, const uint8_t *bytes, size_t size)
 {
-    return write_confirmed_on(camera_conn, handle, bytes, size);
+    Result result = {0};
+    xQueueReset(completed);
+    if (ble_gattc_write_flat(camera_conn, handle, bytes, size, wrote_cb, NULL) == 0 &&
+        wait_for_result(&result, 1500)) {
+        return true;
+    }
+    ESP_LOGI("nikon", "write 0x%04x status 0x%x", handle, result.status);
+    if (result.status != BLE_HS_ATT_ERR(BLE_ATT_ERR_INSUFFICIENT_AUTHEN) &&
+        result.status != BLE_HS_ATT_ERR(BLE_ATT_ERR_INSUFFICIENT_ENC)) {
+        return false;
+    }
+    xQueueReset(completed);
+    bool secured = ble_gap_security_initiate(camera_conn) == 0 && wait_for_result(&result, 8000);
+    ESP_LOGI("nikon", "security %s, status 0x%x", secured ? "ok" : "failed", result.status);
+    return secured && write_confirmed_on(camera_conn, handle, bytes, size);
 }
 
 static bool find_nikon_char(Result service, const ble_uuid_t *uuid, Result *characteristic)
@@ -563,7 +611,7 @@ static bool enable_indications(Result service, Result characteristic)
            write_confirmed(cccd.first, enable, sizeof(enable));
 }
 
-static bool nikon_handshake(uint32_t id)
+static bool nikon_handshake(uint32_t id, uint32_t nonce)
 {
     Result service, pair, status, control;
     xQueueReset(completed);
@@ -573,24 +621,29 @@ static bool nikon_handshake(uint32_t id)
         !find_nikon_char(service, &nikon_pair.u, &pair) ||
         !find_nikon_char(service, &nikon_control.u, &control) ||
         !enable_indications(service, status) || !enable_indications(service, pair)) {
+        ESP_LOGI("nikon", "service discovery or indications failed");
         return false;
     }
     camera_indication_conn = camera_conn;
     camera_pair_handle = pair.first;
     xQueueReset(camera_stages);
     uint8_t hello[17] = {1};
-    uint32_t nonce = esp_random();
     hello[8] = 1;
     memcpy(hello + 9, &id, sizeof(id));
     memcpy(hello + 13, &nonce, sizeof(nonce));
     uint8_t request[17] = {3}, reply[17];
     const uint8_t expected[17] = {2};
-    if (!write_confirmed(pair.first, hello, sizeof(hello)) ||
-        xQueueReceive(camera_stages, reply, pdMS_TO_TICKS(4000)) != pdTRUE ||
-        memcmp(reply, expected, sizeof(expected)) != 0 ||
-        !write_confirmed(pair.first, request, sizeof(request)) ||
-        xQueueReceive(camera_stages, reply, pdMS_TO_TICKS(4000)) != pdTRUE ||
-        reply[0] != 4 || memcmp(reply + 1, request + 1, 8) != 0) {
+    // furble waits up to 10 s per stage; the camera may be slow to store the remote.
+    bool first = write_confirmed(pair.first, hello, sizeof(hello)) &&
+                 xQueueReceive(camera_stages, reply, pdMS_TO_TICKS(10000)) == pdTRUE;
+    ESP_LOGI("nikon", "stage 1 %s reply %02x", first ? "got" : "no", first ? reply[0] : 0);
+    if (!first || memcmp(reply, expected, sizeof(expected)) != 0) {
+        return false;
+    }
+    bool second = write_confirmed(pair.first, request, sizeof(request)) &&
+                  xQueueReceive(camera_stages, reply, pdMS_TO_TICKS(10000)) == pdTRUE;
+    ESP_LOGI("nikon", "stage 2 %s reply %02x", second ? "got" : "no", second ? reply[0] : 0);
+    if (!second || reply[0] != 4 || memcmp(reply + 1, request + 1, 8) != 0) {
         return false;
     }
     camera_control = control.first;
@@ -611,8 +664,12 @@ bool radio_camera_connect(bool pair)
     if (nvs_open("console", NVS_READWRITE, &handle) != ESP_OK) {
         return false;
     }
-    uint32_t id = 0;
-    if (!pair && nvs_get_u32(handle, "nikon_id", &id) != ESP_OK) {
+    // The camera saves the remote as id plus nonce and drops a reconnect whose nonce differs,
+    // so both are kept; pairings made before the nonce was stored must be paired again.
+    uint32_t id = 0, nonce = 0;
+    if (!pair && (nvs_get_u32(handle, "nikon_id", &id) != ESP_OK ||
+                  nvs_get_u32(handle, "nikon_nonce", &nonce) != ESP_OK)) {
+        ESP_LOGI("nikon", "no saved remote, pair first");
         nvs_close(handle);
         return false;
     }
@@ -621,11 +678,13 @@ bool radio_camera_connect(bool pair)
     struct ble_gap_disc_params params = {.filter_duplicates = 1};
     ble_addr_t peer;
     xQueueReset(camera_peers);
-    if (ble_gap_disc(own_type, 5000, &params, gap_event, (void *)1)) {
+    const int32_t scan_ms = pair ? 15000 : 8000;
+    if (ble_gap_disc(own_type, scan_ms, &params, gap_event, (void *)1)) {
         nvs_close(handle);
         return false;
     }
-    bool found = xQueueReceive(camera_peers, &peer, pdMS_TO_TICKS(5150)) == pdTRUE;
+    bool found = xQueueReceive(camera_peers, &peer, pdMS_TO_TICKS(scan_ms + 150)) == pdTRUE;
+    ESP_LOGI("nikon", "%s camera %s", pair ? "pairing" : "reconnect", found ? "found" : "not found");
     if (ble_gap_disc_active()) {
         ble_gap_disc_cancel();
     }
@@ -633,16 +692,21 @@ bool radio_camera_connect(bool pair)
     xQueueReset(completed);
     if (!found || ble_gap_connect(own_type, &peer, 3000, NULL, gap_event, NULL) ||
         !wait_for_result(&connected, 3400)) {
+        ESP_LOGI("nikon", "connect %s", found ? "failed" : "skipped");
         nvs_close(handle);
         return false;
     }
     camera_conn = connected.first;
+    ESP_LOGI("nikon", "connected, id=%08lx", (unsigned long)id);
     if (pair) {
-        id = esp_random() | 1u;
+        // ML-L7 remote ids start with byte 0x01 on the wire (furble); the id is stored little-endian.
+        id = (esp_random() & 0xffffff00u) | 0x01u;
+        nonce = esp_random();
     }
-    bool ok = nikon_handshake(id);
+    bool ok = nikon_handshake(id, nonce);
     if (pair && ok) {
-        ok = nvs_set_u32(handle, "nikon_id", id) == ESP_OK && nvs_commit(handle) == ESP_OK;
+        ok = nvs_set_u32(handle, "nikon_id", id) == ESP_OK &&
+             nvs_set_u32(handle, "nikon_nonce", nonce) == ESP_OK && nvs_commit(handle) == ESP_OK;
     }
     nvs_close(handle);
     if (!ok) {

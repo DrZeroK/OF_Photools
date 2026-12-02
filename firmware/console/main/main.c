@@ -21,7 +21,11 @@ enum {
     ACCENT = 0xb92124, ACCENT_SOFT = 0xffdad7, INK = 0x202024,
     MUTED = 0x59565f, SURFACE = 0xffffff, TRACK = 0xf5f4f7, SWITCH_OFF = 0xdad8df,
     SCREEN_W = 368, SCREEN_H = 448, HEADER = 54, NAV_HEIGHT = 58,
-    LIST_W = 352, FORM_HEIGHT = SCREEN_H - HEADER - NAV_HEIGHT - 4, CARD_H = 112,
+    // shortcut: SCREEN_RADIUS is estimated from the panel photo; measure the AMOLED corner and update it.
+    // Panels inset by EDGE use SCREEN_RADIUS - EDGE so their corners stay concentric with the glass.
+    SCREEN_RADIUS = 44, EDGE = 8, PANEL_RADIUS = SCREEN_RADIUS - EDGE, BACKGROUND = 0xfbe4e6,
+    LIST_W = SCREEN_W - 2 * EDGE, CONTENT_H = SCREEN_H - HEADER - NAV_HEIGHT - 2 * EDGE,
+    FORM_HEIGHT = CONTENT_H, CARD_H = 112,
 };
 
 typedef enum { DIRECT, RELAY, SYNCED } Route;
@@ -88,7 +92,12 @@ static unsigned incoming_skipped;
 static uint32_t image_size, image_received;
 static uint8_t relay_seq;
 static uint8_t relay_caps[LIGHT_LIMIT];
-static lv_obj_t *status, *list, *saver_overlay, *add_text, *saver_text;
+static lv_obj_t *status, *list, *saver_overlay, *camera_box;
+// Broadcast light picker: kind dropdown, six hex digit rollers, channel and group rollers.
+static lv_obj_t *add_kind, *hex_row, *hex_digits[6], *channel_roller, *group_roller;
+static lv_obj_t *rec_label, *rec_ring;
+static bool camera_connected, recording;
+static int64_t rec_started;
 static uint32_t revision[LIGHT_LIMIT];
 static int64_t activity_us, edited_us;
 static qmi8658_dev_t imu;
@@ -299,39 +308,46 @@ static lv_obj_t *header(lv_obj_t *screen, lv_coord_t actions_width)
     status = caption(screen, message, MUTED);
     lv_obj_set_width(status, SCREEN_W - 26 - actions_width);
     lv_label_set_long_mode(status, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_obj_align(status, LV_ALIGN_TOP_LEFT, 12, 16);
+    // Offsets keep the text and the round corner button inside the top screen corners.
+    lv_obj_align(status, LV_ALIGN_TOP_LEFT, 16, 14);
     lv_obj_t *actions = plain_box(screen);
     lv_obj_set_size(actions, actions_width, 46);
-    lv_obj_align(actions, LV_ALIGN_TOP_RIGHT, -8, 4);
+    lv_obj_align(actions, LV_ALIGN_TOP_RIGHT, -EDGE, 6);
     lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(actions, 6, 0);
     return actions;
 }
 
-static void navigation(lv_obj_t *parent, bool settings_selected)
+typedef enum { PAGE_HOME, PAGE_CAMERA, PAGE_SETTINGS } Page;
+static void show_camera(lv_event_t *event);
+
+static void navigation(lv_obj_t *parent, Page selected)
 {
     lv_obj_t *bar = lv_obj_create(parent);
-    lv_obj_set_size(bar, lv_pct(100), NAV_HEIGHT);
-    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, 0);
+    // A floating pill inset by EDGE, so both tabs sit clear of the rounded bottom corners.
+    lv_obj_set_size(bar, LIST_W, NAV_HEIGHT);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -EDGE);
     lv_obj_set_scrollable(bar, false);
     lv_obj_set_style_border_width(bar, 0, 0);
-    lv_obj_set_style_radius(bar, 0, 0);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(bar, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_pad_all(bar, 5, 0);
     lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *lights = button(bar, LV_SYMBOL_LIST "  灯光", close_settings, NULL);
-    lv_obj_t *settings_tab = button(bar, LV_SYMBOL_SETTINGS "  我的", show_settings, NULL);
-    lv_obj_set_width(lights, 170);
-    lv_obj_set_width(settings_tab, 170);
-    lv_obj_t *active = settings_selected ? settings_tab : lights;
-    lv_obj_t *inactive = settings_selected ? lights : settings_tab;
-    lv_obj_set_style_bg_color(active, lv_color_hex(ACCENT_SOFT), 0);
-    lv_obj_set_style_text_color(active, lv_color_hex(ACCENT), 0);
-    lv_obj_set_style_bg_color(inactive, lv_color_hex(SURFACE), 0);
-    lv_obj_set_style_text_color(inactive, lv_color_hex(MUTED), 0);
-    lv_obj_set_clickable(active, false);
+    lv_obj_t *tabs[] = {
+        button(bar, LV_SYMBOL_LIST " 灯光", close_settings, NULL),
+        button(bar, LV_SYMBOL_VIDEO " 相机", show_camera, NULL),
+        button(bar, LV_SYMBOL_SETTINGS " 我的", show_settings, NULL),
+    };
+    for (Page page = PAGE_HOME; page <= PAGE_SETTINGS; page++) {
+        lv_obj_t *tab = tabs[page];
+        lv_obj_set_width(tab, 110);
+        lv_obj_set_style_pad_hor(tab, 0, 0);
+        lv_obj_set_style_bg_color(tab, lv_color_hex(page == selected ? ACCENT_SOFT : SURFACE), 0);
+        lv_obj_set_style_text_color(tab, lv_color_hex(page == selected ? ACCENT : MUTED), 0);
+        lv_obj_set_clickable(tab, page != selected);
+    }
 }
 
 static void card_status(size_t index)
@@ -486,7 +502,7 @@ static void make_card(size_t index)
     lv_obj_set_size(object, lv_pct(100), CARD_H);
     lv_obj_set_scrollable(object, false);
     lv_obj_set_style_pad_all(object, 10, 0);
-    lv_obj_set_style_radius(object, 22, 0);
+    lv_obj_set_style_radius(object, PANEL_RADIUS, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_border_width(object, 0, 0);
 
@@ -599,8 +615,7 @@ static void start_link(LinkJob job)
     link_job = job;
     link_deadline = esp_timer_get_time() + (int64_t)LINK_SECONDS * 1000000;
     phone_ready = false;
-    note(job == LINK_SYNC ? "请在 App 的「我的」连接小灯控台，连接后自动同步。"
-                          : "请在 App 的「我的」连接小灯控台，再发送屏保图片。");
+    note(job == LINK_SYNC ? "等待 App 连接，连接后自动同步" : "等待 App 连接并发送图片");
 }
 
 static void request_scan(lv_event_t *event)
@@ -656,6 +671,8 @@ static void reset_screen(void)
     status = NULL;
     list = NULL;
     saver_overlay = NULL;
+    camera_box = NULL;
+    rec_label = NULL;
     memset(cards, 0, sizeof(cards));
     lv_obj_clean(lv_screen_active());
     touch();
@@ -663,9 +680,9 @@ static void reset_screen(void)
 
 static const char *empty_hint(void)
 {
-    return route == SYNCED ? "点右上角刷新，从手机同步灯库。在 App 的「我的」连接小灯控台。" :
-           route == RELAY  ? "在 App 的「我的」连接小灯控台后，这里显示手机上的灯。" :
-                             "点右上角 + 扫描直连灯，或在「我的」添加广播灯。";
+    return route == SYNCED ? "点右上角同步手机灯库" :
+           route == RELAY  ? "等待手机连接" :
+                             "点右上角 + 扫描灯具";
 }
 
 static void show_home(void)
@@ -684,7 +701,7 @@ static void show_home(void)
     lv_obj_set_style_text_color(scan, lv_color_hex(SURFACE), 0);
 
     list = lv_obj_create(screen);
-    lv_obj_set_size(list, LIST_W, SCREEN_H - HEADER - NAV_HEIGHT - 2);
+    lv_obj_set_size(list, LIST_W, CONTENT_H);
     lv_obj_align(list, LV_ALIGN_TOP_MID, 0, HEADER);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
@@ -704,7 +721,7 @@ static void show_home(void)
         lv_obj_set_style_pad_all(hint, 16, 0);
         lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
     }
-    navigation(screen, false);
+    navigation(screen, PAGE_HOME);
 }
 
 static bool add_light(const Light *light)
@@ -734,59 +751,50 @@ static void add_broadcast(lv_event_t *event)
         note("手机灯库由手机同步，请切到板端直控后添加。");
         return;
     }
-    const char *text = lv_textarea_get_text(add_text);
-    uintptr_t kind = (uintptr_t)lv_event_get_user_data(event);
+    (void)event;
+    unsigned kind = lv_dropdown_get_selected(add_kind);
+    unsigned group = lv_roller_get_selected(group_roller);
     Light light = {.brightness = 50, .kelvin = 5600, .min_kelvin = 2700, .max_kelvin = 6500};
-    unsigned first, second, third, group;
-    char trailing;
-
+    for (size_t i = 0; i < 3; i++) {
+        light.address[i] = lv_roller_get_selected(hex_digits[2 * i]) << 4 |
+                           lv_roller_get_selected(hex_digits[2 * i + 1]);
+    }
+    const uint8_t *a = light.address;
     if (kind == 3) {
-        if (!text[0]) {
-            text = "2E2A00";
-        }
-        if (strlen(text) != 6 || strspn(text, "0123456789abcdefABCDEF") != 6 ||
-            sscanf(text, "%2x%2x%2x", &first, &second, &third) != 3) {
-            note("请输入 6 位精灵 PID，留空为 2E2A00。");
-            return;
-        }
         light.link = ELFIN;
-        light.address[0] = first;
-        light.address[1] = second;
-        light.address[2] = third;
         light.min_kelvin = 2800;
-        snprintf(light.name, sizeof(light.name), "精灵 %02X%02X%02X", first, second, third);
+        snprintf(light.name, sizeof(light.name), "精灵 %02X%02X%02X", a[0], a[1], a[2]);
     } else if (kind == 2) {
-        if (sscanf(text, "%u %u %c", &first, &group, &trailing) != 2 ||
-            first < 1 || first > 100 || group < 1 || group > 6) {
-            note("请输入 MODE2 频道与分组编号。");
-            return;
-        }
         light.link = LYD;
-        light.address[0] = first;
-        light.group = group - 1;
-        snprintf(light.name, sizeof(light.name), "Mi150 CH%u %c", first, 'A' + light.group);
-    } else {
-        if (strlen(text) < 8 || text[6] != ' ' ||
-            strspn(text, "0123456789abcdefABCDEF") != 6 ||
-            sscanf(text, "%2x%2x%2x %u %c", &first, &second, &third, &group, &trailing) != 4 ||
-            group < 1 || group > 8) {
-            note("请输入六位地址，分组为 1 至 8。");
-            return;
-        }
-        light.link = GC;
-        light.address[0] = first;
-        light.address[1] = second;
-        light.address[2] = third;
+        light.address[0] = lv_roller_get_selected(channel_roller) + 1;
+        light.address[1] = light.address[2] = 0;
         light.group = group;
+        snprintf(light.name, sizeof(light.name), "Mi150 CH%u %c", light.address[0], 'A' + group);
+    } else {
+        light.link = GC;
+        light.group = group + 1;
         light.color_capable = kind == 1;
         snprintf(light.name, sizeof(light.name), "%s %02X%02X%02X",
-                 light.color_capable ? "GCA30C" : "GC", first, second, third);
+                 light.color_capable ? "GCA30C" : "GC", a[0], a[1], a[2]);
     }
-    if (add_light(&light)) {
-        lv_textarea_set_text(add_text, "");
-        note(kind == 3 ? "已添加。长按卡片可对码。" : "灯具已添加，可返回灯光控制。");
-    } else {
-        note("地址无效、灯具重复或列表已满。");
+    note(add_light(&light) ? (kind == 3 ? "已添加，长按卡片对码" : "已添加") : "地址无效、重复或已满");
+}
+
+// Shows the rollers the chosen kind needs; the smart sprite starts from its common PID 2E2A00.
+static void add_kind_changed(lv_event_t *event)
+{
+    (void)event;
+    unsigned kind = lv_dropdown_get_selected(add_kind);
+    lv_obj_set_hidden(hex_row, kind == 2);
+    lv_obj_set_hidden(channel_roller, kind != 2);
+    lv_obj_set_hidden(group_roller, kind == 3);
+    lv_roller_set_options(group_roller, kind == 2 ? "A\nB\nC\nD\nE\nF" : "1\n2\n3\n4\n5\n6\n7\n8",
+                          LV_ROLLER_MODE_NORMAL);
+    if (kind == 3) {
+        const uint8_t pid[] = {2, 0xe, 2, 0xa, 0, 0};
+        for (size_t i = 0; i < 6; i++) {
+            lv_roller_set_selected(hex_digits[i], pid[i], LV_ANIM_OFF);
+        }
     }
 }
 
@@ -823,7 +831,7 @@ static void setting_change(lv_event_t *event)
         settings.restore = lv_obj_has_state(target, LV_STATE_CHECKED);
         break;
     case 3:
-        snprintf(settings.saver, sizeof(settings.saver), "%s", lv_textarea_get_text(target));
+        lv_dropdown_get_selected_str(target, settings.saver, sizeof(settings.saver));
         drop_saver();
         break;
     case 4:
@@ -848,7 +856,7 @@ static void request_camera(lv_event_t *event)
     touch();
     if (!shutting_down && !camera_job) {
         camera_job = (uintptr_t)lv_event_get_user_data(event);
-        note("正在连接或操作 Nikon Zf…");
+        note(camera_job <= 2 ? "正在连接相机…" : "发送中…");
     }
 }
 
@@ -877,28 +885,6 @@ static void request_shutdown(lv_event_t *event)
     }
 }
 
-static void keyboard_event(lv_event_t *event)
-{
-    lv_event_code_t code = lv_event_get_code(event);
-    lv_obj_t *keyboard = lv_event_get_user_data(event);
-    if (code == LV_EVENT_FOCUSED) {
-        lv_obj_t *field = lv_event_get_target(event);
-        lv_obj_t *form = lv_obj_get_parent(field);
-        lv_keyboard_set_textarea(keyboard, field);
-        lv_obj_set_hidden(keyboard, false);
-        lv_obj_set_height(form, SCREEN_H - HEADER - 200);
-        lv_obj_update_layout(form);
-        lv_obj_scroll_to_view(field, LV_ANIM_OFF);
-    } else {
-        lv_obj_t *field = lv_keyboard_get_textarea(keyboard);
-        lv_keyboard_set_textarea(keyboard, NULL);
-        lv_obj_set_hidden(keyboard, true);
-        if (field) {
-            lv_obj_set_height(lv_obj_get_parent(field), FORM_HEIGHT);
-        }
-    }
-}
-
 static lv_obj_t *dropdown(lv_obj_t *parent, const char *choices, unsigned value, uintptr_t key)
 {
     lv_obj_t *object = lv_dropdown_create(parent);
@@ -917,14 +903,107 @@ static void form_button(lv_obj_t *form, const char *text, lv_event_cb_t callback
     lv_obj_set_width(button(form, text, callback, (void *)data), lv_pct(100));
 }
 
-static lv_obj_t *text_field(lv_obj_t *form, const char *placeholder, size_t limit)
+static lv_obj_t *roller(lv_obj_t *parent, const char *choices, lv_coord_t width)
 {
-    lv_obj_t *field = lv_textarea_create(form);
-    lv_obj_set_width(field, lv_pct(100));
-    lv_textarea_set_one_line(field, true);
-    lv_textarea_set_max_length(field, limit);
-    lv_textarea_set_placeholder_text(field, placeholder);
-    return field;
+    lv_obj_t *object = lv_roller_create(parent);
+    lv_roller_set_options(object, choices, LV_ROLLER_MODE_NORMAL);
+    lv_roller_set_visible_row_count(object, 3);
+    lv_obj_set_width(object, width);
+    lv_obj_set_style_border_width(object, 0, 0);
+    lv_obj_set_style_bg_color(object, lv_color_hex(TRACK), 0);
+    return object;
+}
+
+// The white page panel below the header, concentric with the screen corners.
+static lv_obj_t *page_panel(lv_obj_t *screen)
+{
+    lv_obj_t *form = lv_obj_create(screen);
+    lv_obj_set_size(form, LIST_W, FORM_HEIGHT);
+    lv_obj_align(form, LV_ALIGN_TOP_MID, 0, HEADER);
+    lv_obj_set_style_bg_color(form, lv_color_hex(SURFACE), 0);
+    lv_obj_set_style_border_width(form, 0, 0);
+    lv_obj_set_style_radius(form, PANEL_RADIUS, 0);
+    lv_obj_set_style_pad_all(form, 12, 0);
+    lv_obj_set_style_pad_row(form, 10, 0);
+    return form;
+}
+
+// Rounded rectangles concentric with the panel: panel radius minus its padding.
+static lv_obj_t *camera_button(const char *text, unsigned fill, unsigned ink, uintptr_t job)
+{
+    lv_obj_t *object = button(camera_box, text, request_camera, (void *)job);
+    lv_obj_set_size(object, lv_pct(100), 104);
+    lv_obj_set_style_radius(object, PANEL_RADIUS - 12, 0);
+    lv_obj_set_style_bg_color(object, lv_color_hex(fill), 0);
+    lv_obj_set_style_text_color(object, lv_color_hex(ink), 0);
+    return object;
+}
+
+static void rec_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    if (rec_label && recording) {
+        unsigned seconds = (esp_timer_get_time() - rec_started) / 1000000;
+        char text[40];
+        snprintf(text, sizeof(text), "● REC %02u:%02u:%02u", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        lv_label_set_text(rec_label, text);
+    }
+}
+
+// A red ring along the rounded screen edge while recording; on the top layer so it survives page changes.
+static void show_recording(void)
+{
+    if (!rec_ring) {
+        rec_ring = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(rec_ring, SCREEN_W, SCREEN_H);
+        lv_obj_center(rec_ring);
+        lv_obj_set_style_bg_opa(rec_ring, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_color(rec_ring, lv_color_hex(0xff2d2d), 0);
+        lv_obj_set_style_border_width(rec_ring, 8, 0);
+        lv_obj_set_style_radius(rec_ring, SCREEN_RADIUS, 0);
+        lv_obj_set_clickable(rec_ring, false);
+        lv_obj_set_scrollable(rec_ring, false);
+        lv_timer_create(rec_tick, 250, NULL);
+    }
+    lv_obj_set_hidden(rec_ring, !recording);
+}
+
+// Pair or reconnect until the camera answers, then shutter above a record button that turns into stop.
+static void fill_camera(void)
+{
+    lv_obj_clean(camera_box);
+    rec_label = NULL;
+    lv_obj_set_flex_flow(camera_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(camera_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(camera_box, 14, 0);
+    if (!camera_connected) {
+        lv_obj_t *pair = button(camera_box, LV_SYMBOL_BLUETOOTH " 配对尼康", request_camera, (void *)1);
+        lv_obj_set_width(pair, lv_pct(90));
+        lv_obj_set_style_bg_color(pair, lv_color_hex(ACCENT), 0);
+        lv_obj_set_style_text_color(pair, lv_color_hex(SURFACE), 0);
+        lv_obj_set_width(button(camera_box, LV_SYMBOL_REFRESH " 重新连接", request_camera, (void *)2), lv_pct(90));
+        return;
+    }
+    camera_button("拍照", TRACK, INK, 3);
+    if (recording) {
+        camera_button(LV_SYMBOL_STOP " 停止", ACCENT, SURFACE, 4);
+        rec_label = caption(camera_box, "", 0xff2d2d);
+        rec_tick(NULL);
+    } else {
+        camera_button("● 录像", ACCENT_SOFT, ACCENT, 4);
+    }
+}
+
+static void show_camera(lv_event_t *event)
+{
+    (void)event;
+    reset_screen();
+    lv_obj_t *screen = lv_screen_active();
+    header(screen, 0);
+    camera_box = page_panel(screen);
+    lv_obj_set_scrollable(camera_box, false);
+    fill_camera();
+    navigation(screen, PAGE_CAMERA);
 }
 
 static void show_settings(lv_event_t *event)
@@ -935,15 +1014,8 @@ static void show_settings(lv_event_t *event)
     lv_obj_t *off = button(header(screen, 118), LV_SYMBOL_POWER " 关机", request_shutdown, NULL);
     lv_obj_set_style_text_color(off, lv_color_hex(ACCENT), 0);
 
-    lv_obj_t *form = lv_obj_create(screen);
-    lv_obj_set_size(form, LIST_W, FORM_HEIGHT);
-    lv_obj_align(form, LV_ALIGN_TOP_MID, 0, HEADER);
+    lv_obj_t *form = page_panel(screen);
     lv_obj_set_flex_flow(form, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_style_bg_color(form, lv_color_hex(SURFACE), 0);
-    lv_obj_set_style_border_width(form, 0, 0);
-    lv_obj_set_style_radius(form, 22, 0);
-    lv_obj_set_style_pad_all(form, 12, 0);
-    lv_obj_set_style_pad_row(form, 10, 0);
 
     caption(form, "控制方式", ACCENT);
     dropdown(form, "板端直控\n手机转发\n手机灯库（同步后板端直控）", requested_route, 4);
@@ -958,9 +1030,17 @@ static void show_settings(lv_event_t *event)
     dropdown(form, "无操作 15 秒后\n无操作 30 秒后\n无操作 1 分钟后\n无操作 2 分钟后\n"
                    "无操作 5 分钟后\n无操作 10 分钟后\n不进入屏保", seconds, 5);
     dropdown(form, "显示文字\n显示图片", settings.saver_image, 6);
-    saver_text = text_field(form, "屏保文字", sizeof(settings.saver) - 1);
-    lv_textarea_set_text(saver_text, settings.saver);
-    lv_obj_add_event_cb(saver_text, setting_change, LV_EVENT_VALUE_CHANGED, (void *)3);
+    // A text saved by older firmware stays selectable as the first choice.
+    const char *presets = "LightHub\n元火摄影\n拍摄中\n请勿打扰\nON AIR";
+    lv_obj_t *saver_text = dropdown(form, presets, 0, 3);
+    int32_t index = lv_dropdown_get_option_index(saver_text, settings.saver);
+    if (index < 0) {
+        char texts[sizeof(settings.saver) + 64];
+        snprintf(texts, sizeof(texts), "%s\n%s", settings.saver, presets);
+        lv_dropdown_set_options(saver_text, texts);
+        index = 0;
+    }
+    lv_dropdown_set_selected(saver_text, index);
     form_button(form, LV_SYMBOL_IMAGE "  从手机接收图片", request_link, LINK_IMAGE);
 
     caption(form, "使用偏好", ACCENT);
@@ -975,30 +1055,35 @@ static void show_settings(lv_event_t *event)
     lv_obj_add_event_cb(restore, setting_change, LV_EVENT_VALUE_CHANGED, (void *)2);
 
     caption(form, "添加广播灯", ACCENT);
-    lv_obj_t *help = caption(form, "影器 1A2B3C 2，MODE2 12 1，精灵 2E2A00", MUTED);
-    lv_obj_set_width(help, lv_pct(100));
-    lv_label_set_long_mode(help, LV_LABEL_LONG_WRAP);
-    add_text = text_field(form, "地址或频道，加分组", 12);
-    lv_textarea_set_accepted_chars(add_text, "0123456789ABCDEFabcdef ");
-    form_button(form, "添加影器白光灯", add_broadcast, 0);
-    form_button(form, "添加 GCA30C", add_broadcast, 1);
-    form_button(form, "添加 Mi150 MODE2", add_broadcast, 2);
-    form_button(form, "添加智能精灵", add_broadcast, 3);
+    add_kind = dropdown(form, "影器白光灯\nGCA30C 彩光\nMi150 MODE2\n智能精灵", 0, 7);
+    lv_obj_add_event_cb(add_kind, add_kind_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    hex_row = plain_box(form);
+    lv_obj_set_size(hex_row, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(hex_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hex_row, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    for (size_t i = 0; i < 6; i++) {
+        hex_digits[i] = roller(hex_row, "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nA\nB\nC\nD\nE\nF", 48);
+    }
+    lv_obj_t *pick_row = plain_box(form);
+    lv_obj_set_size(pick_row, lv_pct(100), LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(pick_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(pick_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(pick_row, 10, 0);
+    static char channels[100 * 4];
+    if (!channels[0]) {
+        for (unsigned c = 1, used = 0; c <= 100; c++) {
+            used += snprintf(channels + used, sizeof(channels) - used, c < 100 ? "%u\n" : "%u", c);
+        }
+    }
+    channel_roller = roller(pick_row, channels, 96);
+    group_roller = roller(pick_row, "", 72);
+    lv_obj_t *add = button(pick_row, LV_SYMBOL_PLUS " 添加", add_broadcast, NULL);
+    lv_obj_set_flex_grow(add, 1);
+    lv_obj_set_style_bg_color(add, lv_color_hex(ACCENT), 0);
+    lv_obj_set_style_text_color(add, lv_color_hex(SURFACE), 0);
+    add_kind_changed(NULL);
 
-    caption(form, "尼康相机", ACCENT);
-    form_button(form, "配对 Nikon Zf", request_camera, 1);
-    form_button(form, "重新连接相机", request_camera, 2);
-    form_button(form, "拍照", request_camera, 3);
-    form_button(form, "开始或停止录像", request_camera, 4);
-
-    navigation(screen, true);
-    lv_obj_t *keyboard = lv_keyboard_create(screen);
-    lv_obj_set_height(keyboard, 196);
-    lv_obj_set_hidden(keyboard, true);
-    lv_obj_add_event_cb(add_text, keyboard_event, LV_EVENT_FOCUSED, keyboard);
-    lv_obj_add_event_cb(saver_text, keyboard_event, LV_EVENT_FOCUSED, keyboard);
-    lv_obj_add_event_cb(keyboard, keyboard_event, LV_EVENT_READY, keyboard);
-    lv_obj_add_event_cb(keyboard, keyboard_event, LV_EVENT_CANCEL, keyboard);
+    navigation(screen, PAGE_SETTINGS);
 }
 
 static void init_motion_and_power(void)
@@ -1625,11 +1710,7 @@ void app_main(void)
     lv_display_set_theme(display, lv_theme_default_init(display, lv_color_hex(ACCENT),
                          lv_color_hex(ACCENT), false, &ui_body_font));
     lv_obj_t *screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(0xf8dad6), 0);
-    lv_obj_set_style_bg_grad_color(screen, lv_color_hex(0xf8f5f4), 0);
-    lv_obj_set_style_bg_grad_dir(screen, LV_GRAD_DIR_VER, 0);
-    lv_obj_set_style_bg_main_stop(screen, 0, 0);
-    lv_obj_set_style_bg_grad_stop(screen, 230, 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(BACKGROUND), 0);
     lv_obj_set_style_text_font(screen, &ui_body_font, 0);
     lv_obj_set_style_text_color(screen, lv_color_hex(INK), 0);
     lv_obj_set_scrollable(screen, false);
@@ -1680,8 +1761,19 @@ void app_main(void)
             bool ok = camera <= 2 ? radio_camera_connect(camera == 1) : radio_camera_trigger(camera == 4);
             bsp_display_lock(0);
             camera_job = 0;
-            note(ok ? (camera <= 2 ? "尼康相机已连接。" : "已发送相机指令。") :
-                 "相机指令失败，请检查遥控模式。");
+            if (camera <= 2 || !ok) {
+                camera_connected = ok;
+                recording = false;
+            } else if (camera == 4) {
+                recording = !recording;
+                rec_started = esp_timer_get_time();
+            }
+            show_recording();
+            note(!ok ? "相机无响应，请重新连接" : camera <= 2 ? "相机已连接" :
+                 camera == 3 ? "已拍照" : recording ? "录像中" : "录像已停止");
+            if (camera_box) {
+                fill_camera();
+            }
             bsp_display_unlock();
         } else if (scan) {
             run_scan();
