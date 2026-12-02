@@ -211,6 +211,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
     if (event->type == BLE_GAP_EVENT_DISCONNECT && event->disconnect.conn.conn_handle == camera_conn) {
         ESP_LOGI("nikon", "camera disconnected, reason 0x%x", event->disconnect.reason);
+        // The handle may be reused by a lamp; never treat it as the camera again.
+        camera_control = 0;
+        camera_conn = BLE_HS_CONN_HANDLE_NONE;
+        camera_indication_conn = BLE_HS_CONN_HANDLE_NONE;
     }
     if (event->type == BLE_GAP_EVENT_ENC_CHANGE) {
         ESP_LOGI("nikon", "encryption status %d", event->enc_change.status);
@@ -365,10 +369,18 @@ static bool same_lamp(const Session *session, const Light *light)
 
 // Returns the lamp's live session, else a free slot; when all are busy the least recently used
 // lamp is disconnected so any number of GATT lamps can share the controller's connections.
+static bool camera_live(void)
+{
+    struct ble_gap_conn_desc descriptor;
+    return camera_conn != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(camera_conn, &descriptor) == 0;
+}
+
+// Lamps and the camera share CONFIG_BT_NIMBLE_MAX_CONNECTIONS (= MAX_SESSIONS) links.
 static Session *session_for(const Light *light)
 {
     Session *slot = NULL, *oldest = NULL;
     struct ble_gap_conn_desc descriptor;
+    size_t live = camera_live();
     for (size_t i = 0; i < MAX_SESSIONS; i++) {
         Session *session = &sessions[i];
         if (!session->write || ble_gap_conn_find(session->conn, &descriptor) ||
@@ -381,11 +393,12 @@ static Session *session_for(const Light *light)
         if (same_lamp(session, light) || (session->proxy && link_uses_mesh(light->link))) {
             return session;
         }
+        live++;
         if (!oldest || (int32_t)(session->used - oldest->used) < 0) {
             oldest = session;
         }
     }
-    if (!slot && oldest) {
+    if ((!slot || live >= MAX_SESSIONS) && oldest) {
         ble_gap_terminate(oldest->conn, BLE_ERR_REM_USER_CONN_TERM);
         oldest->write = oldest->notify = 0;
         vTaskDelay(pdMS_TO_TICKS(150));
@@ -768,6 +781,23 @@ bool radio_camera_connect(bool pair)
     ESP_LOGI("nikon", "%s camera %s", pair ? "pairing" : "reconnect", found ? "found" : "not found");
     if (ble_gap_disc_active()) {
         ble_gap_disc_cancel();
+    }
+    // Free the least recently used lamp link if lamps hold every connection.
+    Session *oldest = NULL;
+    size_t live = 0;
+    struct ble_gap_conn_desc lamp;
+    for (size_t i = 0; i < MAX_SESSIONS; i++) {
+        if (sessions[i].write && ble_gap_conn_find(sessions[i].conn, &lamp) == 0) {
+            live++;
+            if (!oldest || (int32_t)(sessions[i].used - oldest->used) < 0) {
+                oldest = &sessions[i];
+            }
+        }
+    }
+    if (found && live >= MAX_SESSIONS) {
+        ble_gap_terminate(oldest->conn, BLE_ERR_REM_USER_CONN_TERM);
+        oldest->write = oldest->notify = 0;
+        vTaskDelay(pdMS_TO_TICKS(150));
     }
     Result connected;
     xQueueReset(completed);

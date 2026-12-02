@@ -32,8 +32,10 @@ bool light_from_name(Light *light, const char *name, size_t size)
         if (!starts(name, size, brands[i].prefix)) {
             continue;
         }
+        // Ulanzi and Yongnuo lamps found by scan are RGB, as the Android scan assumes too.
         *light = (Light){.link = brands[i].link, .brightness = 50, .kelvin = 5600,
-                         .min_kelvin = 2700, .max_kelvin = 6500};
+                         .min_kelvin = 2700, .max_kelvin = 6500,
+                         .color_capable = brands[i].link == ULANZI || brands[i].link == YONGNUO};
         for (size_t j = 0; j < size && j < NAME_SIZE - 1; j++) {
             light->name[j] = name[j] >= 32 && name[j] <= 126 ? name[j] : '?';
             // MOLUS X100 / PL105 uses the fixed control address 0x8003 when the allocator is silent.

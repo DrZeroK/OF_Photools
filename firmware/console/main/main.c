@@ -4,6 +4,7 @@
 #include "saver.h"
 #include "ui_assets.h"
 #include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -15,21 +16,24 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 enum { BRIGHTNESS_MIN = 1, MAX_STATUS = 160, LINK_SECONDS = 180 };
+enum { DISPLAY_MIN = 10, DISPLAY_DEFAULT = 50, DISPLAY_MAX = 100 };
 enum {
-    ACCENT = 0xb92124, ACCENT_SOFT = 0xffdad7, INK = 0x202024,
-    MUTED = 0x59565f, SURFACE = 0xffffff, TRACK = 0xf5f4f7, SWITCH_OFF = 0xdad8df,
-    SCREEN_W = 368, SCREEN_H = 448, HEADER = 54, NAV_HEIGHT = 58,
-    // shortcut: SCREEN_RADIUS is estimated from the panel photo; measure the AMOLED corner and update it.
-    // Panels inset by EDGE use SCREEN_RADIUS - EDGE so their corners stay concentric with the glass.
-    SCREEN_RADIUS = 44, EDGE = 8, PANEL_RADIUS = SCREEN_RADIUS - EDGE, BACKGROUND = 0xfbe4e6,
-    LIST_W = SCREEN_W - 2 * EDGE, CONTENT_H = SCREEN_H - HEADER - NAV_HEIGHT - 2 * EDGE,
+    ACCENT = 0xff7377, ACCENT_FILL = 0x9e292d, ACCENT_SOFT = 0x42171c, INK = 0xeeeeef,
+    MUTED = 0xa7a7b0, SURFACE = 0x111114, TRACK = 0x222226, SWITCH_OFF = 0x36363c,
+    SCREEN_W = 368, SCREEN_H = 448, SCREEN_RADIUS = 58, BACKGROUND = 0x000000,
+    HEADER = 64, NAV_HEIGHT = 58, NAV_INSET = 12, EDGE = 8,
+    PANEL_RADIUS = SCREEN_RADIUS - EDGE, PANEL_PAD = 12,
+    CALIBRATION_RADIUS_MAX = 100,
+    LIST_W = SCREEN_W - 2 * EDGE, CONTENT_H = SCREEN_H - HEADER - NAV_HEIGHT - NAV_INSET - EDGE,
     FORM_HEIGHT = CONTENT_H, CARD_H = 112,
 };
 
 typedef enum { DIRECT, RELAY, SYNCED } Route;
-typedef enum { LINK_NONE, LINK_SYNC, LINK_IMAGE } LinkJob;
+// LINK_CLOSING keeps the link up briefly so the final Ack reaches the phone before it closes.
+typedef enum { LINK_NONE, LINK_SYNC, LINK_IMAGE, LINK_CLOSING } LinkJob;
 
 // Version 1 layout, read once to migrate settings saved by the previous firmware.
 typedef struct {
@@ -71,10 +75,15 @@ typedef struct {
 
 static const uint16_t saver_choices[] = {15, 30, 60, 120, 300, 600, 0};
 static Settings settings = {.version = 2, .restore = 1, .saver = "LightHub", .saver_seconds = 30};
+static uint8_t display_brightness = DISPLAY_DEFAULT;
 static Lamp lamps[LIGHT_LIMIT];
 static Lamp kept[2][LIGHT_LIMIT]; // DIRECT and SYNCED lists while the other route is on screen
 static size_t kept_count[2];
 static uint8_t pending[LIGHT_LIMIT];
+// Relay lamps: settings changed while off, sent along with the next power-on.
+static uint8_t off_edits[LIGHT_LIMIT];
+// Relay sequence a lamp's last command timed out on; a later Ack for it clears the failure.
+static uint8_t late_seq[LIGHT_LIMIT], timed_out_seq;
 static int8_t failure[LIGHT_LIMIT];
 static Card cards[LIGHT_LIMIT];
 static size_t lamp_count;
@@ -99,13 +108,18 @@ static lv_obj_t *status, *list, *saver_overlay, *camera_box;
 // Broadcast light picker: kind dropdown, six hex digit rollers, channel and group rollers.
 static lv_obj_t *add_kind, *hex_row, *hex_digits[6], *channel_roller, *group_roller;
 static lv_obj_t *rec_label, *rec_ring;
+static lv_obj_t *corner_ring;
+static int32_t calibration_radius = SCREEN_RADIUS;
 static bool camera_connected, recording;
 static int64_t rec_started;
 static uint32_t revision[LIGHT_LIMIT];
 static int64_t activity_us, edited_us;
 static qmi8658_dev_t imu;
 static char message[MAX_STATUS] = "点右上角 + 扫描直连灯，或在「我的」添加广播灯。";
-static i2c_master_dev_handle_t pmu;
+static i2c_master_dev_handle_t pmu, rtc;
+static lv_obj_t *center_time, *center_date, *center_battery, *center_phone;
+static int64_t center_updated_us;
+static bool settings_page;
 
 static void note(const char *text)
 {
@@ -186,6 +200,11 @@ static void load_settings(void)
         return;
     }
     can_save = true;
+    uint8_t brightness;
+    if (nvs_get_u8(store, "screen_pct", &brightness) == ESP_OK &&
+        brightness >= DISPLAY_MIN && brightness <= DISPLAY_MAX) {
+        display_brightness = brightness;
+    }
     static Settings saved;
     bool seconds_ok = false;
     if (!read_settings(&saved)) {
@@ -227,6 +246,7 @@ static bool save_settings(void)
         settings.synced[i] = i < settings.synced_count ? synced[i].light : (Light){0};
     }
     return can_save && nvs_set_blob(store, "settings", &settings, sizeof(settings)) == ESP_OK &&
+           nvs_set_u8(store, "screen_pct", display_brightness) == ESP_OK &&
            nvs_commit(store) == ESP_OK;
 }
 
@@ -243,6 +263,14 @@ static void queue_power(size_t index)
 {
     pending[index] &= 1u << BIND;
     queue_change(index, POWER);
+    if (lamps[index].on && phone_mode) {
+        for (Change change = 0; change < 8; change++) {
+            if (off_edits[index] & (1u << change)) {
+                queue_change(index, change);
+            }
+        }
+        off_edits[index] = 0;
+    }
     if (lamps[index].on && !phone_mode && lamps[index].light.link == GC) {
         queue_change(index, lamps[index].light.color ? COLOR : TEMPERATURE);
         if (!lamps[index].light.color) {
@@ -254,12 +282,16 @@ static void queue_power(size_t index)
 static void show_home(void);
 static void show_settings(lv_event_t *event);
 static void close_settings(lv_event_t *event);
+static void show_control_center(lv_event_t *event);
 
 static void touch(void)
 {
     activity_us = esp_timer_get_time();
-    if (saver_overlay) {
+    if (saver_overlay && !lv_obj_is_hidden(saver_overlay)) {
         lv_obj_set_hidden(saver_overlay, true);
+        if (corner_ring) {
+            lv_obj_set_style_radius(lv_screen_active(), 0, 0);
+        }
     }
 }
 
@@ -308,29 +340,41 @@ static lv_obj_t *plain_box(lv_obj_t *parent)
 // One header row replaces the page titles: a scrolling status line on the left, actions on the right.
 static lv_obj_t *header(lv_obj_t *screen, lv_coord_t actions_width)
 {
+    enum { LEFT_INSET = 26, RIGHT_INSET = 14, ACTION_GAP = 8 };
     status = caption(screen, message, MUTED);
-    lv_obj_set_width(status, SCREEN_W - 26 - actions_width);
+    lv_obj_set_width(status, SCREEN_W - LEFT_INSET - RIGHT_INSET - ACTION_GAP - actions_width);
     lv_label_set_long_mode(status, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    // Offsets keep the text and the round corner button inside the top screen corners.
-    lv_obj_align(status, LV_ALIGN_TOP_LEFT, 16, 14);
+    lv_obj_align(status, LV_ALIGN_TOP_LEFT, LEFT_INSET, 16);
+    lv_obj_t *edge = plain_box(screen);
+    lv_obj_set_size(edge, SCREEN_W, 11);
+    lv_obj_align(edge, LV_ALIGN_TOP_MID, 0, 0);
+    lv_obj_set_press_lock(edge, true);
+    lv_obj_add_event_cb(edge, show_control_center, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *handle = plain_box(edge);
+    lv_obj_set_size(handle, 54, 5);
+    lv_obj_center(handle);
+    lv_obj_set_clickable(handle, false);
+    lv_obj_set_style_bg_opa(handle, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(handle, lv_color_hex(SWITCH_OFF), 0);
+    lv_obj_set_style_radius(handle, LV_RADIUS_CIRCLE, 0);
     lv_obj_t *actions = plain_box(screen);
     lv_obj_set_size(actions, actions_width, 46);
-    lv_obj_align(actions, LV_ALIGN_TOP_RIGHT, -EDGE, 6);
+    lv_obj_align(actions, LV_ALIGN_TOP_RIGHT, -RIGHT_INSET, 11);
     lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(actions, 6, 0);
     return actions;
 }
 
-typedef enum { PAGE_HOME, PAGE_CAMERA, PAGE_SETTINGS } Page;
+typedef enum { PAGE_HOME, PAGE_SETTINGS } Page;
 static void show_camera(lv_event_t *event);
 
 static void navigation(lv_obj_t *parent, Page selected)
 {
     lv_obj_t *bar = lv_obj_create(parent);
-    // A floating pill inset by EDGE, so both tabs sit clear of the rounded bottom corners.
+    // The pill clears both bottom corners of the display.
     lv_obj_set_size(bar, LIST_W, NAV_HEIGHT);
-    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -EDGE);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -NAV_INSET);
     lv_obj_set_scrollable(bar, false);
     lv_obj_set_style_border_width(bar, 0, 0);
     lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, 0);
@@ -340,12 +384,11 @@ static void navigation(lv_obj_t *parent, Page selected)
     lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_t *tabs[] = {
         button(bar, LV_SYMBOL_LIST " 灯光", close_settings, NULL),
-        button(bar, LV_SYMBOL_VIDEO " 相机", show_camera, NULL),
         button(bar, LV_SYMBOL_SETTINGS " 我的", show_settings, NULL),
     };
     for (Page page = PAGE_HOME; page <= PAGE_SETTINGS; page++) {
         lv_obj_t *tab = tabs[page];
-        lv_obj_set_width(tab, 110);
+        lv_obj_set_width(tab, 156);
         lv_obj_set_style_pad_hor(tab, 0, 0);
         lv_obj_set_style_bg_color(tab, lv_color_hex(page == selected ? ACCENT_SOFT : SURFACE), 0);
         lv_obj_set_style_text_color(tab, lv_color_hex(page == selected ? ACCENT : MUTED), 0);
@@ -447,6 +490,8 @@ static void change_color(lv_event_t *event)
         if (!light->color) {
             queue_change(index, BRIGHTNESS);
         }
+    } else if (phone_mode) {
+        off_edits[index] |= 1u << (light->color ? COLOR : TEMPERATURE);
     }
     edited();
     lv_label_set_text(lv_obj_get_child(lv_event_get_target(event), 0), light->color ? "彩光" : "白光");
@@ -482,6 +527,8 @@ static void slider_event(lv_event_t *event)
         }
         if (lamp->on) {
             queue_change(index, change);
+        } else if (phone_mode) {
+            off_edits[index] |= 1u << change;
         }
         edited();
     }
@@ -505,7 +552,7 @@ static void make_card(size_t index)
     lv_obj_t *object = lv_obj_create(list);
     lv_obj_set_size(object, lv_pct(100), CARD_H);
     lv_obj_set_scrollable(object, false);
-    lv_obj_set_style_pad_all(object, 10, 0);
+    lv_obj_set_style_pad_all(object, PANEL_PAD, 0);
     lv_obj_set_style_radius(object, PANEL_RADIUS, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_border_width(object, 0, 0);
@@ -535,7 +582,7 @@ static void make_card(size_t index)
         name_text += 2;
     }
     lv_obj_t *name = caption(object, name_text, INK);
-    lv_obj_set_width(name, LIST_W - 20 - 78 - (lamp->light.color_capable ? 82 : 0));
+    lv_obj_set_width(name, LIST_W - 2 * PANEL_PAD - 78 - (lamp->light.color_capable ? 82 : 0));
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
     lv_obj_align(name, LV_ALIGN_TOP_LEFT, 78, 6);
     lv_obj_add_event_cb(object, card_tap, LV_EVENT_SHORT_CLICKED, key);
@@ -550,7 +597,7 @@ static void make_card(size_t index)
     }
 
     card->slider = lv_slider_create(object);
-    lv_obj_set_size(card->slider, LIST_W - 20 - 74, 44);
+    lv_obj_set_size(card->slider, LIST_W - 2 * PANEL_PAD - 74, 44);
     lv_obj_align(card->slider, LV_ALIGN_BOTTOM_LEFT, 0, 0);
     lv_obj_set_style_radius(card->slider, 12, LV_PART_MAIN);
     lv_obj_set_style_radius(card->slider, 12, LV_PART_INDICATOR);
@@ -568,26 +615,82 @@ static void make_card(size_t index)
     lv_obj_set_size(card->power, 64, 40);
     lv_obj_align(card->power, LV_ALIGN_BOTTOM_RIGHT, 0, -2);
     lv_obj_set_style_bg_color(card->power, lv_color_hex(SWITCH_OFF), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(card->power, lv_color_hex(ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
-    lv_obj_set_style_bg_color(card->power, lv_color_hex(SURFACE), LV_PART_KNOB);
+    lv_obj_set_style_bg_color(card->power, lv_color_hex(ACCENT_FILL), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(card->power, lv_color_hex(INK), LV_PART_KNOB);
     lv_obj_set_ext_click_area(card->power, 6);
     lv_obj_add_event_cb(card->power, toggle_light, LV_EVENT_VALUE_CHANGED, key);
     card_update(index);
 }
 
-static void global_control(lv_event_t *event)
+static void set_group_power(bool turn_on)
 {
     touch();
     if (shutting_down) {
         return;
     }
-    bool turn_on = lv_event_get_user_data(event) != NULL;
+    if (turn_on) {
+        asleep = false;
+    }
     for (size_t i = 0; i < lamp_count; i++) {
         if (in_scope(lamps[i].light.link, scope)) {
             set_power(&lamps[i], turn_on);
             queue_power(i);
             card_update(i);
         }
+    }
+}
+
+static void global_control(lv_event_t *event)
+{
+    set_group_power(lv_event_get_user_data(event) != NULL);
+}
+
+static void poll_boot_button(lv_timer_t *timer)
+{
+    (void)timer;
+    // Require a stable release before accepting the first press after boot.
+    static bool sampled_pressed = true, stable_pressed = true;
+    static int64_t sampled_us;
+    const bool pressed = gpio_get_level(GPIO_NUM_0) == 0;
+    const int64_t now = esp_timer_get_time();
+    if (pressed != sampled_pressed) {
+        sampled_pressed = pressed;
+        sampled_us = now;
+    }
+    if (pressed == stable_pressed || now - sampled_us < 30000) {
+        return;
+    }
+    stable_pressed = pressed;
+    if (!pressed || shutting_down) {
+        return;
+    }
+
+    bool have_lamps = false;
+    bool any_on = false;
+    for (size_t i = 0; i < lamp_count; i++) {
+        if (in_scope(lamps[i].light.link, scope)) {
+            have_lamps = true;
+            any_on |= lamps[i].on;
+        }
+    }
+    if (have_lamps) {
+        set_group_power(!any_on);
+    } else {
+        touch();
+        note("当前范围内没有灯具。");
+    }
+    ESP_LOGI("console", "BOOT key: %s", !have_lamps ? "empty" : any_on ? "off" : "on");
+}
+
+static void start_boot_button(void)
+{
+    const gpio_config_t input = {
+        .pin_bit_mask = 1ULL << GPIO_NUM_0, .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    if (gpio_config(&input) == ESP_OK && lv_timer_create(poll_boot_button, 20, NULL)) {
+        ESP_LOGI("console", "BOOT key ready");
+    } else {
+        ESP_LOGW("console", "BOOT key initialization failed");
     }
 }
 
@@ -659,7 +762,7 @@ static void show_saver(void)
         } else {
             lv_obj_t *label = lv_label_create(saver_overlay);
             lv_label_set_text(label, settings.saver);
-            lv_obj_set_style_text_color(label, lv_color_white(), 0);
+            lv_obj_set_style_text_color(label, lv_color_hex(MUTED), 0);
             lv_obj_set_style_transform_scale(label, 512, 0);
             lv_obj_center(label);
             lv_obj_update_layout(label);
@@ -667,15 +770,26 @@ static void show_saver(void)
             lv_obj_set_style_transform_pivot_y(label, lv_obj_get_height(label) / 2, 0);
         }
     }
+    if (corner_ring && lv_obj_get_style_radius(lv_screen_active(), 0) == 0) {
+        lv_obj_set_style_radius(lv_screen_active(), SCREEN_RADIUS, 0);
+    }
     lv_obj_set_hidden(saver_overlay, false);
 }
 
 static void reset_screen(void)
 {
+    if (corner_ring) {
+        lv_obj_set_style_radius(lv_screen_active(), SCREEN_RADIUS, 0);
+        if (rec_ring) {
+            lv_obj_set_hidden(rec_ring, !recording);
+        }
+    }
+    corner_ring = NULL;
     status = NULL;
     list = NULL;
     saver_overlay = NULL;
     camera_box = NULL;
+    center_time = NULL;
     rec_label = NULL;
     memset(cards, 0, sizeof(cards));
     lv_obj_clean(lv_screen_active());
@@ -692,8 +806,9 @@ static const char *empty_hint(void)
 static void show_home(void)
 {
     reset_screen();
+    settings_page = false;
     lv_obj_t *screen = lv_screen_active();
-    lv_obj_t *actions = header(screen, 196);
+    lv_obj_t *actions = header(screen, 216);
     lv_obj_t *on = button(actions, "全开", global_control, (void *)1);
     lv_obj_set_style_bg_color(on, lv_color_hex(ACCENT_SOFT), 0);
     lv_obj_set_style_text_color(on, lv_color_hex(ACCENT), 0);
@@ -701,8 +816,8 @@ static void show_home(void)
     lv_obj_t *scan = button(actions, route == DIRECT ? LV_SYMBOL_PLUS : LV_SYMBOL_REFRESH, request_scan, NULL);
     lv_obj_set_size(scan, 46, 46);
     lv_obj_set_style_pad_all(scan, 0, 0);
-    lv_obj_set_style_bg_color(scan, lv_color_hex(ACCENT), 0);
-    lv_obj_set_style_text_color(scan, lv_color_hex(SURFACE), 0);
+    lv_obj_set_style_bg_color(scan, lv_color_hex(ACCENT_FILL), 0);
+    lv_obj_set_style_text_color(scan, lv_color_hex(INK), 0);
 
     list = lv_obj_create(screen);
     lv_obj_set_size(list, LIST_W, CONTENT_H);
@@ -918,7 +1033,7 @@ static lv_obj_t *roller(lv_obj_t *parent, const char *choices, lv_coord_t width)
     return object;
 }
 
-// The white page panel below the header, concentric with the screen corners.
+// The page panel below the header, concentric with the screen corners.
 static lv_obj_t *page_panel(lv_obj_t *screen)
 {
     lv_obj_t *form = lv_obj_create(screen);
@@ -927,20 +1042,250 @@ static lv_obj_t *page_panel(lv_obj_t *screen)
     lv_obj_set_style_bg_color(form, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_border_width(form, 0, 0);
     lv_obj_set_style_radius(form, PANEL_RADIUS, 0);
-    lv_obj_set_style_pad_all(form, 12, 0);
+    lv_obj_set_style_clip_corner(form, true, 0);
+    lv_obj_set_style_pad_all(form, PANEL_PAD, 0);
     lv_obj_set_style_pad_row(form, 10, 0);
     return form;
 }
 
 // Rounded rectangles concentric with the panel: panel radius minus its padding.
-static lv_obj_t *camera_button(const char *text, unsigned fill, unsigned ink, uintptr_t job)
+static void camera_button(const char *text, unsigned fill, unsigned ink, uintptr_t job)
 {
     lv_obj_t *object = button(camera_box, text, request_camera, (void *)job);
-    lv_obj_set_size(object, lv_pct(100), 104);
-    lv_obj_set_style_radius(object, PANEL_RADIUS - 12, 0);
+    lv_obj_set_width(object, lv_pct(100));
+    lv_obj_set_flex_grow(object, 1);
+    lv_obj_set_style_radius(object, PANEL_RADIUS - PANEL_PAD, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(fill), 0);
     lv_obj_set_style_text_color(object, lv_color_hex(ink), 0);
-    return object;
+}
+
+typedef struct { int year, month, day, hour, minute; } Clock;
+static lv_obj_t *clock_pickers[5];
+
+static int from_bcd(uint8_t value)
+{
+    return (value & 15) > 9 ? -1 : 10 * (value >> 4) + (value & 15);
+}
+
+static uint8_t to_bcd(int value)
+{
+    return (value / 10 << 4) | (value % 10);
+}
+
+static bool valid_clock(Clock value)
+{
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return value.year >= 2000 && value.year <= 2099 && value.month >= 1 && value.month <= 12 &&
+           value.day >= 1 && value.day <= days[value.month - 1] + (value.month == 2 && value.year % 4 == 0) &&
+           value.hour >= 0 && value.hour < 24 && value.minute >= 0 && value.minute < 60;
+}
+
+static bool read_clock(Clock *value)
+{
+    const uint8_t first = 0x00;
+    uint8_t regs[11];
+    if (!rtc || i2c_master_transmit_receive(rtc, &first, 1, regs, sizeof(regs), 20) != ESP_OK ||
+        (regs[0] & 0x20) || (regs[4] & 0x80)) {
+        return false;
+    }
+    const bool am_pm = (regs[0] & 2) != 0;
+    int hour = from_bcd(regs[6] & (am_pm ? 0x1f : 0x3f));
+    if (am_pm) {
+        if (hour < 1 || hour > 12) {
+            return false;
+        }
+        hour = hour % 12 + ((regs[6] & 0x20) ? 12 : 0);
+    }
+    const int year = from_bcd(regs[10]);
+    const int seconds = from_bcd(regs[4] & 0x7f);
+    const Clock clock = {
+        2000 + year, from_bcd(regs[9] & 0x1f), from_bcd(regs[7] & 0x3f),
+        hour, from_bcd(regs[5] & 0x7f),
+    };
+    if (year > 99 || seconds < 0 || seconds >= 60 || !valid_clock(clock)) {
+        return false;
+    }
+    *value = clock;
+    return true;
+}
+
+static bool write_clock(Clock value)
+{
+    const uint8_t reg = 0x00;
+    uint8_t control;
+    if (!rtc || i2c_master_transmit_receive(rtc, &reg, 1, &control, 1, 20) != ESP_OK) {
+        return false;
+    }
+    struct tm day = {.tm_year = value.year - 1900, .tm_mon = value.month - 1, .tm_mday = value.day};
+    if (mktime(&day) == (time_t)-1) {
+        return false;
+    }
+    const uint8_t mode[] = {reg, control & ~0x22};
+    const uint8_t data[] = {0x04, 0, to_bcd(value.minute), to_bcd(value.hour), to_bcd(value.day),
+                            day.tm_wday, to_bcd(value.month), to_bcd(value.year - 2000)};
+    return i2c_master_transmit(rtc, mode, sizeof(mode), 20) == ESP_OK &&
+           i2c_master_transmit(rtc, data, sizeof(data), 20) == ESP_OK;
+}
+
+static void update_label(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text)) {
+        lv_label_set_text(label, text);
+    }
+}
+
+static void refresh_control_center(void)
+{
+    center_updated_us = esp_timer_get_time();
+    Clock clock;
+    if (read_clock(&clock)) {
+        char time[20], date[30];
+        snprintf(time, sizeof(time), "%02d:%02d", clock.hour, clock.minute);
+        snprintf(date, sizeof(date), "%04d-%02d-%02d", clock.year, clock.month, clock.day);
+        update_label(center_time, time);
+        update_label(center_date, date);
+    } else {
+        update_label(center_time, "--:--");
+        update_label(center_date, rtc ? "点击设置时间" : "时钟不可用");
+    }
+
+    const uint8_t status_reg = 0x00, gauge_reg = 0xa4;
+    uint8_t flags, percent;
+    if (!pmu || i2c_master_transmit_receive(pmu, &status_reg, 1, &flags, 1, 20) != ESP_OK) {
+        update_label(center_battery, "电量不可用");
+    } else if (!(flags & 0x08)) {
+        update_label(center_battery, flags & 0x20 ? "USB 供电" : "未接电池");
+    } else if (i2c_master_transmit_receive(pmu, &gauge_reg, 1, &percent, 1, 20) == ESP_OK && percent <= 100) {
+        char text[24];
+        snprintf(text, sizeof(text), LV_SYMBOL_BATTERY_FULL " %u%%", (unsigned)percent);
+        update_label(center_battery, text);
+    } else {
+        update_label(center_battery, "电量不可用");
+    }
+    update_label(center_phone, relay_connected() ? "手机已连接" : "手机未连接");
+}
+
+static void close_control_center(lv_event_t *event)
+{
+    if (settings_page) {
+        show_settings(event);
+    } else {
+        show_home();
+    }
+}
+
+static void save_clock(lv_event_t *event)
+{
+    touch();
+    const Clock clock = {
+        2000 + lv_roller_get_selected(clock_pickers[0]), 1 + lv_roller_get_selected(clock_pickers[1]),
+        1 + lv_roller_get_selected(clock_pickers[2]), lv_roller_get_selected(clock_pickers[3]),
+        lv_roller_get_selected(clock_pickers[4]),
+    };
+    lv_obj_t *error = lv_event_get_user_data(event);
+    if (!valid_clock(clock)) {
+        lv_label_set_text(error, "请选择有效日期");
+    } else if (!write_clock(clock)) {
+        lv_label_set_text(error, "时钟写入失败");
+    } else {
+        show_control_center(NULL);
+    }
+}
+
+static lv_obj_t *clock_picker(lv_obj_t *row, int first, int count, int selected, int width)
+{
+    char options[500];
+    size_t used = 0;
+    for (int i = 0; i < count; ++i) {
+        used += snprintf(options + used, sizeof(options) - used, i ? "\n%02d" : "%02d", first + i);
+    }
+    lv_obj_t *picker = roller(row, options, width);
+    lv_roller_set_selected(picker, selected - first, LV_ANIM_OFF);
+    return picker;
+}
+
+static void show_clock_settings(lv_event_t *event)
+{
+    (void)event;
+    Clock value = {2026, 1, 1, 0, 0};
+    read_clock(&value);
+    reset_screen();
+    lv_obj_t *screen = lv_screen_active();
+    lv_obj_align(caption(screen, "设置日期和时间", INK), LV_ALIGN_TOP_MID, 0, 30);
+    lv_obj_t *date = plain_box(screen);
+    lv_obj_set_size(date, 300, LV_SIZE_CONTENT);
+    lv_obj_align(date, LV_ALIGN_TOP_MID, 0, 80);
+    lv_obj_set_flex_flow(date, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(date, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    clock_pickers[0] = clock_picker(date, 2000, 100, value.year, 98);
+    clock_pickers[1] = clock_picker(date, 1, 12, value.month, 66);
+    clock_pickers[2] = clock_picker(date, 1, 31, value.day, 66);
+    lv_obj_t *time = plain_box(screen);
+    lv_obj_set_size(time, 200, LV_SIZE_CONTENT);
+    lv_obj_align(time, LV_ALIGN_TOP_MID, 0, 203);
+    lv_obj_set_flex_flow(time, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(time, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    clock_pickers[3] = clock_picker(time, 0, 24, value.hour, 72);
+    caption(time, ":", MUTED);
+    clock_pickers[4] = clock_picker(time, 0, 60, value.minute, 72);
+    lv_obj_t *error = caption(screen, "", ACCENT);
+    lv_obj_align(error, LV_ALIGN_TOP_MID, 0, 320);
+    lv_obj_align(button(screen, "返回", show_control_center, NULL), LV_ALIGN_BOTTOM_MID, -73, -24);
+    lv_obj_align(button(screen, "保存时间", save_clock, error), LV_ALIGN_BOTTOM_MID, 65, -24);
+}
+
+static void show_control_center(lv_event_t *event)
+{
+    (void)event;
+    if (shutting_down) {
+        return;
+    }
+    reset_screen();
+    lv_obj_t *screen = lv_screen_active();
+    center_time = caption(screen, "", INK);
+    lv_obj_align(center_time, LV_ALIGN_TOP_MID, 0, 46);
+    lv_obj_set_style_text_font(center_time, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_transform_scale(center_time, 512, 0);
+    lv_obj_set_style_transform_pivot_x(center_time, lv_pct(50), 0);
+    lv_obj_set_style_transform_pivot_y(center_time, lv_pct(50), 0);
+    lv_obj_t *date = button(screen, "", show_clock_settings, NULL);
+    lv_obj_set_size(date, 218, 42);
+    lv_obj_align(date, LV_ALIGN_TOP_MID, 0, 98);
+    lv_obj_set_clickable(date, rtc != NULL);
+    center_date = lv_obj_get_child(date, 0);
+    center_battery = caption(screen, "", INK);
+    center_phone = caption(screen, "", MUTED);
+    lv_obj_align(center_battery, LV_ALIGN_TOP_MID, -85, 163);
+    lv_obj_align(center_phone, LV_ALIGN_TOP_MID, 85, 163);
+    lv_obj_t *camera = button(screen, LV_SYMBOL_VIDEO "  相机控制", show_camera, NULL);
+    lv_obj_set_size(camera, LIST_W - 16, 118);
+    lv_obj_set_style_radius(camera, PANEL_RADIUS - PANEL_PAD, 0);
+    lv_obj_set_style_bg_color(camera, lv_color_hex(ACCENT_SOFT), 0);
+    lv_obj_set_style_text_color(camera, lv_color_hex(ACCENT), 0);
+    lv_obj_align(camera, LV_ALIGN_TOP_MID, 0, 214);
+    lv_obj_align(button(screen, "返回", close_control_center, NULL), LV_ALIGN_BOTTOM_MID, 0, -24);
+    refresh_control_center();
+}
+
+static void open_control_center(void *data)
+{
+    (void)data;
+    show_control_center(NULL);
+}
+
+static void control_center_gesture(lv_event_t *event)
+{
+    static bool started_at_top;
+    lv_indev_t *input = lv_event_get_target(event);
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+        lv_point_t point;
+        lv_indev_get_point(input, &point);
+        started_at_top = status && point.y <= 42 && (!saver_overlay || lv_obj_is_hidden(saver_overlay));
+    } else if (started_at_top && status && !center_time) {
+        started_at_top = false;
+        lv_indev_wait_release(input);
+        lv_async_call(open_control_center, NULL);
+    }
 }
 
 static void rec_tick(lv_timer_t *timer)
@@ -969,7 +1314,7 @@ static void show_recording(void)
         lv_obj_set_scrollable(rec_ring, false);
         lv_timer_create(rec_tick, 250, NULL);
     }
-    lv_obj_set_hidden(rec_ring, !recording);
+    lv_obj_set_hidden(rec_ring, !recording || corner_ring);
 }
 
 // Pair or reconnect until the camera answers, then shutter above a record button that turns into stop.
@@ -981,16 +1326,13 @@ static void fill_camera(void)
     lv_obj_set_flex_align(camera_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_row(camera_box, 14, 0);
     if (!camera_connected) {
-        lv_obj_t *pair = button(camera_box, LV_SYMBOL_BLUETOOTH " 配对尼康", request_camera, (void *)1);
-        lv_obj_set_width(pair, lv_pct(90));
-        lv_obj_set_style_bg_color(pair, lv_color_hex(ACCENT), 0);
-        lv_obj_set_style_text_color(pair, lv_color_hex(SURFACE), 0);
-        lv_obj_set_width(button(camera_box, LV_SYMBOL_REFRESH " 重新连接", request_camera, (void *)2), lv_pct(90));
+        camera_button(LV_SYMBOL_BLUETOOTH " 配对尼康", ACCENT_FILL, INK, 1);
+        camera_button(LV_SYMBOL_REFRESH " 重新连接", TRACK, INK, 2);
         return;
     }
     camera_button("拍照", TRACK, INK, 3);
     if (recording) {
-        camera_button(LV_SYMBOL_STOP " 停止", ACCENT, SURFACE, 4);
+        camera_button(LV_SYMBOL_STOP " 停止", ACCENT_FILL, INK, 4);
         rec_label = caption(camera_box, "", 0xff2d2d);
         rec_tick(NULL);
     } else {
@@ -1007,13 +1349,63 @@ static void show_camera(lv_event_t *event)
     camera_box = page_panel(screen);
     lv_obj_set_scrollable(camera_box, false);
     fill_camera();
-    navigation(screen, PAGE_CAMERA);
+    lv_obj_align(button(screen, "返回控制中心", show_control_center, NULL), LV_ALIGN_BOTTOM_MID, 0, -15);
+}
+
+static void update_calibration(lv_event_t *event)
+{
+    touch();
+    calibration_radius = lv_slider_get_value(lv_event_get_target(event));
+    lv_obj_set_style_radius(corner_ring, calibration_radius, 0);
+    lv_label_set_text_fmt(lv_event_get_user_data(event), "R = %d px", (int)calibration_radius);
+}
+
+static void show_calibration(lv_event_t *event)
+{
+    (void)event;
+    reset_screen();
+    lv_obj_t *screen = lv_screen_active();
+    if (rec_ring) {
+        lv_obj_set_hidden(rec_ring, true);
+    }
+    // Draw the test outline across the full panel, including radii below the UI radius.
+    lv_obj_set_style_radius(screen, 0, 0);
+    corner_ring = plain_box(screen);
+    lv_obj_set_size(corner_ring, SCREEN_W, SCREEN_H);
+    lv_obj_center(corner_ring);
+    lv_obj_set_clickable(corner_ring, false);
+    lv_obj_set_style_border_color(corner_ring, lv_color_hex(0xff0000), 0);
+    lv_obj_set_style_border_width(corner_ring, 2, 0);
+    lv_obj_set_style_radius(corner_ring, calibration_radius, 0);
+
+    lv_obj_align(caption(screen, "屏幕圆角校准", INK), LV_ALIGN_CENTER, 0, -98);
+    lv_obj_t *value = caption(screen, "", ACCENT);
+    lv_label_set_text_fmt(value, "R = %d px", (int)calibration_radius);
+    lv_obj_align(value, LV_ALIGN_CENTER, 0, -48);
+    lv_obj_t *slider = lv_slider_create(screen);
+    lv_obj_set_size(slider, 280, 24);
+    lv_obj_align(slider, LV_ALIGN_CENTER, 0, 4);
+    lv_slider_set_range(slider, 0, CALIBRATION_RADIUS_MAX);
+    lv_slider_set_value(slider, calibration_radius, LV_ANIM_OFF);
+    lv_obj_add_event_cb(slider, update_calibration, LV_EVENT_VALUE_CHANGED, value);
+    lv_obj_align(caption(screen, "拖动滑块，让红线贴合屏幕四角", INK), LV_ALIGN_CENTER, 0, 56);
+    lv_obj_align(button(screen, "返回设置", show_settings, NULL), LV_ALIGN_CENTER, 0, 117);
+}
+
+static void change_display_brightness(lv_event_t *event)
+{
+    touch();
+    display_brightness = lv_slider_get_value(lv_event_get_target(event));
+    bsp_display_brightness_set(display_brightness);
+    lv_label_set_text_fmt(lv_event_get_user_data(event), "屏幕亮度 %u%%", (unsigned)display_brightness);
+    edited();
 }
 
 static void show_settings(lv_event_t *event)
 {
     (void)event;
     reset_screen();
+    settings_page = true;
     lv_obj_t *screen = lv_screen_active();
     lv_obj_t *off = button(header(screen, 118), LV_SYMBOL_POWER " 关机", request_shutdown, NULL);
     lv_obj_set_style_text_color(off, lv_color_hex(ACCENT), 0);
@@ -1021,6 +1413,17 @@ static void show_settings(lv_event_t *event)
     lv_obj_t *form = page_panel(screen);
     lv_obj_set_flex_flow(form, LV_FLEX_FLOW_COLUMN);
 
+    lv_obj_t *brightness = caption(form, "", INK);
+    lv_obj_set_style_margin_left(brightness, 12, 0);
+    lv_label_set_text_fmt(brightness, "屏幕亮度 %u%%", (unsigned)display_brightness);
+    lv_obj_t *slider = lv_slider_create(form);
+    lv_obj_set_size(slider, lv_pct(92), 20);
+    lv_obj_set_style_margin_hor(slider, 12, 0);
+    lv_obj_set_ext_click_area(slider, 8);
+    lv_slider_set_range(slider, DISPLAY_MIN, DISPLAY_MAX);
+    lv_slider_set_value(slider, display_brightness, LV_ANIM_OFF);
+    lv_obj_add_event_cb(slider, change_display_brightness, LV_EVENT_VALUE_CHANGED, brightness);
+    form_button(form, "屏幕圆角校准", show_calibration, 0);
     caption(form, "控制方式", ACCENT);
     dropdown(form, "板端直控\n手机转发\n手机灯库（同步后板端直控）", requested_route, 4);
     dropdown(form, "全部品牌\n仅影器\n仅轻装时代", scope, 0);
@@ -1083,8 +1486,8 @@ static void show_settings(lv_event_t *event)
     group_roller = roller(pick_row, "", 72);
     lv_obj_t *add = button(pick_row, LV_SYMBOL_PLUS " 添加", add_broadcast, NULL);
     lv_obj_set_flex_grow(add, 1);
-    lv_obj_set_style_bg_color(add, lv_color_hex(ACCENT), 0);
-    lv_obj_set_style_text_color(add, lv_color_hex(SURFACE), 0);
+    lv_obj_set_style_bg_color(add, lv_color_hex(ACCENT_FILL), 0);
+    lv_obj_set_style_text_color(add, lv_color_hex(INK), 0);
     add_kind_changed(NULL);
 
     navigation(screen, PAGE_SETTINGS);
@@ -1097,12 +1500,17 @@ static void init_motion_and_power(void)
     if (!bus) {
         return;
     }
-    const i2c_device_config_t config = {
+    i2c_device_config_t config = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = 0x34, .scl_speed_hz = 400000
     };
     if (i2c_master_probe(bus, config.device_address, 25) == ESP_OK) {
         i2c_master_bus_add_device(bus, &config, &pmu);
     }
+    config.device_address = 0x51;
+    if (i2c_master_probe(bus, config.device_address, 25) == ESP_OK) {
+        i2c_master_bus_add_device(bus, &config, &rtc);
+    }
+    ESP_LOGI("console", "control center sensors: rtc=%d pmu=%d", rtc != NULL, pmu != NULL);
     const uint8_t addresses[] = {QMI8658_ADDRESS_HIGH, QMI8658_ADDRESS_LOW};
     for (size_t i = 0; i < sizeof(addresses); i++) {
         if (i2c_master_probe(bus, addresses[i], 25) == ESP_OK) {
@@ -1451,7 +1859,8 @@ static void read_picture_message(const RelayMessage *message)
             edited();
             drop_saver();
             if (link_job == LINK_IMAGE) {
-                end_link();
+                link_job = LINK_CLOSING;
+                link_deadline = esp_timer_get_time() + 1000000;
             }
         }
         note(ok ? "屏保图片已更新。" : "图片校验或解码失败，请重新发送。");
@@ -1465,7 +1874,19 @@ static void read_picture_message(const RelayMessage *message)
 static void read_phone_message(const RelayMessage *message)
 {
     const uint8_t *data = message->data;
-    if (message->type == 9 && link_job == LINK_SYNC) {
+    if (phone_mode && message->type == 6 && message->size == 2) {
+        // A phone that needed longer than the wait (reconnecting a lamp) still reports the result.
+        for (size_t i = 0; i < lamp_count; i++) {
+            if (late_seq[i] && late_seq[i] == data[0]) {
+                late_seq[i] = 0;
+                if (data[1] == 0) {
+                    failure[i] = 0;
+                    note("已完成");
+                    card_update(i);
+                }
+            }
+        }
+    } else if (message->type == 9 && link_job == LINK_SYNC) {
         read_sync_record(message);
     } else if (message->type >= 0x0a && message->type <= 0x0c) {
         read_picture_message(message);
@@ -1485,6 +1906,8 @@ static void read_phone_message(const RelayMessage *message)
         cursor = 1;
         memset(lamps, 0, sizeof(lamps));
         memset(pending, 0, sizeof(pending));
+        memset(off_edits, 0, sizeof(off_edits));
+        memset(late_seq, 0, sizeof(late_seq));
         memset(failure, 0, sizeof(failure));
         for (size_t i = 0; i < lamp_count; i++) {
             Light *light = &lamps[i].light;
@@ -1577,18 +2000,23 @@ static void poll_link(void)
             phone_list_received = false;
             lamp_count = 0;
             memset(pending, 0, sizeof(pending));
+            memset(off_edits, 0, sizeof(off_edits));
             note("手机已断开，请在 App 中重新连接。");
             if (list) {
                 show_home();
             }
         } else if (link_job) {
+            if (link_job != LINK_CLOSING) {
+                note("手机已断开。");
+            }
             end_link();
-            note("手机已断开。");
         }
     }
     if (link_job && !phone_mode && esp_timer_get_time() > link_deadline) {
+        if (link_job != LINK_CLOSING) {
+            note("等待手机超时，可在「我的」重试。");
+        }
         end_link();
-        note("等待手机超时，可在「我的」重试。");
     }
     RelayMessage incoming_message;
     while (connected && relay_receive(&incoming_message, 0)) {
@@ -1634,10 +2062,18 @@ static bool send_relay_change(const Lamp *lamp, Change change)
     int64_t deadline = esp_timer_get_time() + 4000000;
     RelayMessage reply;
     while (esp_timer_get_time() < deadline && relay_connected()) {
-        if (relay_receive(&reply, 100) && reply.type == 6 && reply.size == 2 && reply.data[0] == sequence) {
+        if (!relay_receive(&reply, 100)) {
+            continue;
+        }
+        if (reply.type == 6 && reply.size == 2 && reply.data[0] == sequence) {
             return reply.data[1] == 0;
         }
+        // Other phone messages (state updates, late Acks) arriving meanwhile are handled, not dropped.
+        bsp_display_lock(0);
+        read_phone_message(&reply);
+        bsp_display_unlock();
     }
+    timed_out_seq = sequence;
     return false;
 }
 
@@ -1710,6 +2146,7 @@ static bool do_one_change(void)
     }
     pending[index] &= ~dispatched;
     uint32_t sent_revision = revision[index];
+    timed_out_seq = 0;
     const int64_t start = esp_timer_get_time();
     bsp_display_unlock();
     bool ok = phone_mode ? send_relay_change(&lamp, change) : radio_send(&lamp, change);
@@ -1720,43 +2157,92 @@ static bool do_one_change(void)
     if (!ok && sent_revision == revision[index]) {
         failure[index] = true;
         pending[index] = 0;
-        note("发送失败，请重试。");
+        note(timed_out_seq ? "手机仍在执行，稍候…" : "发送失败，请重试。");
     }
+    late_seq[index] = ok ? 0 : timed_out_seq;
     if (!cards[index].dragging) {
         card_update(index);
     }
     return true;
 }
 
+static void boot_progress(lv_obj_t *bar, lv_obj_t *label, int percent, const char *stage)
+{
+    bsp_display_lock(0);
+    lv_label_set_text(label, stage);
+    lv_bar_set_value(bar, percent, LV_ANIM_ON);
+    bsp_display_unlock();
+    ESP_LOGI("console", "boot progress=%d%%", percent);
+    // Let the display task render each transition even when initialization is fast.
+    vTaskDelay(pdMS_TO_TICKS(220));
+}
+
 void app_main(void)
 {
-    // Preserve the settings partition on any NVS initialization error.
-    if (nvs_flash_init() == ESP_OK) {
-        load_settings();
-    }
     lv_display_t *display = bsp_display_start();
     if (!display) {
         ESP_LOGE("console", "AMOLED initialization failed");
         return;
     }
-    bsp_display_brightness_set(70);
+    bsp_display_brightness_set(display_brightness);
+    bsp_display_lock(0);
+    lv_display_set_theme(display, lv_theme_default_init(display, lv_color_hex(ACCENT_FILL),
+                         lv_color_hex(ACCENT_FILL), true, &ui_body_font));
+    lv_obj_t *screen = lv_screen_active();
+    lv_obj_set_style_bg_color(lv_layer_bottom(), lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(lv_layer_bottom(), LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(BACKGROUND), 0);
+    lv_obj_set_style_radius(screen, SCREEN_RADIUS, 0);
+    lv_obj_set_style_clip_corner(screen, true, 0);
+    lv_obj_set_style_text_font(screen, &ui_body_font, 0);
+    lv_obj_set_style_text_color(screen, lv_color_hex(INK), 0);
+    lv_obj_set_scrollable(screen, false);
+    lv_obj_set_clickable(screen, true);
+
+    lv_obj_t *title = caption(screen, "元火摄影箱", INK);
+    lv_obj_set_style_text_letter_space(title, 4, 0);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -53);
+    lv_obj_t *bar = lv_bar_create(screen);
+    lv_obj_set_size(bar, 236, 12);
+    lv_obj_align(bar, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(ACCENT_SOFT), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, lv_color_hex(ACCENT), LV_PART_INDICATOR);
+    lv_obj_set_style_anim_duration(bar, 160, 0);
+    lv_obj_t *stage = caption(screen, "", MUTED);
+    lv_obj_align(stage, LV_ALIGN_CENTER, 0, 39);
+    bsp_display_unlock();
+
+    boot_progress(bar, stage, 12, "正在读取设置");
+    // Preserve the settings partition on any NVS initialization error.
+    if (nvs_flash_init() == ESP_OK) {
+        load_settings();
+    }
+    bsp_display_lock(0);
+    bsp_display_brightness_set(display_brightness);
+    bsp_display_unlock();
+    boot_progress(bar, stage, 38, "正在初始化硬件");
     init_motion_and_power();
+    boot_progress(bar, stage, 68, "正在启动蓝牙");
     const bool bluetooth_started = radio_start();
+    boot_progress(bar, stage, 100, bluetooth_started ? "启动完成" : "蓝牙启动失败");
+
     bsp_display_lock(0);
     if (!bluetooth_started) {
         note("蓝牙启动失败。");
     }
-    lv_display_set_theme(display, lv_theme_default_init(display, lv_color_hex(ACCENT),
-                         lv_color_hex(ACCENT), false, &ui_body_font));
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_set_style_bg_color(screen, lv_color_hex(BACKGROUND), 0);
-    lv_obj_set_style_text_font(screen, &ui_body_font, 0);
-    lv_obj_set_style_text_color(screen, lv_color_hex(INK), 0);
-    lv_obj_set_scrollable(screen, false);
     show_home();
+    start_boot_button();
+    lv_indev_t *input = bsp_display_get_input_dev();
+    if (input) {
+        lv_indev_add_event_cb(input, control_center_gesture, LV_EVENT_PRESSED, NULL);
+        lv_indev_add_event_cb(input, control_center_gesture, LV_EVENT_GESTURE_DOWN, NULL);
+    }
     bsp_display_unlock();
-    ESP_LOGI("console", "ready route=%d lamps=%u synced=%u saver=%us",
-             requested_route, (unsigned)lamp_count, (unsigned)kept_count[1], settings.saver_seconds);
+    ESP_LOGI("console", "ready route=%d lamps=%u synced=%u saver=%us display=%u%%",
+             requested_route, (unsigned)lamp_count, (unsigned)kept_count[1], settings.saver_seconds,
+             (unsigned)display_brightness);
 
     while (true) {
         bsp_display_lock(0);
@@ -1765,6 +2251,10 @@ void app_main(void)
         }
         if (!shutting_down) {
             motion_and_saver();
+            if (center_time && (!saver_overlay || lv_obj_is_hidden(saver_overlay)) &&
+                esp_timer_get_time() - center_updated_us >= 1000000) {
+                refresh_control_center();
+            }
         }
         if (dirty && !shutting_down && esp_timer_get_time() - edited_us > 1500000) {
             dirty = false;

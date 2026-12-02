@@ -70,7 +70,8 @@ internal class NikonConnection(private val context: Context) {
         awaitClose { scanner.stopScan(callback) }
     }
 
-    suspend fun openRemote(candidate: NikonCandidate, identity: Int): GattSession {
+    // The camera saves the remote as identity plus nonce and drops a reconnect whose nonce differs.
+    suspend fun openRemote(candidate: NikonCandidate, identity: Int, nonce: Int): GattSession {
         val session = ble.connect(ble.device(candidate.address), NikonProtocol.SERVICE, REMOTE_BUTTON, REMOTE_STATUS)
         try {
             coroutineScope {
@@ -88,7 +89,7 @@ internal class NikonConnection(private val context: Context) {
                         val reply = withTimeoutOrNull(4_000) { stages.receive() } ?: error("相机未响应。请检查 ML-L7 遥控模式。")
                         check(NikonRemoteWire.accepts(reply, expected)) { "相机返回了意外的 ML-L7 握手。" }
                     }
-                    exchange(NikonRemoteWire.hello(identity, random.nextInt()), 2)
+                    exchange(NikonRemoteWire.hello(identity, nonce), 2)
                     exchange(ByteArray(17).apply { this[0] = 3 }, 4)
                 } finally {
                     collector.cancel()

@@ -38,7 +38,10 @@ internal fun NikonRemotePanel(onClose: () -> Unit) {
     val preferences = remember(context) { context.getSharedPreferences("nikon_remote", 0) }
     val scope = rememberCoroutineScope()
     val gps by NikonGpsService.status.collectAsState()
-    var savedIdentity by remember { mutableStateOf(preferences.getInt("identity", 0)) }
+    // Pairings saved before the nonce was stored cannot reconnect and count as unpaired.
+    var savedIdentity by remember {
+        mutableStateOf(if (preferences.contains("nonce")) preferences.getInt("identity", 0) else 0)
+    }
     var session by remember { mutableStateOf<GattSession?>(null) }
     var busy by remember { mutableStateOf(false) }
     var candidates by remember { mutableStateOf<List<NikonCandidate>>(emptyList()) }
@@ -73,10 +76,10 @@ internal fun NikonRemotePanel(onClose: () -> Unit) {
         }
     }
 
-    suspend fun open(candidate: NikonCandidate, identity: Int, pairing: Boolean) {
-        session = remote.openRemote(candidate, identity)
+    suspend fun open(candidate: NikonCandidate, identity: Int, nonce: Int, pairing: Boolean) {
+        session = remote.openRemote(candidate, identity, nonce)
         if (pairing) {
-            preferences.edit().putInt("identity", identity).apply()
+            preferences.edit().putInt("identity", identity).putInt("nonce", nonce).apply()
             savedIdentity = identity
         }
         candidates = emptyList()
@@ -89,7 +92,7 @@ internal fun NikonRemotePanel(onClose: () -> Unit) {
             if (reconnect) {
                 val candidate = withTimeoutOrNull(8_000) { remote.remoteCandidates(savedIdentity).first() }
                 if (candidate == null) status = "未找到已绑定相机，请在相机开启 ML-L7 遥控。"
-                else open(candidate, savedIdentity, pairing = false)
+                else open(candidate, savedIdentity, preferences.getInt("nonce", 0), pairing = false)
             } else {
                 val found = linkedMapOf<String, NikonCandidate>()
                 withTimeoutOrNull(5_000) {
@@ -146,7 +149,9 @@ internal fun NikonRemotePanel(onClose: () -> Unit) {
                         TextButton(
                             onClick = {
                                 runOperation("正在与相机配对…") {
-                                    open(candidate, SecureRandom().nextInt() or 1, pairing = true)
+                                    // ML-L7 identities start with byte 0x01 on the wire, as in the firmware.
+                                    val random = SecureRandom()
+                                    open(candidate, (random.nextInt() and -256) or 1, random.nextInt(), pairing = true)
                                 }
                             },
                             enabled = !busy && !gps.active,

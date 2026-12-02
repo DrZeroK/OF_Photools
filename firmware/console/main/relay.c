@@ -19,7 +19,7 @@ static atomic_bool enabled, subscribed;
 static atomic_uint peer = BLE_HS_CONN_HANDLE_NONE;
 static atomic_uint displayed_key = UINT32_MAX;
 static uint16_t outgoing_handle;
-static uint8_t stream[521];
+static uint8_t stream[RELAY_PAYLOAD + 9];
 static size_t buffered;
 
 static uint16_t crc(const uint8_t *bytes, size_t size)

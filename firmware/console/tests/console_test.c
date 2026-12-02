@@ -255,6 +255,9 @@ int main(void)
         .min_kelvin = 2700, .max_kelvin = 6500}));
     assert(light_from_name(&found, "MOLUS X100", 10) && found.link == ZHIYUN && found.group == 1);
     assert(light_from_name(&found, "YN300", 5) && found.link == YONGNUO && !strcmp(found.name, "YN300"));
+    assert(found.color_capable);
+    assert(light_from_name(&found, "ulanzi VL120", 12) && found.color_capable);
+    assert(light_from_name(&found, "BSC Link", 8) && !found.color_capable);
     assert(!light_from_name(&found, "Phone", 5));
 
     // Vectors: protocol/tests/golden.txt (sjty, ulanzi) and the Rust encoders (wftx, yongnuo, zhiyun).

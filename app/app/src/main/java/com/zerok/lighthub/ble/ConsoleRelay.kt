@@ -28,6 +28,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -101,6 +104,7 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
                         val receiver = launch(start = CoroutineStart.UNDISPATCHED) {
                             var hello = false
                             var lamps = emptyList<LightDriver>()
+                            var watchers: Job? = null
                             session.notifications.collect { chunk ->
                                 bytes += chunk
                                 while (bytes.size >= 7) {
@@ -141,6 +145,19 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
                                                 .take(12)
                                             reply(3, deviceList(lamps))
                                             lamps.forEachIndexed { index, driver -> reply(4, deviceState(index + 1, driver)) }
+                                            // Protocol §3: push every later state change under the handle just assigned.
+                                            watchers?.cancel()
+                                            val listed = lamps
+                                            watchers = launch {
+                                                listed.forEachIndexed { index, driver ->
+                                                    launch {
+                                                        combine(driver.state, driver.connectionState) { _, _ ->
+                                                            deviceState(index + 1, driver)
+                                                        }.drop(1).distinctUntilChanged { a, b -> a.contentEquals(b) }
+                                                            .collect { reply(4, it) }
+                                                    }
+                                                }
+                                            }
                                         }
                                         5 -> if (hello && payload.size == 12) {
                                             val handle = payload.le16(0)
@@ -277,7 +294,16 @@ private const val SAVER_HEIGHT = 448
 
 /** Centre-crops to the console screen and encodes a baseline JPEG under the 512 KB partition. */
 internal fun saverJpeg(context: Context, uri: Uri): ByteArray {
-    val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+    // Read the bounds first and subsample, so a 48 MP photo never decodes at full size.
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw IllegalArgumentException("not an image")
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= SAVER_WIDTH && bounds.outHeight / (sample * 2) >= SAVER_HEIGHT) {
+        sample *= 2
+    }
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
         ?: throw IllegalArgumentException("not an image")
     val scale = maxOf(SAVER_WIDTH.toFloat() / source.width, SAVER_HEIGHT.toFloat() / source.height)
     val width = (SAVER_WIDTH / scale).toInt().coerceAtMost(source.width)
