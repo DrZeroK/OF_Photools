@@ -1,0 +1,60 @@
+# LightHub ESP32-S3 灯控台
+
+目标板为 Waveshare ESP32-S3-Touch-AMOLED-1.8。工程使用 ESP-IDF 5.5 系列和微雪的 BSP，BSP 通过触控芯片识别 V1 / V2。固件的浅色界面沿用 Android App 的元火红、白色圆角灯卡、品牌图标和胶囊开关。底部「灯光控制」和「我的」分别打开设备页和设置页。
+
+## 控灯
+
+| 路径 | 操作 |
+| --- | --- |
+| 轻装时代 Mi150 MODE1 | 灯切到 MODE1，断开其它控制端。点击设备页右上角「+」，板端尝试连接名称以 LTF_MWRGB 或 LYD_MWRGB 开头的灯。 |
+| 轻装时代 Mi150 MODE2 | 灯切到 MODE2，按灯上的频道和组录入。组 A–F 对应输入 1–6。例如频道 12、组 A 输入 `12 1`。 |
+| 影器 GC30／GC150／GCA30C | 录入六位十六进制灯地址及分组。GCA30C 使用彩色卡片。需要重新绑定时，在目标灯的配对窗口内长按对应卡片。确保附近其它影器灯不在配对窗口内。 |
+| 手机转发 | 在板端「我的」选择「手机转发」；安卓 App 进入「我的」，点「连接小灯控台」。首次配对在 Android 输入板端显示的 PIN。连接后读取 App 灯库，点设备页右上角刷新图标可重新载入。 |
+
+首页可按当前品牌范围全开、全关，也可独立控制各灯。双击卡片空白处切换滑条调节项目。彩色模式在亮度和色相之间切换，白光模式在亮度和色温之间切换。单向广播显示发送结果，灯端实际响应须单独观察。
+
+「我的」提供无动作关灯时间、开机恢复预设和自定义屏保文字。启动读取预设值，不主动发开灯帧。屏上「关机」先对当前模式的灯具发送关灯命令，再保存直控预设并通知 AXP2101 关机。有发送错误会留在界面供重试。硬件强制断电无法等待灯控命令。体感阈值须用热靴安装姿态实测。
+
+直控支持 12 张卡片和最多 4 条 BLE 连接，Nikon 共用连接名额。广播灯无需常驻 GATT 连接。南光及其它 SIG Mesh 品牌的直控依赖阶段 10，可使用 Android 转发路径上已有的品牌驱动。
+
+## Nikon Zf 和定位
+
+相机进入 Nikon 的 Wireless Remote (ML-L7) 配对菜单。板端进入「我的 → 尼康相机」，点「配对 Nikon Zf」，之后可使用重新连接、拍照和录像。当前实现依据公开 ML-L7 线协议，需在 Zf 上验证配对、快门、录像起停和重连。启用配对时只让预定使用的相机进入配对窗口。
+
+用户提供的 Nikon Remote SDK 2.1.0 包含 Zf USB MTP 规范及 Windows/macOS MAID 模块。Zf USB MTP Rev. 2.00 的 6.2.7.1–2 定义 `StartMovieRecord` 和 `EndMovieRecord`。SDK 适合 USB PTP 和桌面集成，板端 BLE 使用独立的 ML-L7 会话。SDK 文件未纳入此工程。 [Nikon Zf 官方手册](https://onlinemanual.nikonimglib.com/zf/en/compatible_accessories_351.html) · [公开 ML-L7 实现](https://github.com/gkoh/furble)
+
+Android App 的「我的 → 尼康相机定位」可通过 Nikon 智能设备模式直接向相机发送手机 GPS。首次连接需在相机选择「连接至智能设备 → 配对 → 开始配对」，在 App 搜索并选中相机，然后核对两端的配对数字。连接建立后，打开相机的「位置数据」，拍一张照片检查 EXIF。App 退出界面后由前台服务继续同步，可在通知中停止。Zf 手册明确说明，ML-L7 与相机的其他无线连接互斥。 [Zf 无线遥控说明](https://onlinemanual.nikonimglib.com/zf/en/compatible_accessories_351.html)
+
+| 项目 | 可用于本项目的结论 |
+| --- | --- |
+| [nsg](https://github.com/hurui200320/nsg) · [协议文档](https://github.com/hurui200320/nsg/blob/master/doc/nikon-z-gps.md) | 智能设备会话完成配对与握手后，通过 BLE 的 GEO 特征传送 41 字节，含坐标、海拔、卫星数、定位时间。项目记录在 Z50 II 和 Z8 验证了完整流程，在 Z7 II 验证了 Android 版本。其 ESP32 硬件实现需要 Classic Bluetooth 初次绑定，所以选用 ESP32-WROOM-32E。ESP32-S3 的 BLE 控制器无法执行这个初次绑定流程。 |
+| [furble](https://github.com/gkoh/furble) · [RoninZRProxy](https://github.com/Lokki7/RoninZRProxy) | 为触发快门和会话重连提供 ML-L7 参考。公开实现涉及不同相机型号，保留 Zf 实机测试。 |
+| [Photools](https://github.com/vincentchyu/photools) | 项目展示了使用既有相机绑定身份的 iOS BLE 定位和重连。其展示的实机是 Z6 III，这属于已绑定后的使用路径。 |
+| [amaran-BLE-control](https://github.com/wesbos/amaran-BLE-control) · [Nanlite FS-300B 参考实现](https://github.com/nicholasmullikin/nanlite) | 灯具的蓝牙 Mesh 状态与实际光输出需要逐型号核对。厂商消息和入网步骤可供阶段 10 对照，实灯仍以仓库目标型号为准。 |
+
+同时使用相机定位和遥控时，先用 Zf 的单个 SnapBridge 智能设备会话验证 GPS、快门和录像起停。GPS 用照片 EXIF 和拍摄点坐标验收。通过后，再验证同一会话由手机 App 转发灯控台相机按键的可行性。nsg 的代码保持为研究参考，其硬件和手机代码均未纳入此工程。 [SnapBridge 兼容表](https://nikonimglib.com/snbr/onlinehelp/en/compatible_cameras_44.html) · [SnapBridge 蓝牙遥控](https://nikonimglib.com/snbr/onlinehelp/en/remote_control_photography_21.html) · [ESP32-S3 蓝牙规格](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-guides/bt-architecture/overview.html)
+
+## 延迟对照
+
+两条路径使用同一块板、同一盏灯、同一组输入。每条链路先连接并稳定 10 秒，再交错测试，以免温度、照明环境或 BLE 干扰只影响其中一组。先用影器测试广播，再用 Mi150 MODE1 测 GATT。Mi150 MODE2 可作为另一组单独比较。
+
+1. 相机使用 240 fps 或更高帧率，同画面拍到触屏和被测灯照亮的白卡。固定相机曝光与灯距。
+2. 两条链路各做 30 次开关和 30 次亮度跃变。开到关、关到开分别计时。亮度可在 20% 和 80% 之间切换。另测断线重连，结果独立记录。
+3. 从触点落下或滑条到达目标档位的首帧，到白卡产生可辨别亮度变化的首帧，计算帧差。240 fps 下每帧约 4.17 ms。延迟分开计算中位数、P95，并记录超过 5 秒、错误亮度和未响应的次数。
+4. 先验收单灯，再对混合品牌全开／全关测最后一盏灯达到目标的时间。串口同时记录 `direct` 或 `relay` 的调度起止时间和结果，用于解释差异。广播发射及手机 Ack 均只有发送链路意义。
+
+| 型号 / 模式 | 命令 | 路径 | 样本数 | 中位数 ms | P95 ms | 失败数 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| 待实测 | 开关 / 亮度 | 直控 / 手机转发 |  |  |  |  |
+
+## 构建
+
+使用 ESP-IDF 5.5.5 和 ESP32-S3 目标。从已启用 ESP-IDF 环境的终端执行以下命令，将占位路径替换为实际绝对路径。
+
+```sh
+/absolute/path/to/python /absolute/path/to/esp-idf/tools/idf.py -C /absolute/path/to/repo/firmware/console build
+```
+
+首次构建会下载 Waveshare BSP、QMI8658 和 LVGL。板卡识别后，使用生成目录中的刷写参数或通过同一工程的 `flash monitor` 安装。先在板卡本身验证触屏和 USB 串口，再进行真灯及相机验收。 [Waveshare 官方板级资料](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.8)
+
+中文字体为 Noto Sans SC 的嵌入子集。新增界面字时，用 `tools/ui_font_subset.c` 和 FreeType 重建 `main/ui_fonts.c`。正文字库包含 ASCII 和界面字符串用字，标题字库仅包含两个页标题所用汉字。生成器从标准输入读取排序去重后的十进制 Unicode 码位，输出 LVGL 字体定义。 [Noto Sans SC 字体与许可](https://github.com/google/fonts/tree/main/ofl/notosanssc)

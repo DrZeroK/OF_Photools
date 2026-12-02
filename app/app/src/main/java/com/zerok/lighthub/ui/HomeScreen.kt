@@ -1007,6 +1007,16 @@ private fun MineTab(
     onManageDevices: () -> Unit,
 ) {
     val context = LocalContext.current
+    val relay = (context.applicationContext as? com.zerok.lighthub.LightHubApp)?.consoleRelay
+    val relayStatus = relay?.status?.collectAsState()?.value
+    var showNikonGps by remember { mutableStateOf(false) }
+    var showNikonRemote by remember { mutableStateOf(false) }
+    if (showNikonGps) {
+        com.zerok.lighthub.nikon.NikonGpsPanel(onClose = { showNikonGps = false })
+    }
+    if (showNikonRemote) {
+        com.zerok.lighthub.nikon.NikonRemotePanel(onClose = { showNikonRemote = false })
+    }
     val version = remember(context) {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: ""
     }
@@ -1048,6 +1058,12 @@ private fun MineTab(
         Spacer(Modifier.height(12.dp))
         SurfaceCard {
             MineRow("设备管理", onManageDevices)
+            MineRow("尼康相机定位") { showNikonGps = true }
+            MineRow("尼康相机遥控") { showNikonRemote = true }
+            if (relayStatus != null) {
+                MineRow(relayStatus, relay::toggle)
+                MineRow("将手机定位发送到灯控台", relay::shareLocation)
+            }
         }
         Spacer(Modifier.height(12.dp))
         SurfaceCard {

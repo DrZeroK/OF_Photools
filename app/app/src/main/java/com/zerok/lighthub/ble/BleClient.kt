@@ -149,11 +149,14 @@ class BleClient(private val context: Context) {
 
 private class GattCallbacks : BluetoothGattCallback() {
     val notifications = MutableSharedFlow<ByteArray>(extraBufferCapacity = 32)
-    val disconnected = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val characteristicUpdates = MutableSharedFlow<Pair<UUID, ByteArray>>(extraBufferCapacity = 32)
+    val disconnected = MutableSharedFlow<Unit>(replay = 1)
 
     var pendingConnect: CancellableContinuation<BluetoothGatt>? = null
     var pendingDescriptor: CancellableContinuation<Boolean>? = null
     var pendingWrite: CancellableContinuation<Boolean>? = null
+    var pendingConfirmed: Pair<UUID, CancellableContinuation<Boolean?>>? = null
+    var pendingMtu: CancellableContinuation<Int>? = null
 
     override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
         Log.i(TAG, "gatt state ${g.device.address} status=$status newState=$newState")
@@ -161,6 +164,8 @@ private class GattCallbacks : BluetoothGattCallback() {
             BluetoothProfile.STATE_CONNECTED -> g.discoverServices()
             BluetoothProfile.STATE_DISCONNECTED -> {
                 disconnected.tryEmit(Unit)
+                pendingConfirmed?.second?.takeIf { it.isActive }?.resume(null)
+                pendingMtu?.takeIf { it.isActive }?.resume(0)
                 pendingConnect?.takeIf { it.isActive }
                     ?.resumeWithException(BleUnavailableException("GATT 断开 (status $status)"))
             }
@@ -185,17 +190,27 @@ private class GattCallbacks : BluetoothGattCallback() {
 
     override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
         Log.i(TAG, "write cb status=$status")
+        pendingConfirmed?.let { (uuid, continuation) ->
+            if (characteristic.uuid == uuid && continuation.isActive) {
+                continuation.resume(status == BluetoothGatt.GATT_SUCCESS)
+            }
+        }
         pendingWrite?.takeIf { it.isActive }?.resume(status == BluetoothGatt.GATT_SUCCESS)
+    }
+
+    override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+        pendingMtu?.takeIf { it.isActive }?.resume(if (status == BluetoothGatt.GATT_SUCCESS) mtu else 0)
     }
 
     @Deprecated("Pre-API 33 signature")
     override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
         @Suppress("DEPRECATION")
-        notifications.tryEmit(characteristic.value ?: return)
+        onCharacteristicChanged(g, characteristic, characteristic.value?.copyOf() ?: return)
     }
 
     override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
         notifications.tryEmit(value)
+        characteristicUpdates.tryEmit(characteristic.uuid to value)
     }
 }
 
@@ -207,6 +222,7 @@ class GattSession private constructor(
 ) {
     val notifications: Flow<ByteArray> get() = callbacks.notifications
     val disconnected: Flow<Unit> get() = callbacks.disconnected
+    internal val characteristicUpdates: Flow<Pair<UUID, ByteArray>> get() = callbacks.characteristicUpdates
 
     // Android GATT allows one outstanding operation, and callbacks keep one pending slot each.
     private val gattLock = Mutex()
@@ -214,8 +230,25 @@ class GattSession private constructor(
     @SuppressLint("MissingPermission")
     suspend fun enableNotifications(): Unit = gattLock.withLock {
         val characteristic = notifyCharacteristic ?: return
+        subscribe(characteristic, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE, required = false)
+    }
+
+    internal suspend fun subscribe(uuid: UUID, indications: Boolean) = gattLock.withLock {
+        val value = if (indications) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        subscribe(characteristic(uuid), value, required = true)
+    }
+
+    private fun characteristic(uuid: UUID): BluetoothGattCharacteristic =
+        writeCharacteristic.service.getCharacteristic(uuid)
+            ?: throw BleUnavailableException("设备缺少所需的蓝牙特征")
+
+    @SuppressLint("MissingPermission")
+    private suspend fun subscribe(characteristic: BluetoothGattCharacteristic, value: ByteArray, required: Boolean) {
         Log.i(TAG, "notify char ${characteristic.uuid.toString().substring(4, 8)}")
-        val ccc = characteristic.getDescriptor(CCC_DESCRIPTOR_UUID) ?: return
+        val ccc = characteristic.getDescriptor(CCC_DESCRIPTOR_UUID) ?: run {
+            if (required) throw BleUnavailableException("设备缺少蓝牙订阅描述符")
+            return
+        }
         if (!gatt.setCharacteristicNotification(characteristic, true)) {
             throw BleUnavailableException("无法订阅通知")
         }
@@ -223,12 +256,50 @@ class GattSession private constructor(
             suspendCancellableCoroutine { cont ->
                 callbacks.pendingDescriptor = cont
                 @Suppress("DEPRECATION")
-                ccc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                ccc.value = value
                 if (!gatt.writeDescriptor(ccc) && cont.isActive) cont.resume(false)
             }
         } ?: false
         callbacks.pendingDescriptor = null
         if (!ok) throw BleUnavailableException("写入 CCC 描述符失败")
+    }
+
+    @SuppressLint("MissingPermission")
+    internal suspend fun requestMtu(bytes: Int): Int = gattLock.withLock {
+        try {
+            withTimeoutOrNull(5_000) {
+                suspendCancellableCoroutine { cont ->
+                    callbacks.pendingMtu = cont
+                    if (!gatt.requestMtu(bytes)) cont.resume(0)
+                }
+            } ?: 0
+        } finally {
+            callbacks.pendingMtu = null
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    internal suspend fun writeConfirmed(uuid: UUID, bytes: ByteArray): Boolean? = gattLock.withLock {
+        val target = characteristic(uuid)
+        try {
+            withTimeoutOrNull(5_000) {
+                suspendCancellableCoroutine { cont ->
+                    callbacks.pendingConfirmed = uuid to cont
+                    val sent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(target, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        target.value = bytes
+                        target.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        @Suppress("DEPRECATION")
+                        gatt.writeCharacteristic(target)
+                    }
+                    if (!sent && cont.isActive) cont.resume(false)
+                }
+            }
+        } finally {
+            callbacks.pendingConfirmed = null
+        }
     }
 
     /** WRITE_TYPE_NO_RESPONSE, suspending until the stack has accepted the write. */
