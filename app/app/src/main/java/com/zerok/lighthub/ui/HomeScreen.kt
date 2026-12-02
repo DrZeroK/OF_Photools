@@ -666,6 +666,7 @@ fun HomeScreen(
             target = openScene?.id,
             isForward = { _, to -> to != null },
             label = "scene",
+            pageBackground = { it != null },
         ) { sceneId ->
                     // Re-derived from the animated state so the outgoing page keeps showing what it showed.
                     @Suppress("NAME_SHADOWING")
