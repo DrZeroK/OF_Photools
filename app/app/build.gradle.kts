@@ -32,8 +32,8 @@ android {
         applicationId = "com.zerok.lighthub"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
         buildConfigField("String", "AMAP_KEY", "\"$amapKey\"")
         buildConfigField("String", "WATCH_FINGERPRINT", "\"$watchFingerprint\"")
         // 高德 key 的正式位置是 manifest meta-data，包名 + 签名 SHA1 需要在控制台登记。
