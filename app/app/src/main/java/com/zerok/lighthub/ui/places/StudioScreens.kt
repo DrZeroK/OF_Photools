@@ -107,7 +107,8 @@ internal fun StudioListOverlay(
     ) {
         Column(Modifier.widthIn(max = 640.dp).fillMaxSize().align(Alignment.TopCenter)) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
+                // 标题左缘对齐下面卡片的内容（卡片 14dp 外边距 + 14dp 内边距），关闭按钮自带触控留白
+                Modifier.fillMaxWidth().padding(start = 28.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
@@ -119,7 +120,7 @@ internal fun StudioListOverlay(
             if (studios.isEmpty()) {
                 Text(
                     "目录还没有收录影棚。",
-                    Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.padding(horizontal = 28.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = SecondaryLabel,
                 )

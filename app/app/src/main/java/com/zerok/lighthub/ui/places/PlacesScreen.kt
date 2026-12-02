@@ -85,6 +85,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
@@ -654,7 +655,8 @@ fun PlacesScreen(
                         ) { listOpen = !listOpen }
                     }
                 }
-                if (!pinning) add {
+                // 点位列表顶部已有组合筛选 chips，列表模式下不再重复放筛选按钮
+                if (!pinning && (studioMode || !listOpen)) add {
                     if (studioMode) {
                         MapRoundButton(Lucide.SlidersHorizontal, "筛选影棚", plain = true) {
                             studioId = null
@@ -1079,8 +1081,17 @@ private fun SpotListOverlay(
                 )
             }
         }
+        // 分段控件和按钮栈浮在列表上、自身没有底板；滚上去的行与它们叠字。顶部淡出一段，把内容压在浮层下面。
+        val fade = MaterialTheme.colorScheme.background
+        Box(
+            Modifier.fillMaxWidth().height(LIST_TOP_FADE)
+                .background(Brush.verticalGradient(0.72f to fade, 1f to fade.copy(alpha = 0f))),
+        )
     }
 }
+
+/** 列表内容从 72dp 开始；淡出区盖住浮层那一条，再多留一点渐变。 */
+private val LIST_TOP_FADE = 96.dp
 
 /** 列表顶部：一行排序（单选）+ 三行筛选（可组合）。每行横向滚动，右侧让出地图按钮列。 */
 @Composable

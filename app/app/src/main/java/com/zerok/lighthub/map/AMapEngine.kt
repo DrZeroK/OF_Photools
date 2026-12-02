@@ -1169,14 +1169,29 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
             cubicTo(cx + tipR * 1.5f, tipCenterY, cx + halfBase * 0.78f, baseY + tailH * 0.55f, cx + halfBase, baseY)
             close()
         }
+        // 白棚是白色水滴：白描边在浅色底图上会整个消失，改用深色描边 + 深色中心点（§6.1「白底黑字」）。
+        val whiteBody = clusterCount == 0 && marker.kind == MarkerKind.STUDIO_WHITE
+        val ink = if (selected) 0xFF1C1C1E.toInt() else 0xCC1C1C1E.toInt()
         canvas.drawPath(tail, fill)
         canvas.drawCircle(cx, tipCenterY, tipR, fill)
+        if (whiteBody) {
+            val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.4f * d
+                color = ink
+            }
+            canvas.drawPath(tail, outline) // 尾与圆头相接的那段会被下面的圆头盖住
+        }
         canvas.drawCircle(cx, cy, radius, fill)
 
         val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = (if (selected) 2f else 1.4f) * d
-            this.color = if (selected) 0xFFFFFFFF.toInt() else 0xE6FFFFFF.toInt()
+            this.color = when {
+                whiteBody -> ink
+                selected -> 0xFFFFFFFF.toInt()
+                else -> 0xE6FFFFFF.toInt()
+            }
         }
         canvas.drawCircle(cx, cy, radius, ring)
 
@@ -1212,7 +1227,7 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
                 canvas.drawText(emoji, cx - emojiW / 2f, baseline, emojiPaint)
             }
             else -> {
-                val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = 0xFFFFFFFF.toInt() }
+                val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = if (whiteBody) ink else 0xFFFFFFFF.toInt() }
                 canvas.drawCircle(cx, cy, radius * 0.34f, dot)
             }
         }
