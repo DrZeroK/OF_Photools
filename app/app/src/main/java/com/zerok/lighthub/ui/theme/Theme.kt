@@ -10,6 +10,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
@@ -134,6 +135,8 @@ fun LightHubTheme(dark: Boolean, content: @Composable () -> Unit) {
             LocalDarkAppearance provides dark,
             // No ripples anywhere: iOS gives press feedback by dimming.
             LocalRippleConfiguration provides null,
+            // iOS rubber band, moved in layout so glass in lists stays lined up with the wallpaper.
+            LocalOverscrollFactory provides IosOverscrollFactory,
             content = content,
         )
     }

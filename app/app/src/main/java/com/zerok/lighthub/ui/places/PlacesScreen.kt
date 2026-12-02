@@ -598,7 +598,7 @@ fun PlacesScreen(
                 onEdit = onEditSpot,
                 onDelete = { places.remove(it.id) },
             )
-            Box(Modifier.align(Alignment.BottomCenter).padding(14.dp).widthIn(max = 460.dp).mapPanel().padding(10.dp)) {
+            Box(Modifier.align(Alignment.BottomCenter).padding(14.dp).widthIn(max = 460.dp)) {
                 PlaceSearchBar(Modifier.fillMaxWidth()) { searchOpen = true }
             }
         }
@@ -639,8 +639,9 @@ fun PlacesScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(148.dp).mapPanel(Capsule).padding(3.dp)) {
+            Box(Modifier.width(156.dp).mapPanel(Capsule)) {
                 SegmentedControl(
+                    track = Color.Transparent,
                     options = PlaceMode.entries.map { it.label },
                     selected = mode.ordinal,
                     onSelect = {
@@ -776,13 +777,17 @@ private sealed interface BottomPanel {
 @Composable
 private fun BrowsePanel(onSearch: () -> Unit, onAdd: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().mapPanel().padding(10.dp),
+        Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         PlaceSearchBar(Modifier.weight(1f), onSearch)
+        // Glisse: the one primary action is filled; a circle because it is icon-only.
         Box(
-            Modifier.size(LovelyTokens.TouchTarget).clip(CircleShape).background(Accent).pressable(onClick = onAdd),
+            Modifier.size(LovelyTokens.SearchBarHeight)
+                .pressable(onClick = onAdd)
+                .shadow(LovelyTokens.PanelElevation, CircleShape, ambientColor = LovelyTokens.ShadowAmbient, spotColor = LovelyTokens.ShadowSpot)
+                .background(Accent, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(Lucide.Plus, "标注点位", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onPrimary)
@@ -795,10 +800,9 @@ private fun PlaceSearchBar(modifier: Modifier = Modifier, onSearch: () -> Unit) 
     Row(
         modifier
             .height(LovelyTokens.SearchBarHeight)
-            .clip(LovelyTokens.ControlShape)
-            .background(Fill2)
             .pressable(onClick = onSearch)
-            .padding(horizontal = 12.dp),
+            .mapPanel(Capsule)
+            .padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1438,19 +1442,13 @@ internal fun Modifier.mapPanel(shape: Shape = LovelyTokens.PanelShape): Modifier
         .background(MapPanel)
         .border(1.dp, glassRim(), shape)
 
-/** Apple Maps-style vertical button stack: one panel, hairlines between buttons. */
+/** Glisse toolbar group: several buttons on one glass capsule. */
 @Composable
 private fun MapButtonStack(modifier: Modifier = Modifier, buttons: List<@Composable () -> Unit>) {
     Column(modifier.width(LovelyTokens.ButtonStackWidth).mapPanel(Capsule)) {
-        buttons.forEachIndexed { index, button ->
-            if (index > 0) {
-                Box(
-                    Modifier.padding(horizontal = 8.dp).fillMaxWidth().height(0.5.dp)
-                        .background(MaterialTheme.colorScheme.outlineVariant),
-                )
-            }
-            button()
-        }
+        Spacer(Modifier.height(4.dp))
+        buttons.forEach { it() }
+        Spacer(Modifier.height(4.dp))
     }
 }
 

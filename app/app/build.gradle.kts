@@ -168,6 +168,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.icons.lucide)
+    // Liquid Glass backdrop (Kyant0/AndroidLiquidGlass, Apache-2.0); 1.0.1 is the last release on Compose 1.9.
+    implementation(libs.backdrop)
     implementation(libs.kotlinx.coroutines.android)
     implementation("no.nordicsemi.android:mesh:3.3.7")
     // 高德官方合包共享底层类，分别加入地图和搜索 SDK 会产生重复定义。

@@ -355,6 +355,7 @@ fun ControlScreen(
 
             if (tabs.size > 1) {
                 SegmentedControl(
+                    glass = true,
                     options = tabs.map(::modeLabel),
                     selected = tab,
                     onSelect = { index ->

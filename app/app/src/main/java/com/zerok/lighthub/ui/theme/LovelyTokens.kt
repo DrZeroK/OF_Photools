@@ -38,12 +38,12 @@ object LovelyTokens {
 
     // ---- 尺寸：HIG 44dp 最小触控目标 ----
     val TouchTarget: Dp = 44.dp
-    val SearchBarHeight: Dp = 46.dp
-    val ButtonStackWidth: Dp = 44.dp
+    val SearchBarHeight: Dp = 48.dp
+    val ButtonStackWidth: Dp = 48.dp
     val PanelElevation: Dp = 12.dp
 
     // ---- 伪玻璃与阴影 ----
-    const val PanelAlpha = 0.96f
+    const val PanelAlpha = 0.86f
     const val ScrimAlpha = 0.10f
     val ShadowAmbient: Color = Color.Black.copy(alpha = 0.10f)
     val ShadowSpot: Color = Color.Black.copy(alpha = 0.22f)
