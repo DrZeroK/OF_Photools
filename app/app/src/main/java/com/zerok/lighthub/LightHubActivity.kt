@@ -153,6 +153,7 @@ private fun LightHubAppUi(
         target = selectedId?.takeIf { id -> drivers.any { it.device.id == id } },
         isForward = { _, to -> to != null },
         label = "control",
+        pageBackground = { it != null },
     ) { shownId ->
     val driver = drivers.firstOrNull { it.device.id == shownId }
     if (driver == null) {

@@ -384,6 +384,7 @@ fun HomeScreen(
         target = overlay,
         isForward = { from, to -> to.depth >= from.depth },
         label = "overlay",
+        pageBackground = { it != null },
     ) { current ->
         if (current != null) {
             val back = { overlay = null }

@@ -61,6 +61,8 @@ fun <S> PushHost(
     isForward: (from: S, to: S) -> Boolean,
     modifier: Modifier = Modifier,
     label: String = "push",
+    /** False for a base page: it must not paint pageFill over the live content underneath during a pop. */
+    pageBackground: (S) -> Boolean = { true },
     content: @Composable (S) -> Unit,
 ) {
     var last by remember { mutableStateOf(target) }
@@ -98,7 +100,7 @@ fun <S> PushHost(
                         )
                     }
                 }
-                .then(if (moving) Modifier.pageFill() else Modifier)
+                .then(if (moving && pageBackground(state)) Modifier.pageFill() else Modifier)
                 .drawWithContent {
                     drawContent()
                     if (!onTop && away > 0.001f) drawRect(Color.Black.copy(alpha = 0.1f * away))
