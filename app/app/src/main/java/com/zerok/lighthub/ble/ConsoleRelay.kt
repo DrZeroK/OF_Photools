@@ -342,23 +342,12 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
         if (device.brand !in MESH_BRANDS) return null
         val unicast = device.meshAddress ?: return null
         val credentials = runCatching { meshStack.syncCredentials(unicast) }.getOrNull() ?: return null
-        var channel = 0
-        var flags = 0
-        if (device.brand == Brand.NANLINK) {
-            runCatching { NanlinkProtocol.fromUuid(credentials.uuid) }.getOrNull()?.let {
-                channel = it.channel
-                flags = (it.lightType and 1) or (if (it.wandCctMode) 2 else 0)
-            }
+        val nanlink = if (device.brand == Brand.NANLINK) {
+            runCatching { NanlinkProtocol.fromUuid(credentials.uuid) }.getOrNull()
+        } else {
+            null
         }
-        return ByteBuffer.allocate(43).order(ByteOrder.LITTLE_ENDIAN)
-            .putShort(credentials.element.toShort())
-            .put(credentials.appKey)
-            .put(credentials.netKey)
-            .putInt(credentials.ivIndex.toInt())
-            .putShort(0x7FF0)
-            .putShort(channel.toShort())
-            .put(flags.toByte())
-            .array()
+        return meshBlock(credentials, nanlink)
     }
 
     private fun clockPayload(): ByteArray {
@@ -456,6 +445,21 @@ internal fun consoleText(value: String, max: Int = 38): ByteArray {
     }
     return byteArrayOf(n.toByte()) + bytes.copyOf(n)
 }
+
+/**
+ * SyncDevice mesh block (43 bytes): element · AppKey · NetKey · IV index (u32) · console unicast ·
+ * NANLINK channel · NANLINK flags (bit 0 light type, bit 1 wand). Integers little-endian.
+ */
+internal fun meshBlock(credentials: NordicMeshStack.SyncCredentials, nanlink: NanlinkProtocol?) =
+    ByteBuffer.allocate(43).order(ByteOrder.LITTLE_ENDIAN)
+        .putShort(credentials.element.toShort())
+        .put(credentials.appKey)
+        .put(credentials.netKey)
+        .putInt(credentials.ivIndex.toInt())
+        .putShort(NordicMeshStack.CONSOLE_UNICAST.toShort())
+        .putShort((nanlink?.channel ?: 0).toShort())
+        .put(((nanlink?.lightType ?: 0) and 1 or if (nanlink?.wandCctMode == true) 2 else 0).toByte())
+        .array()
 
 /**
  * Sends [data] as Begin · Chunk… · End frames. The console acks every frame (0 success, 4 failure);

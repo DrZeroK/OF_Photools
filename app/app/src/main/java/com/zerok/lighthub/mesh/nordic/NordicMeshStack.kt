@@ -103,32 +103,6 @@ class NordicMeshStack private constructor(private val context: Context) {
         }
     }
 
-    /** What the console needs to reach one lamp on its own (console-protocol.md §6, SyncDevice mesh block). */
-    class ConsoleCredentials(
-        val element: Int,
-        val appKey: ByteArray,
-        val netKey: ByteArray,
-        val ivIndex: Int,
-        val uuid: String,
-    )
-
-    /** The element, AppKey and network keys [sendVendor] would use for [unicast]; null if not configured. */
-    fun consoleCredentials(unicast: Int, profile: VendorProfile): ConsoleCredentials? {
-        val meshNetwork = network ?: return null
-        val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast } ?: return null
-        val (element, appKey) = liveBinding(meshNetwork, unicast)?.let { (b, key) -> b.element to key }
-            ?: run {
-                val models = candidateModels(node, profile)
-                val element = node.elements.values.firstOrNull { e -> models.any { it in e.meshModels } }
-                    ?: return null
-                val key = meshNetwork.appKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node, profile) }
-                    ?: return null
-                element.elementAddress to key
-            }
-        val netKey = meshNetwork.netKeys.firstOrNull { it.keyIndex == appKey.boundNetKeyIndex } ?: return null
-        return ConsoleCredentials(element, appKey.key, netKey.txNetworkKey, meshNetwork.ivIndex.transmitIvIndex, node.uuid)
-    }
-
     data class VendorMessage(
         val source: Int,
         val companyIdentifier: Int,

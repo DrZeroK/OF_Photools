@@ -9,11 +9,11 @@ class MeshBlockTest {
     @Test
     fun layoutMatchesTheConsoleParser() {
         // firmware/console/main/main.c read_mesh_block reads these offsets.
-        val credentials = NordicMeshStack.ConsoleCredentials(
+        val credentials = NordicMeshStack.SyncCredentials(
             element = 0x0102,
             appKey = ByteArray(16) { 0x11 },
             netKey = ByteArray(16) { 0x22 },
-            ivIndex = 0x12345678,
+            ivIndex = 0x12345678L,
             uuid = "",
         )
         val block = meshBlock(credentials, nanlink = null)
