@@ -8,4 +8,4 @@ publish = false
 [dependencies]
 
 [workspace]
-members = ["ffi"]
+members = ["ffi", "capi"]

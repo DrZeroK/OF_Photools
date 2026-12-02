@@ -66,6 +66,8 @@ class HomeRepository(context: Context) {
                     effect = action.effect,
                 )
                 applied++
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
             }
         }

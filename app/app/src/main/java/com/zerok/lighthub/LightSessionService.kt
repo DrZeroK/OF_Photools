@@ -68,7 +68,8 @@ class LightSessionService : Service() {
         fun follow(context: Context, drivers: Flow<List<LightDriver>>, scope: CoroutineScope) {
             val app = context.applicationContext
             scope.launch {
-                connectedCount(drivers).collect { count ->
+                val relay = (app as LightHubApp).watchRelay
+                combine(connectedCount(drivers), relay.enabled) { count, _ -> count }.collect { count ->
                     connected = count
                     sync(app)
                 }
@@ -83,7 +84,7 @@ class LightSessionService : Service() {
             val app = context.applicationContext
             val count = connected
             when {
-                count == 0 -> if (running) {
+                count == 0 && !(app as LightHubApp).watchRelay.enabled.value -> if (running) {
                     running = false
                     app.stopService(Intent(app, LightSessionService::class.java))
                 }
@@ -114,7 +115,7 @@ class LightSessionService : Service() {
             }
             return Notification.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_light)
-                .setContentTitle("$count 盏灯保持连接")
+                .setContentTitle(if (count > 0) "$count 盏灯保持连接" else "腕上遥控已开启")
                 .setContentText("回到元火摄影箱继续控制")
                 .setContentIntent(open)
                 .setOngoing(true)

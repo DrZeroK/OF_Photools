@@ -9,15 +9,18 @@ plugins {
 
 // 地图 key 只在本地 local.properties 里填，仓库里永远只保留空值。
 // 没填时 App 仍能编译运行，地点页自动走「无地图」降级模式。
-val amapKey: String = run {
+fun localProperty(name: String): String {
     val local = rootProject.file("local.properties")
     val fromFile = if (local.exists()) {
-        Properties().apply { local.inputStream().use { load(it) } }.getProperty("AMAP_KEY")
+        Properties().apply { local.inputStream().use { load(it) } }.getProperty(name)
     } else {
         null
     }
-    (fromFile ?: System.getenv("AMAP_KEY") ?: "").trim()
+    return (fromFile ?: System.getenv(name) ?: "").trim()
 }
+val amapKey = localProperty("AMAP_KEY")
+// 手表应用签名指纹（Wear Engine 用）：包名_base64(公钥)，同样只在 local.properties 里填。
+val watchFingerprint = localProperty("WATCH_FINGERPRINT")
 
 android {
     namespace = "com.zerok.lighthub"
@@ -32,6 +35,7 @@ android {
         versionCode = 2
         versionName = "0.2.0"
         buildConfigField("String", "AMAP_KEY", "\"$amapKey\"")
+        buildConfigField("String", "WATCH_FINGERPRINT", "\"$watchFingerprint\"")
         // 高德 key 的正式位置是 manifest meta-data，包名 + 签名 SHA1 需要在控制台登记。
         manifestPlaceholders["AMAP_KEY"] = amapKey
     }
@@ -170,6 +174,7 @@ dependencies {
     implementation(libs.icons.lucide)
     implementation(libs.kotlinx.coroutines.android)
     implementation("no.nordicsemi.android:mesh:3.3.7")
+    implementation("com.huawei.hms:wearengine:5.0.3.305")
     // 高德官方合包共享底层类，分别加入地图和搜索 SDK 会产生重复定义。
     implementation("com.amap.api:3dmap-location-search:10.1.200_loc6.4.9_sea9.7.4")
     // UniFFI 生成的 Kotlin 绑定通过 JNA 调 Rust；aar 带各 ABI 的 libjnidispatch.so，单测用 jar 版的宿主机实现。
