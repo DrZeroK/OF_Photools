@@ -15,6 +15,7 @@ typedef enum { POWER, BRIGHTNESS, TEMPERATURE, COLOR, BIND, STATE } Change;
 
 typedef struct {
     char name[NAME_SIZE];
+    char model[NAME_SIZE];
     Link link;
     uint8_t address[6];
     uint8_t address_type;
