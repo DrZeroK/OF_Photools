@@ -1273,7 +1273,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
 
     OverlayScaffold("设置", onBack = { if (!clearing) onBack() }) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
-            SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+            SurfaceCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 Text("背景图片", style = MaterialTheme.typography.titleMedium)
                 Text(
                     "选一张照片作为 App 背景，卡片、按钮和底栏会像磨砂玻璃一样透出它。",
@@ -1306,7 +1306,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
             }
             if (relay != null) {
                 Spacer(Modifier.height(12.dp))
-                SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                SurfaceCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                     Text("灯控台屏保", style = MaterialTheme.typography.titleMedium)
                     Text(
                         saverStatus ?: "先在「我的」连接小灯控台。照片会裁成灯控台屏幕的比例，经蓝牙发送。",
@@ -1320,7 +1320,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(12.dp))
-            SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+            SurfaceCard(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("地图缓存", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                     bytes?.let { Text(Formatter.formatFileSize(context, it), color = SecondaryLabel) }

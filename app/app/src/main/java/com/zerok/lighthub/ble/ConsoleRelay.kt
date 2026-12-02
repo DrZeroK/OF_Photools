@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -198,12 +199,13 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
      */
     fun sendScreensaver(uri: Uri) {
         if (saverJob?.isActive == true) return
-        val sendNow = send ?: run {
-            _screensaver.value = "请先在「我的」连接小灯控台"
-            return
-        }
         saverJob = scope.launch {
             try {
+                if (send == null && !ensureConnected()) {
+                    _screensaver.value = "未找到小灯控台，请先开机并在「我的」重试"
+                    return@launch
+                }
+                val sendNow = send ?: return@launch
                 val jpeg = withContext(Dispatchers.Default) {
                     val photo = Wallpaper.decode(appContext, uri, longSide = 1200)
                     val cropped = Wallpaper.cropJpeg(photo, CONSOLE_WIDTH, CONSOLE_HEIGHT, SCREENSAVER_MAX)
@@ -256,12 +258,13 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
     /** Converts the picked audio to 16 kHz mono s16le PCM and sends it as the console's BOOT sound. */
     fun sendSound(uri: Uri) {
         if (soundJob?.isActive == true) return
-        val sendNow = send ?: run {
-            _sound.value = "请先在「我的」连接小灯控台"
-            return
-        }
         soundJob = scope.launch {
             try {
+                if (send == null && !ensureConnected()) {
+                    _sound.value = "未找到小灯控台，请先开机并在「我的」重试"
+                    return@launch
+                }
+                val sendNow = send ?: return@launch
                 _sound.value = "正在准备音效…"
                 val pcm = pcm16kMono(appContext, uri, SOUND_MAX)
                 _sound.value = "正在发送 0%"
@@ -279,6 +282,19 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
                 _sound.value = e.message ?: "无法读取这个音频"
             }
         }
+    }
+
+    /** Starts the relay when needed and waits for the Hello handshake, so transfer buttons work on their own. */
+    private suspend fun ensureConnected(): Boolean {
+        if (send != null) return true
+        if (job?.isActive != true) toggle()
+        val deadline = System.currentTimeMillis() + 20_000
+        while (System.currentTimeMillis() < deadline) {
+            if (send != null) return true
+            if (job?.isActive != true) return send != null
+            delay(200)
+        }
+        return send != null
     }
 
     private fun selectedLamps(): List<LightDriver> {
@@ -314,7 +330,7 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
         out.write(consoleText(device.address))
         out.write(device.lydAddress?.channel ?: 0)
         out.write(device.lydAddress?.group?.minus('A') ?: 0)
-        out.write(consoleText(device.name))
+        out.write(consoleText(device.model?.takeIf { it.isNotBlank() } ?: device.name))
         meshBlock(device)?.let { out.write(it) }
         return out.toByteArray()
     }
@@ -503,8 +519,8 @@ private fun deviceList(drivers: List<LightDriver>) = ByteArrayOutputStream().app
             Brand.LTF -> "L "
             else -> ""
         }
-        val ascii = device.name.filter { it in ' '..'~' }.trim()
-        val name = prefix + ascii.ifBlank { "${device.brand.name} ${index + 1}" }
+        val model = device.model?.takeIf { it.isNotBlank() } ?: device.name
+        val name = prefix + model.ifBlank { "${device.brand.name} ${index + 1}" }
         le16(index + 1)
         write(Capability.entries.filter(device::supports).sumOf { 1 shl it.ordinal })
         le16(device.minKelvin)
