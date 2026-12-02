@@ -1169,6 +1169,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
 
     OverlayScaffold("设置", onBack = { if (!clearing) onBack() }) { modifier ->
         Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+            com.zerok.lighthub.watch.WatchRelaySetting()
+            Spacer(Modifier.height(12.dp))
             SurfaceCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("地图缓存", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))

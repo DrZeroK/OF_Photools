@@ -1,0 +1,27 @@
+// HarmonyOS 3 smart-wearable (Java FA) project. Open this folder in DevEco Studio 3.x.
+apply plugin: 'com.huawei.ohos.app'
+
+ohos {
+    compileSdkVersion 7
+    defaultConfig {
+        compatibleSdkVersion 7
+    }
+}
+
+buildscript {
+    repositories {
+        maven { url 'https://repo.huaweicloud.com/repository/maven/' }
+        maven { url 'https://developer.huawei.com/repo/' }
+    }
+    dependencies {
+        classpath 'com.huawei.ohos:hap:3.0.5.2'
+        classpath 'com.huawei.ohos:decctest:1.2.7.2'
+    }
+}
+
+allprojects {
+    repositories {
+        maven { url 'https://repo.huaweicloud.com/repository/maven/' }
+        maven { url 'https://developer.huawei.com/repo/' }
+    }
+}

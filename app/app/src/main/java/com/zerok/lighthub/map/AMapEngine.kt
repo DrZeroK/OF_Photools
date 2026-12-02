@@ -734,8 +734,10 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     override suspend fun searchNearby(radiusMeters: Int): List<MapSearchResult> {
         val near = center() ?: return emptyList()
         // shortcut: 只取高德分类 110000「风景名胜」（含公园广场）；要加桥梁、建筑等类别时再扩。
-        val query = PoiSearchV2.Query("", "110000").apply { pageSize = 20 }
-        return searchPoi(query, PoiSearchV2.SearchBound(LatLonPoint(near.lat, near.lng), radiusMeters))
+        val query = PoiSearchV2.Query("", SCENIC_TYPE).apply { pageSize = 20 }
+        // 高德会把「主类别是便利店 / 体育场馆、副类别带风景名胜」的点（如 060200|110000）也返回，按主类型码再筛一遍。
+        // 高德自己标成风景名胜的店铺（实测有茶叶店标 110200）筛不掉，属于数据问题。
+        return searchPoi(query, PoiSearchV2.SearchBound(LatLonPoint(near.lat, near.lng), radiusMeters), SCENIC_TYPE.take(2))
     }
 
     override suspend fun reverseGeocode(point: GeoPoint): String? = withContext(Dispatchers.IO) {
@@ -748,12 +750,17 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
         }.getOrNull()
     }
 
-    private suspend fun searchPoi(query: PoiSearchV2.Query, bound: PoiSearchV2.SearchBound? = null): List<MapSearchResult> =
+    private suspend fun searchPoi(
+        query: PoiSearchV2.Query,
+        bound: PoiSearchV2.SearchBound? = null,
+        typeCodePrefix: String? = null,
+    ): List<MapSearchResult> =
         withContext(Dispatchers.IO) {
             ServiceSettings.updatePrivacyShow(context, true, true)
             ServiceSettings.updatePrivacyAgree(context, true)
             // 高德 POI 坐标本身就是 GCJ-02，直接入库，不再转换
             PoiSearchV2(context, query).apply { bound?.let { setBound(it) } }.searchPOI()?.pois.orEmpty().mapNotNull { poi ->
+                if (typeCodePrefix != null && poi.typeCode?.startsWith(typeCodePrefix) != true) return@mapNotNull null
                 val point = poi.latLonPoint ?: return@mapNotNull null
                 val name = poi.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 MapSearchResult(name, poi.snippet.orEmpty(), GeoPoint(point.latitude, point.longitude))
@@ -1237,6 +1244,8 @@ class AMapEngine(private val context: Context, private var dark: Boolean) : MapE
     companion object {
         const val DEFAULT_ZOOM = 16f
         private const val FOCUS_WIDE_ZOOM = 13f
+        /** 高德 POI 分类码：11 开头为风景名胜（含公园广场）。 */
+        private const val SCENIC_TYPE = "110000"
         private const val FOCUS_SWITCH_ZOOM = 14.5f
         private const val IDLE_RENDER_FPS = 30
         private const val MOTION_RENDER_FPS = 90

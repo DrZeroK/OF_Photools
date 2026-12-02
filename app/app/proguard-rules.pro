@@ -50,6 +50,9 @@
 -keep class com.loc.** { *; }
 # 搜索（PoiSearchV2 / 逆地理编码）
 -keep class com.amap.api.services.** { *; }
+# 合包 SDK 的内部实现（com.amap.api.col.3sl / 3dl …）不在官方 FAQ 的清单里，但被 R8 改名、删类后
+# release 包右下角会冒出已关闭的缩放按钮（2026-12-02 一加 12 实测）。整包保留，按官方 SDK 原样运行。
+-keep class com.amap.api.col.** { *; }
 
 # ============================================================================
 # Nordic Mesh 3.3.7 传递依赖：Gson 2.11.0 / Room 2.5.1

@@ -15,6 +15,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // 华为 Wear Engine（腕上遥控）；官方要求放在最后。
+        maven("https://developer.huawei.com/repo/")
     }
 }
 

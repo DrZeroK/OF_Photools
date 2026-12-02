@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
 class LightHubApp : Application() {
+    val watchRelay by lazy { com.zerok.lighthub.watch.WatchRelay(this) }
     val repository: DeviceRepository by lazy { DeviceRepository(this) }
     val home: HomeRepository by lazy { HomeRepository(this) }
     val places: PlaceRepository by lazy { PlaceRepository(this) }
