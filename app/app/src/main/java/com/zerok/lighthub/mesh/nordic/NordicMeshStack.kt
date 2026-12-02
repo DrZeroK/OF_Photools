@@ -16,6 +16,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.zerok.lighthub.ble.BleUnavailableException
+import com.zerok.lighthub.core.model.Brand
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -89,7 +90,43 @@ class NordicMeshStack private constructor(private val context: Context) {
             val LUMIN = VendorProfile("Lumin", 0xAE86, 0xAE86AE86.toInt(), 0xC0)
             val JINBEI = VendorProfile("Jinbei", 0x005D, 0x005D005D, 0xCA)
             val VILTROX = VendorProfile("Viltrox", 0x0002, 0x00020002, 0xC0)
+
+            fun forBrand(brand: Brand): VendorProfile? = when (brand) {
+                Brand.NANLINK -> NANLINK
+                Brand.GODOX -> GODOX
+                Brand.AMARAN -> AMARAN
+                Brand.LUMIN -> LUMIN
+                Brand.JINBEI -> JINBEI
+                Brand.VILTROX -> VILTROX
+                else -> null
+            }
         }
+    }
+
+    /** What the console needs to reach one lamp on its own (console-protocol.md §6, SyncDevice mesh block). */
+    class ConsoleCredentials(
+        val element: Int,
+        val appKey: ByteArray,
+        val netKey: ByteArray,
+        val ivIndex: Int,
+        val uuid: String,
+    )
+
+    /** The element, AppKey and network keys [sendVendor] would use for [unicast]; null if not configured. */
+    fun consoleCredentials(unicast: Int, profile: VendorProfile): ConsoleCredentials? {
+        val meshNetwork = network ?: return null
+        val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast } ?: return null
+        val (element, appKey) = liveBinding(meshNetwork, unicast)?.let { (b, key) -> b.element to key }
+            ?: run {
+                val models = candidateModels(node, profile)
+                val element = node.elements.values.firstOrNull { e -> models.any { it in e.meshModels } }
+                    ?: return null
+                val key = meshNetwork.appKeys.firstOrNull { it.keyIndex in boundAppKeyIndexes(node, profile) }
+                    ?: return null
+                element.elementAddress to key
+            }
+        val netKey = meshNetwork.netKeys.firstOrNull { it.keyIndex == appKey.boundNetKeyIndex } ?: return null
+        return ConsoleCredentials(element, appKey.key, netKey.txNetworkKey, meshNetwork.ivIndex.transmitIvIndex, node.uuid)
     }
 
     data class VendorMessage(
@@ -883,6 +920,12 @@ class NordicMeshStack private constructor(private val context: Context) {
         /** First unicast above both the phone's address and every node's last element address. */
         internal fun nextFreeUnicast(provisionerAddress: Int?, nodeLastAddresses: List<Int>): Int =
             maxOf(provisionerAddress ?: 0, nodeLastAddresses.maxOrNull() ?: 0) + 1
+
+        /**
+         * Source address of the console (ESP32 灯控台) in our network. shortcut: one fixed address, far above
+         * what [nextFreeUnicast] hands out, so a second console would collide; allocate per console if that is needed.
+         */
+        const val CONSOLE_UNICAST = 0x7FF0
 
         private const val TAG = "LightHub"
         private const val COMPANY_ID = 0x1111

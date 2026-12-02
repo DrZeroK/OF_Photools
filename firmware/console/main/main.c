@@ -87,6 +87,9 @@ static bool phone_mode, phone_ready, phone_list_received;
 static LinkJob link_job;
 static int64_t link_deadline;
 static Light incoming[LIGHT_LIMIT];
+static MeshNode incoming_nodes[LIGHT_LIMIT];
+static MeshNetwork incoming_network;
+static bool incoming_mesh;
 static size_t incoming_count;
 static unsigned incoming_skipped;
 static uint32_t image_size, image_received;
@@ -488,7 +491,8 @@ static const char *brand_mark(Link link)
 {
     static const char *marks[LINK_COUNT] = {
         [PHONE_OTHER] = LV_SYMBOL_CHARGE, [ELFIN] = "ELF", [SJTY] = "BSC",
-        [ULANZI] = "ULZ", [YONGNUO] = "YN", [ZHIYUN] = "ZY",
+        [ULANZI] = "ULZ", [YONGNUO] = "YN", [ZHIYUN] = "ZY", [NANLINK] = "NL", [GODOX] = "GDX",
+        [JINBEI] = "JB", [LUMIN] = "LUM", [VILTROX] = "VTX", [SIDUS] = "AMA",
     };
     return link < LINK_COUNT && marks[link] ? marks[link] : LV_SYMBOL_CHARGE;
 }
@@ -1300,7 +1304,9 @@ static bool light_from_phone(Light *light, const char *brand, uint8_t caps, uint
             Link link;
             bool color;
         } gatt[] = {{"LTF", LTF, true}, {"SJTY", SJTY, false}, {"ULANZI", ULANZI, true},
-                    {"YONGNUO", YONGNUO, true}, {"ZHIYUN", ZHIYUN, false}};
+                    {"YONGNUO", YONGNUO, true}, {"ZHIYUN", ZHIYUN, false}, {"NANLINK", NANLINK, true},
+                    {"GODOX", GODOX, true}, {"JINBEI", JINBEI, true}, {"LUMIN", LUMIN, true},
+                    {"VILTROX", VILTROX, false}, {"AMARAN", SIDUS, true}};
         ok = false;
         for (size_t i = 0; i < sizeof(gatt) / sizeof(gatt[0]) && !ok; i++) {
             if (!strcmp(brand, gatt[i].brand)) {
@@ -1325,6 +1331,7 @@ static void finish_sync(void)
         kept[1][i] = (Lamp){.light = incoming[i]};
     }
     kept_count[1] = count;
+    const bool mesh_saved = !incoming_mesh || radio_mesh_set(&incoming_network, incoming_nodes);
     if (route == SYNCED) {
         memcpy(lamps, kept[1], sizeof(lamps));
         lamp_count = count;
@@ -1336,12 +1343,38 @@ static void finish_sync(void)
     edited();
     end_link();
     char text[MAX_STATUS];
-    snprintf(text, sizeof(text), "已同步 %u 台%s", (unsigned)count,
-             incoming_skipped ? "，Mesh 及不支持的灯留在手机转发。" : "。");
+    snprintf(text, sizeof(text), "已同步 %u 台%s%s", (unsigned)count,
+             incoming_skipped ? "，不支持的灯留在手机转发。" : "。", mesh_saved ? "" : "Mesh 密钥保存失败。");
     note(text);
     if (list) {
         show_home();
     }
+}
+
+// Mesh block after the name: element u16 · AppKey 16 · NetKey 16 · IV index u32 · console unicast u16 ·
+// NANLINK channel u16 · NANLINK flags u8, integers little-endian. The lamp's node is stored at slot
+// incoming_count, which Light.group records.
+static bool read_mesh_block(const RelayMessage *message, size_t cursor, Light *light)
+{
+    const uint8_t *data = message->data + cursor;
+    if (message->size - cursor != 43) {
+        return false;
+    }
+    MeshNode node = {.element = le16(data), .channel = le16(data + 40),
+                     .flags = data[42] & (MESH_LIGHT_TYPE | MESH_WAND)};
+    MeshNetwork network = {.iv_index = le32(data + 34), .source = le16(data + 38)};
+    memcpy(node.app_key, data + 2, 16);
+    memcpy(network.net_key, data + 18, 16);
+    if (!node.element || node.element >= 0x8000 || !network.source || network.source >= 0x8000) {
+        return false;
+    }
+    if (light->link == NANLINK && !(node.flags & MESH_WAND)) {
+        light->color_capable = false; // only the wand takes HSI frames
+    }
+    light->group = incoming_count;
+    incoming_nodes[incoming_count] = node;
+    incoming_network = network;
+    return true;
 }
 
 static void read_sync_record(const RelayMessage *message)
@@ -1354,6 +1387,8 @@ static void read_sync_record(const RelayMessage *message)
     if (index == 0) {
         incoming_count = 0;
         incoming_skipped = 0;
+        incoming_mesh = false;
+        memset(incoming_nodes, 0, sizeof(incoming_nodes));
     }
     if (total) {
         char brand[16], address[24], name[NAME_SIZE];
@@ -1366,13 +1401,17 @@ static void read_sync_record(const RelayMessage *message)
         ok = ok && take_text(message, &cursor, address, sizeof(address)) && cursor + 2 <= message->size;
         const uint8_t channel = ok ? data[cursor] : 0, group = ok ? data[cursor + 1] : 0;
         cursor += 2;
-        ok = ok && take_text(message, &cursor, name, sizeof(name)) && cursor == message->size &&
+        ok = ok && take_text(message, &cursor, name, sizeof(name)) &&
              light_from_phone(&light, brand, caps, min, max, address, channel, group, name);
+        const bool meshed = ok && link_uses_mesh(light.link);
+        ok = ok && (meshed ? incoming_count < LIGHT_LIMIT && read_mesh_block(message, cursor, &light)
+                           : cursor == message->size);
         bool duplicate = false;
         for (size_t i = 0; ok && i < incoming_count; i++) {
-            duplicate |= incoming[i].link == light.link && incoming[i].group == light.group &&
+            duplicate |= incoming[i].link == light.link && (meshed || incoming[i].group == light.group) &&
                          !memcmp(incoming[i].address, light.address, sizeof(light.address));
         }
+        incoming_mesh |= ok && meshed && !duplicate;
         if (ok && !duplicate && incoming_count < LIGHT_LIMIT) {
             incoming[incoming_count++] = light;
         } else {

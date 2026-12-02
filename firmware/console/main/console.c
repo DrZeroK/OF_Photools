@@ -52,6 +52,11 @@ bool link_uses_gatt(Link link)
     return link == LTF || link == SJTY || link == ULANZI || link == YONGNUO || link == ZHIYUN;
 }
 
+bool link_uses_mesh(Link link)
+{
+    return link >= NANLINK && link <= SIDUS;
+}
+
 static bool has_address(const Light *light, size_t size)
 {
     static const uint8_t zero[6];
@@ -83,6 +88,14 @@ bool light_valid(const Light *light)
     case ZHIYUN:
         return (light->address_type <= 1 || light->address_type == ADDRESS_UNKNOWN) &&
                has_address(light, 6);
+    case NANLINK:
+    case GODOX:
+    case JINBEI:
+    case LUMIN:
+    case VILTROX:
+    case SIDUS:
+        return (light->address_type <= 1 || light->address_type == ADDRESS_UNKNOWN) &&
+               has_address(light, 6) && light->group < LIGHT_LIMIT;
     default:
         return false;
     }
@@ -362,6 +375,195 @@ FrameList brand_frames(const Lamp *lamp, Change change, LinkState *state, uint8_
             zhiyun(&list, state, true, percent);
         }
         break;
+    default:
+        break;
+    }
+    return list;
+}
+
+// SIG Mesh vendor payloads mirror protocol/src/{nanlink,godox,jinbei,lumin,viltrox,sidus}.rs; the opcode
+// byte is `opcode | 0xC0` followed by the company identifier, as the app's Nordic library sends it.
+static void vendor(FrameList *list, uint8_t opcode, uint16_t company, const uint8_t *params, size_t size)
+{
+    uint8_t access[sizeof(((Frame *)0)->bytes)] = {opcode | 0xc0, company, company >> 8};
+    memcpy(access + 3, params, size);
+    add(list, access, size + 3);
+}
+
+static void godox(FrameList *list, const uint8_t data[7])
+{
+    uint8_t frame[8], crc = 0;
+    memcpy(frame, data, 7);
+    for (int i = 0; i < 7; i++) {
+        crc ^= frame[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc & 1) ? (crc >> 1) ^ 0x8c : crc >> 1;
+        }
+    }
+    frame[7] = crc;
+    vendor(list, 0xf0, 0x0211, frame, sizeof(frame));
+}
+
+static void jinbei(FrameList *list, uint8_t command, const uint8_t *data, uint8_t size)
+{
+    uint8_t frame[8] = {0x7e, command, size + 2};
+    memcpy(frame + 3, data, size);
+    frame[3 + size] = 0x7e;
+    vendor(list, 0xca, 0x005d, frame, size + 4u);
+}
+
+static void lumin(FrameList *list, uint8_t command, uint16_t value, uint8_t last)
+{
+    uint8_t frame[6] = {command, value, value >> 8, last};
+    const unsigned sum = command + (value & 0xff) + (value >> 8) + last;
+    frame[4] = sum;
+    frame[5] = sum >> 8;
+    vendor(list, 0xc0, 0xae86, frame, sizeof(frame));
+}
+
+// Sidus packs LSB-first bit fields into 80 bits; fields[] alternate value and width.
+static void sidus(FrameList *list, const uint16_t *fields, size_t count)
+{
+    uint8_t frame[10] = {0};
+    unsigned position = 0;
+    for (size_t i = 0; i + 1 < count; i += 2) {
+        for (unsigned bit = 0; bit < fields[i + 1]; bit++, position++) {
+            if (position < 80 && (fields[i] >> bit & 1)) {
+                frame[position / 8] |= 1u << position % 8;
+            }
+        }
+    }
+    for (int i = 1; i < 10; i++) {
+        frame[0] += frame[i];
+    }
+    vendor(list, 0x26, 0x0211, frame, sizeof(frame));
+}
+
+static void nanlink(FrameList *list, const MeshNode *node, uint8_t roll, const uint8_t *tail, size_t size,
+                    bool fast)
+{
+    const uint8_t type = (node->flags & MESH_LIGHT_TYPE) << 3;
+    uint8_t frame[24] = {roll & 7, 0x24 | type, node->channel >> 8, node->channel, 1, 1, 1};
+    if (fast) {
+        frame[1] = 0x20 | type | (node->flags & MESH_WAND ? 0x40 : 0);
+        frame[2] = 1;
+    }
+    // Fast frames start their tail at the option byte, standard ones after the model byte.
+    const size_t head = fast ? 3 : 7;
+    memcpy(frame + head, tail, size);
+    vendor(list, 0xc1, 0x1111, frame, head + size);
+}
+
+static void nanlink_fast(FrameList *list, const MeshNode *node, uint8_t roll, uint8_t option, uint16_t value,
+                         uint16_t mode)
+{
+    const uint16_t address = node->flags & MESH_WAND ? mode : node->channel;
+    const uint8_t tail[] = {option, value >> 8, value, address >> 8, address};
+    nanlink(list, node, roll, tail, sizeof(tail), true);
+}
+
+FrameList mesh_frames(const Lamp *lamp, Change change, const MeshNode *node, LinkState *state)
+{
+    const Light *light = &lamp->light;
+    FrameList list = {0};
+    const uint8_t percent = lamp->on ? light->brightness : 0, bright = light->brightness;
+    const uint16_t kelvin = light->kelvin, hue = light->hue;
+    const bool level = change == BRIGHTNESS || change == TEMPERATURE || change == COLOR;
+    switch (light->link) {
+    case NANLINK: {
+        const uint8_t roll = state->sequence++;
+        if (node->flags & MESH_WAND) {
+            const uint8_t hsi[] = {8, 0, percent, 0x03, 0x01, hue >> 8, hue, 100};
+            const uint8_t cct[] = {0x0b, 0, percent, 0x02, 0x02, 1, kelvin >> 8, kelvin, 0, 0, 1};
+            if (light->color && change != TEMPERATURE) {
+                nanlink(&list, node, roll, hsi, sizeof(hsi), false);
+            } else if (!light->color && change != COLOR) {
+                nanlink(&list, node, roll, cct, sizeof(cct), false);
+            }
+        } else if (change == POWER || change == BRIGHTNESS) {
+            nanlink_fast(&list, node, roll, 0x01, percent, 0x0202);
+        } else if (change == TEMPERATURE) {
+            nanlink_fast(&list, node, roll, 0x03, kelvin, 0x0202);
+        }
+        break;
+    }
+    case GODOX: {
+        const uint8_t power[7] = {0xfe, !lamp->on, 0xff, 0xff, 0xff, 0xff, 0xff};
+        const uint16_t k = kelvin / 100 * 100;
+        const uint8_t hsi[7] = {0xf1, bright, hue, hue >> 8, 100, 0, 0};
+        const uint8_t cct[7] = {0xf0, bright, k / 100, 50, 0, 0, 0};
+        if (change == POWER) {
+            // The official app sends each power frame twice.
+            godox(&list, power);
+            godox(&list, power);
+        } else if (level) {
+            godox(&list, light->color ? hsi : cct);
+        }
+        break;
+    }
+    case JINBEI: {
+        const uint8_t one = 1, cct_mode = 0, hsi_mode = 1, k = kelvin / 100;
+        const uint8_t hsi[] = {hue >> 8, hue, 100};
+        if (change == POWER) {
+            jinbei(&list, lamp->on ? 0x01 : 0x03, &one, 1);
+            break;
+        }
+        if (change == TEMPERATURE) {
+            if (light->color_capable) {
+                jinbei(&list, 0x3d, &cct_mode, 1);
+            }
+            jinbei(&list, 0x0b, &k, 1);
+        } else if (change == COLOR) {
+            jinbei(&list, 0x3d, &hsi_mode, 1);
+            jinbei(&list, 0x0d, hsi, sizeof(hsi));
+        }
+        if (level) {
+            jinbei(&list, 0x0f, &bright, 1);
+        }
+        break;
+    }
+    case LUMIN: {
+        const uint8_t mode = light->color ? 2 : light->min_kelvin < light->max_kelvin ? 1 : 0;
+        if (change == POWER) {
+            const uint8_t frame[] = {0x0d, lamp->on, 0x0d + lamp->on, 0};
+            vendor(&list, 0xc0, 0xae86, frame, sizeof(frame));
+        } else if (change == TEMPERATURE) {
+            lumin(&list, 0x01, kelvin, 100);
+        } else if (change == COLOR) {
+            lumin(&list, 0x02, hue, 100);
+        }
+        if (level) {
+            lumin(&list, 0x00, bright * 10u, mode);
+        }
+        break;
+    }
+    case VILTROX:
+        if (change == POWER || change == BRIGHTNESS || change == TEMPERATURE) {
+            const uint16_t k = kelvin < 2500 ? 2500 : kelvin > 8500 ? 8500 : kelvin;
+            const uint8_t frame[] = {(lamp->on ? 0x80 : 0) | bright, 100, k / 100, 0};
+            vendor(&list, 0xc0, 0x0002, frame, sizeof(frame));
+        }
+        break;
+    case SIDUS: {
+        const uint16_t intensity = bright * 10u, k = kelvin > 10000 ? 10000 : kelvin;
+        if (change == POWER) {
+            const uint16_t fields[] = {0, 8, 0, 20, 0, 20, 0, 8, 0, 3, 0, 3, lamp->on, 2, 8, 8, 33, 7, 1, 1};
+            sidus(&list, fields, sizeof(fields) / sizeof(fields[0]));
+        } else if (change == BRIGHTNESS) {
+            const uint16_t fields[] = {0, 8, 0, 20, 0, 20, 0, 13, 0, 1, intensity, 10, 15, 7, 1, 1};
+            sidus(&list, fields, sizeof(fields) / sizeof(fields[0]));
+        } else if (change == TEMPERATURE) {
+            // App defaults: green-magenta 100 (neutral, written as 10), sleep mode 1.
+            const uint16_t fields[] = {0, 8, 1, 1, 0, 20, 0, 13, 0, 1, 0, 1, 0, 1, 10, 7, k / 10, 10,
+                                       intensity, 10, 2, 7, 1, 1};
+            sidus(&list, fields, sizeof(fields) / sizeof(fields[0]));
+        } else if (change == COLOR) {
+            const uint16_t fields[] = {0, 8, 1, 1, 0, 19, 0, 1, 0, 1, 0, 1, 0, 7, 5600 / 50, 8, 100, 7,
+                                       hue, 9, intensity, 10, 1, 7, 1, 1};
+            sidus(&list, fields, sizeof(fields) / sizeof(fields[0]));
+        }
+        break;
+    }
     default:
         break;
     }

@@ -12,6 +12,7 @@
 #include "nimble/nimble_port_freertos.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "mbedtls/aes.h"
 #include "nvs.h"
 #include "os/os_mbuf.h"
 #include <stdatomic.h>
@@ -26,6 +27,7 @@ typedef struct {
     uint16_t write;
     uint16_t notify;
     bool no_response;
+    bool proxy;
     TickType_t used;
     LinkState state;
 } Session;
@@ -67,6 +69,75 @@ static const ble_uuid128_t nikon_pair = NIKON_UUID(0x87, 0x20);
 static const ble_uuid128_t nikon_status = NIKON_UUID(0x84, 0x20);
 static const ble_uuid128_t nikon_control = NIKON_UUID(0x83, 0x20);
 
+typedef struct {
+    MeshNetwork network;
+    MeshNode nodes[LIGHT_LIMIT];
+} MeshStore;
+
+static MeshStore mesh;
+static bool mesh_known;
+// Sequence numbers are reserved in NVS in blocks so a reboot never reuses one (replay protection).
+static uint32_t mesh_seq, mesh_seq_reserved;
+enum { MESH_SEQ_BLOCK = 256 };
+
+void mesh_aes(const uint8_t key[16], const uint8_t in[16], uint8_t out[16])
+{
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    mbedtls_aes_setkey_enc(&aes, key, 128);
+    mbedtls_aes_crypt_ecb(&aes, MBEDTLS_AES_ENCRYPT, in, out);
+    mbedtls_aes_free(&aes);
+}
+
+static void mesh_load(void)
+{
+    nvs_handle_t handle;
+    size_t size = sizeof(mesh);
+    if (nvs_open("console", NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+    mesh_known = nvs_get_blob(handle, "mesh", &mesh, &size) == ESP_OK && size == sizeof(mesh);
+    if (nvs_get_u32(handle, "mesh_seq", &mesh_seq_reserved) == ESP_OK) {
+        mesh_seq = mesh_seq_reserved;
+    }
+    nvs_close(handle);
+}
+
+bool radio_mesh_set(const MeshNetwork *network, const MeshNode nodes[LIGHT_LIMIT])
+{
+    nvs_handle_t handle;
+    MeshStore next = {.network = *network};
+    memcpy(next.nodes, nodes, sizeof(next.nodes));
+    if (nvs_open("console", NVS_READWRITE, &handle) != ESP_OK) {
+        return false;
+    }
+    bool ok = nvs_set_blob(handle, "mesh", &next, sizeof(next)) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    if (ok) {
+        mesh = next;
+        mesh_known = true;
+    }
+    return ok;
+}
+
+static bool mesh_reserve(void)
+{
+    if (mesh_seq + MESH_SEGMENTS <= mesh_seq_reserved) {
+        return true;
+    }
+    nvs_handle_t handle;
+    const uint32_t reserved = mesh_seq + MESH_SEQ_BLOCK;
+    if (reserved > 0xffffff || nvs_open("console", NVS_READWRITE, &handle) != ESP_OK) {
+        return false;
+    }
+    bool ok = nvs_set_u32(handle, "mesh_seq", reserved) == ESP_OK && nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    if (ok) {
+        mesh_seq_reserved = reserved;
+    }
+    return ok;
+}
+
 static void on_sync(void)
 {
     ready = ble_hs_id_infer_auto(0, &own_type) == 0;
@@ -103,6 +174,7 @@ bool radio_start(void)
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_store_config_init();
+    mesh_load();
     if (!relay_register()) {
         return false;
     }
@@ -305,7 +377,8 @@ static Session *session_for(const Light *light)
             slot = session;
             continue;
         }
-        if (same_lamp(session, light)) {
+        // Any proxy of the network relays to every mesh lamp, as in the app.
+        if (same_lamp(session, light) || (session->proxy && link_uses_mesh(light->link))) {
             return session;
         }
         if (!oldest || (int32_t)(session->used - oldest->used) < 0) {
@@ -356,6 +429,13 @@ static Profile profile_for(Link link)
         profile.notify.u128.value[0] = 0x01;
         break;
     default:
+        if (link_uses_mesh(link)) {
+            // Mesh Proxy service: Data In / Data Out. 120 ms between messages as the app's drivers wait.
+            profile.gap_ms = 120;
+            profile.service.u16.value = 0x1828;
+            profile.write.u16.value = 0x2add;
+            profile.notify.u16.value = 0x2ade;
+        }
         break;
     }
     return profile;
@@ -488,7 +568,8 @@ static bool handshake(Session *session, const Light *light)
 
 bool radio_connect(const Light *light)
 {
-    if (!ready || !light_valid(light) || !link_uses_gatt(light->link)) {
+    const bool proxy = link_uses_mesh(light->link);
+    if (!ready || !light_valid(light) || !(link_uses_gatt(light->link) || (proxy && mesh_known))) {
         return false;
     }
     Session *session = session_for(light);
@@ -515,7 +596,7 @@ bool radio_connect(const Light *light)
               (write.last & (BLE_GATT_CHR_PROP_WRITE_NO_RSP | BLE_GATT_CHR_PROP_WRITE)) &&
               (light->link != LTF || (write.last & BLE_GATT_CHR_PROP_WRITE_NO_RSP));
     *session = (Session){.peer = peer, .conn = conn, .write = write.first, .used = xTaskGetTickCount(),
-                         .no_response = (write.last & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0};
+                         .no_response = (write.last & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0, .proxy = proxy};
     if (ok && profile.has_notify) {
         const uint8_t enable[] = {1, 0};
         xQueueReset(completed);
@@ -761,6 +842,29 @@ static bool elfin_pair(const Lamp *lamp)
     return ok;
 }
 
+// Each access message becomes 1–4 network PDUs, each split into proxy PDUs for a 20-byte ATT payload.
+static bool mesh_send(Session *session, const Lamp *lamp, Change change)
+{
+    const MeshNode *node = &mesh.nodes[lamp->light.group];
+    FrameList list = mesh_frames(lamp, change, node, &session->state);
+    const unsigned gap = profile_for(lamp->light.link).gap_ms;
+    bool ok = list.count > 0;
+    for (size_t i = 0; i < list.count && ok; i++) {
+        MeshPdus pdus;
+        ok = mesh_reserve() && mesh_access_pdus(&mesh.network, node->app_key, node->element, &mesh_seq,
+                                                list.items[i].bytes, list.items[i].size, &pdus);
+        for (size_t p = 0; ok && p < pdus.count; p++) {
+            uint8_t proxy[2][MESH_PROXY], sizes[2];
+            const size_t count = mesh_proxy_segments(pdus.bytes[p], pdus.size[p], proxy, sizes);
+            for (size_t s = 0; ok && s < count; s++) {
+                ok = session_write(session, proxy[s], sizes[s]);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(gap));
+    }
+    return ok;
+}
+
 bool radio_send(const Lamp *lamp, Change change)
 {
     if (!ready || !light_valid(&lamp->light)) {
@@ -789,6 +893,9 @@ bool radio_send(const Lamp *lamp, Change change)
     if (link == LTF) {
         Frame frame = light_frame(lamp, change, ++sequence);
         return session_write(session, frame.bytes, frame.size);
+    }
+    if (link_uses_mesh(link)) {
+        return mesh_send(session, lamp, change);
     }
     FrameList list = brand_frames(lamp, change, &session->state, 0);
     const unsigned gap = profile_for(link).gap_ms;

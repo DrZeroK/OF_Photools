@@ -14,6 +14,8 @@ import com.zerok.lighthub.core.model.ConnectionState
 import com.zerok.lighthub.core.model.LightDevice
 import com.zerok.lighthub.core.model.PowerState
 import com.zerok.lighthub.data.DeviceRepository
+import com.zerok.lighthub.driver.nanlink.NanlinkProtocol
+import com.zerok.lighthub.mesh.nordic.NordicMeshStack
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -43,6 +45,19 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
     private var sendPicture: (suspend (ByteArray) -> Boolean)? = null
     private val _status = MutableStateFlow("连接小灯控台")
     val status = _status.asStateFlow()
+
+    /** Keys for a SIG Mesh lamp provisioned into LightHub's network, so the console can drive it alone. */
+    private fun meshBlock(device: LightDevice): ByteArray? {
+        val profile = NordicMeshStack.VendorProfile.forBrand(device.brand) ?: return null
+        val unicast = device.meshAddress ?: return null
+        val credentials = NordicMeshStack.get(app).consoleCredentials(unicast, profile) ?: return null
+        val nanlink = if (device.brand == Brand.NANLINK) {
+            runCatching { NanlinkProtocol.fromUuid(credentials.uuid) }.getOrNull() ?: return null
+        } else {
+            null
+        }
+        return meshBlock(credentials, nanlink)
+    }
 
     fun toggle() {
         if (job?.isActive == true) {
@@ -117,7 +132,7 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
                                             val devices = repository.drivers.value.map { it.device }
                                             if (devices.isEmpty()) reply(9, byteArrayOf(0, 0))
                                             devices.forEachIndexed { index, device ->
-                                                reply(9, syncRecord(index, devices.size, device))
+                                                reply(9, syncRecord(index, devices.size, device, meshBlock(device)))
                                             }
                                         }
                                         2 -> if (hello && payload.isEmpty()) {
@@ -278,8 +293,11 @@ internal fun saverJpeg(context: Context, uri: Uri): ByteArray {
     }
 }
 
-/** Sync record (type 9): index · total · brand · caps · min K · max K · address · MODE2 CH · group · name. */
-internal fun syncRecord(index: Int, total: Int, device: LightDevice) = ByteArrayOutputStream().apply {
+/**
+ * Sync record (type 9): index · total · brand · caps · min K · max K · address · MODE2 CH · group · name,
+ * then the [meshBlock] for SIG Mesh lamps.
+ */
+internal fun syncRecord(index: Int, total: Int, device: LightDevice, mesh: ByteArray? = null) = ByteArrayOutputStream().apply {
     fun text(value: String) {
         val bytes = utf8Prefix(value, 60)
         write(bytes.size)
@@ -295,7 +313,24 @@ internal fun syncRecord(index: Int, total: Int, device: LightDevice) = ByteArray
     write(device.lydAddress?.channel ?: 0)
     write(device.lydAddress?.group?.minus('A') ?: 0)
     text(device.name)
+    mesh?.let { write(it) }
 }.toByteArray()
+
+/**
+ * SyncDevice mesh block (43 bytes): element · AppKey · NetKey · IV index (u32) · console unicast ·
+ * NANLINK channel · NANLINK flags (bit 0 light type, bit 1 wand). Integers little-endian.
+ */
+internal fun meshBlock(credentials: NordicMeshStack.ConsoleCredentials, nanlink: NanlinkProtocol?) =
+    ByteArrayOutputStream().apply {
+        le16(credentials.element)
+        write(credentials.appKey)
+        write(credentials.netKey)
+        le16(credentials.ivIndex and 0xffff)
+        le16(credentials.ivIndex ushr 16)
+        le16(NordicMeshStack.CONSOLE_UNICAST)
+        le16(nanlink?.channel ?: 0)
+        write((nanlink?.lightType ?: 0) and 1 or if (nanlink?.wandCctMode == true) 2 else 0)
+    }.toByteArray()
 
 /** The longest UTF-8 prefix of [text] within [limit] bytes, never splitting a character. */
 internal fun utf8Prefix(text: String, limit: Int): ByteArray {

@@ -10,9 +10,11 @@
 | --- | --- |
 | 板端直控 | 板子用自己的蓝牙控灯。右上角「+」扫描直连灯，广播灯在「我的」手动添加。 |
 | 手机转发 | 板子只发指令，由手机 App 执行，可控制 App 支持的全部品牌（含 Mesh）。 |
-| 手机灯库 | 从手机同步灯库后由板子直接控灯，手机可离开。右上角刷新或「同步手机灯库」重新同步：板子开始广播，在 App「我的」点「连接小灯控台」后自动传送。不支持直控的品牌（Mesh）跳过。 |
+| 手机灯库 | 从手机同步灯库后由板子直接控灯，手机可离开。右上角刷新或「同步手机灯库」重新同步：板子开始广播，在 App「我的」点「连接小灯控台」后自动传送。Mesh 灯随灯库一并传入入网凭据。 |
 
-板端直控和手机灯库支持影器 GCSync、轻装时代 MODE1 / MODE2、智能精灵 ELFIN 广播，以及 BSC Link、优篮子 Ulanzi、永诺 Yongnuo、智云 Zhiyun 的 GATT 直连。GATT 灯按需连接，超过 4 条连接时断开最久未用的一台。智能精灵长按卡片对码，需先让灯断电再通电。南光、神牛、金贝、Lumin、唯卓仕、Sidus 等 SIG Mesh 品牌经手机转发控制。
+板端直控和手机灯库支持影器 GCSync、轻装时代 MODE1 / MODE2、智能精灵 ELFIN 广播，以及 BSC Link、优篮子 Ulanzi、永诺 Yongnuo、智云 Zhiyun 的 GATT 直连。GATT 灯按需连接，超过 4 条连接时断开最久未用的一台。智能精灵长按卡片对码，需先让灯断电再通电。
+
+南光 Nanlink、神牛 Godox、金贝 Jinbei、Lumin、唯卓仕 Viltrox、Sidus（amaran）等 SIG Mesh 灯先在 App 里配网进 LightHub 自己的 Mesh 网络，再通过「手机灯库」同步到板子。同步带上每盏灯的目标元素、AppKey、NetKey、IV Index 和板子的源地址（`0x7FF0`），见 [协议文档第 6 节](../../docs/console-protocol.md)。板子连上任一 Mesh 灯的代理服务（`0x1828`），所有 Mesh 灯共用这一条连接，按 App 驱动的同一套厂商载荷发未确认消息：开关、亮度、色温，以及彩色灯（神牛、金贝、Lumin、Sidus 和南光魔棒新版）的色相。绿品红固定为中性，饱和度固定为 100。板端「+」扫描找不到 Mesh 灯，因为凭据只能从手机获得。南光的特效、各品牌的风扇和状态回读仍只走手机转发。
 
 ## 屏保
 
@@ -31,7 +33,7 @@
 
 「我的」提供无动作关灯时间、开机恢复预设和屏保文字（预设可选）。启动读取预设值，不主动发开灯帧。屏上「关机」先对当前模式的灯具发送关灯命令，再保存直控预设并通知 AXP2101 关机。有发送错误会留在界面供重试。硬件强制断电无法等待灯控命令。体感阈值须用热靴安装姿态实测。
 
-直控支持 12 张卡片和最多 4 条 BLE 连接，Nikon 共用连接名额。广播灯无需常驻 GATT 连接。南光及其它 SIG Mesh 品牌的直控依赖阶段 10，可使用 Android 转发路径上已有的品牌驱动。
+直控支持 12 张卡片和最多 4 条 BLE 连接，Nikon 和 Mesh 代理共用连接名额。广播灯无需常驻 GATT 连接。
 
 ## Nikon Zf 和定位
 
@@ -77,4 +79,4 @@ Android App 的「我的 → 尼康相机定位」可通过 Nikon 智能设备�
 
 分区表见 `partitions.csv`：NVS 与此前的单应用分区表同址，升级后保留设置；应用分区 4 MB，`saver` 分区 512 KB 存屏保图片。旧版设置（v1）在首次启动时迁移为 v2。
 
-主机测试：`cc -std=c11 -I/absolute/path/to/repo/firmware/console/main /absolute/path/to/repo/firmware/console/tests/console_test.c /absolute/path/to/repo/firmware/console/main/console.c -o /absolute/path/to/console_test && /absolute/path/to/console_test`，新品牌帧向量取自 `protocol/tests/golden.txt` 和 Rust 编码器。 [Noto Sans SC 字体与许可](https://github.com/google/fonts/tree/main/ofl/notosanssc)
+主机测试（macOS，AES 用系统 CommonCrypto）：`cc -std=c11 -I/absolute/path/to/repo/firmware/console/main /absolute/path/to/repo/firmware/console/tests/console_test.c /absolute/path/to/repo/firmware/console/main/console.c /absolute/path/to/repo/firmware/console/main/mesh.c -o /absolute/path/to/console_test && /absolute/path/to/console_test`。新品牌帧和 Mesh 厂商载荷的向量取自 `protocol/tests/golden.txt` 和 Rust 编码器。Mesh 的 k2、k4、AES-CCM 和网络层加密及混淆，用 Mesh Profile 1.0 第 8 节的样例数据核对。分段消息另做一次解密回环检查。 [Noto Sans SC 字体与许可](https://github.com/google/fonts/tree/main/ofl/notosanssc)
