@@ -1,6 +1,22 @@
 # LightHub ESP32-S3 灯控台
 
-目标板为 Waveshare ESP32-S3-Touch-AMOLED-1.8。工程使用 ESP-IDF 5.5 系列和微雪的 BSP，BSP 通过触控芯片识别 V1 / V2。固件的浅色界面沿用 Android App 的元火红、白色圆角灯卡、品牌图标和胶囊开关。底部「灯光控制」和「我的」分别打开设备页和设置页。
+目标板为 Waveshare ESP32-S3-Touch-AMOLED-1.8（V2：CO5300 屏、CST820 触控）。工程使用 ESP-IDF 5.5 系列和微雪的 BSP，BSP 通过触控芯片识别 V1 / V2。固件的浅色界面沿用 Android App 的元火红、白色圆角灯卡、品牌图标和胶囊开关。底部「灯光」和「我的」分别打开设备页和设置页。页面不设标题栏：顶部一行左侧滚动显示状态，右侧放操作按钮，其余高度留给灯卡和设置。正文字号 24 px，字库为 Noto Sans SC 的 GB2312 全集，可显示手机同步来的中文灯名。
+
+## 控制方式
+
+「我的 → 控制方式」有三种：
+
+| 方式 | 说明 |
+| --- | --- |
+| 板端直控 | 板子用自己的蓝牙控灯。右上角「+」扫描直连灯，广播灯在「我的」手动添加。 |
+| 手机转发 | 板子只发指令，由手机 App 执行，可控制 App 支持的全部品牌（含 Mesh）。 |
+| 手机灯库 | 从手机同步灯库后由板子直接控灯，手机可离开。右上角刷新或「同步手机灯库」重新同步：板子开始广播，在 App「我的」点「连接小灯控台」后自动传送。不支持直控的品牌（Mesh）跳过。 |
+
+板端直控和手机灯库支持影器 GCSync、轻装时代 MODE1 / MODE2、智能精灵 ELFIN 广播，以及 BSC Link、优篮子 Ulanzi、永诺 Yongnuo、智云 Zhiyun 的 GATT 直连。GATT 灯按需连接，超过 4 条连接时断开最久未用的一台。智能精灵长按卡片对码，需先让灯断电再通电。南光、神牛、金贝、Lumin、唯卓仕、Sidus 等 SIG Mesh 品牌经手机转发控制。
+
+## 屏保
+
+「我的 → 屏保」可选无操作 15 秒至 10 分钟后进入，或不进入；内容为文字或图片。图片由手机发送：板子点「从手机接收图片」，App 连接后在「我的 → 发送屏保图片到灯控台」选图，App 裁成 368×448 后以 JPEG 传送，保存在独立的 `saver` 分区，断电保留。
 
 ## 控灯
 
@@ -57,4 +73,8 @@ Android App 的「我的 → 尼康相机定位」可通过 Nikon 智能设备�
 
 首次构建会下载 Waveshare BSP、QMI8658 和 LVGL。板卡识别后，使用生成目录中的刷写参数或通过同一工程的 `flash monitor` 安装。先在板卡本身验证触屏和 USB 串口，再进行真灯及相机验收。 [Waveshare 官方板级资料](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.8)
 
-中文字体为 Noto Sans SC 的嵌入子集。新增界面字时，用 `tools/ui_font_subset.c` 和 FreeType 重建 `main/ui_fonts.c`。正文字库包含 ASCII 和界面字符串用字，标题字库仅包含两个页标题所用汉字。生成器从标准输入读取排序去重后的十进制 Unicode 码位，输出 LVGL 字体定义。 [Noto Sans SC 字体与许可](https://github.com/google/fonts/tree/main/ofl/notosanssc)
+中文字体为 Noto Sans SC 的嵌入子集，24 px，覆盖 ASCII、GB2312 全集和界面字符串用字。用 `tools/ui_font_subset.c` 和 FreeType 重建 `main/ui_fonts.c`：生成器参数为字体文件、字号、字重（静态字体填 0）和变量名，从标准输入读取排序去重后的十进制 Unicode 码位，字体缺失的码位会跳过并提示。
+
+分区表见 `partitions.csv`：NVS 与此前的单应用分区表同址，升级后保留设置；应用分区 4 MB，`saver` 分区 512 KB 存屏保图片。旧版设置（v1）在首次启动时迁移为 v2。
+
+主机测试：`cc -std=c11 -I/absolute/path/to/repo/firmware/console/main /absolute/path/to/repo/firmware/console/tests/console_test.c /absolute/path/to/repo/firmware/console/main/console.c -o /absolute/path/to/console_test && /absolute/path/to/console_test`，新品牌帧向量取自 `protocol/tests/golden.txt` 和 Rust 编码器。 [Noto Sans SC 字体与许可](https://github.com/google/fonts/tree/main/ofl/notosanssc)

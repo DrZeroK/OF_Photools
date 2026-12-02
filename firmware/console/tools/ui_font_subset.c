@@ -26,19 +26,22 @@ int main(int argc, char **argv)
         fputs("Unable to load font at requested size.\n", stderr);
         return 1;
     }
+    // Weight 0 selects a static font file; otherwise the font must be variable with a weight axis.
     FT_Fixed axis = (FT_Fixed)weight << 16;
-    if (FT_Set_Var_Design_Coordinates(face, 1, &axis)) {
+    if (weight && FT_Set_Var_Design_Coordinates(face, 1, &axis)) {
         fputs("Expected a variable font with a weight axis.\n", stderr);
         return 1;
     }
-    unsigned codes[1024], count = 0, code, bytes = 0;
-    Glyph glyphs[1024];
+    enum { CAPACITY = 8192 };
+    static unsigned codes[CAPACITY];
+    static Glyph glyphs[CAPACITY];
+    unsigned count = 0, code, bytes = 0;
     printf("static const uint8_t %s_bits[] = {\n", name);
     while (scanf("%u", &code) == 1) {
-        assert(count < 1024 && (!count || codes[count - 1] < code));
+        assert(count < CAPACITY && (!count || codes[count - 1] < code));
         if (!FT_Get_Char_Index(face, code) || FT_Load_Char(face, code, FT_LOAD_RENDER)) {
-            fprintf(stderr, "Could not render U+%04X for %s\n", code, name);
-            return 1;
+            fprintf(stderr, "Skipping U+%04X, not in the font\n", code);
+            continue;
         }
         const FT_GlyphSlot slot = face->glyph;
         const FT_Bitmap *bmp = &slot->bitmap;
@@ -82,7 +85,8 @@ int main(int argc, char **argv)
     printf("const lv_font_t %s = {\n", name);
     printf("    .get_glyph_dsc = lv_font_get_glyph_dsc_fmt_txt, .get_glyph_bitmap = lv_font_get_bitmap_fmt_txt,\n");
     printf("    .line_height = %u, .base_line = %u, .static_bitmap = 1,\n", size * 5 / 4, size / 5);
-    printf("    .dsc = &%s_data, .fallback = &lv_font_montserrat_14,\n};\n\n", name);
+    // Montserrat supplies the LV_SYMBOL icons at the same size.
+    printf("    .dsc = &%s_data, .fallback = &lv_font_montserrat_%u,\n};\n\n", name, size);
     FT_Done_Face(face);
     FT_Done_FreeType(library);
     return 0;

@@ -1,6 +1,7 @@
 #include "console.h"
 #include "radio.h"
 #include "relay.h"
+#include "saver.h"
 #include "ui_assets.h"
 #include "bsp/esp-bsp.h"
 #include "driver/i2c_master.h"
@@ -15,21 +16,43 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { BRIGHTNESS_MIN = 1, SAVER_SECONDS = 30, MAX_STATUS = 120 };
+enum { BRIGHTNESS_MIN = 1, MAX_STATUS = 160, LINK_SECONDS = 180 };
 enum {
     ACCENT = 0xb92124, ACCENT_SOFT = 0xffdad7, INK = 0x202024,
     MUTED = 0x59565f, SURFACE = 0xffffff, TRACK = 0xf5f4f7, SWITCH_OFF = 0xdad8df,
-    NAV_HEIGHT = 54, FORM_HEIGHT = 312,
+    SCREEN_W = 368, SCREEN_H = 448, HEADER = 54, NAV_HEIGHT = 58,
+    LIST_W = 352, FORM_HEIGHT = SCREEN_H - HEADER - NAV_HEIGHT - 4, CARD_H = 112,
 };
 
+typedef enum { DIRECT, RELAY, SYNCED } Route;
+typedef enum { LINK_NONE, LINK_SYNC, LINK_IMAGE } LinkJob;
+
+// Version 1 layout, read once to migrate settings saved by the previous firmware.
 typedef struct {
-    uint8_t version;
-    uint8_t count;
-    uint8_t scope;
-    uint8_t idle_minutes;
-    uint8_t restore;
+    char name[28];
+    Link link;
+    uint8_t address[6];
+    uint8_t address_type;
+    uint8_t group;
+    bool color_capable;
+    bool color;
+    uint8_t brightness;
+    uint16_t kelvin;
+    uint16_t hue;
+} LightV1;
+
+typedef struct {
+    uint8_t version, count, scope, idle_minutes, restore;
+    char saver[32];
+    LightV1 lights[LIGHT_LIMIT];
+} SettingsV1;
+
+typedef struct {
+    uint8_t version, count, scope, idle_minutes, restore, route, saver_image, synced_count;
+    uint16_t saver_seconds;
     char saver[32];
     Light lights[LIGHT_LIMIT];
+    Light synced[LIGHT_LIMIT];
 } Settings;
 
 typedef struct {
@@ -42,8 +65,11 @@ typedef struct {
     uint32_t last_tap;
 } Card;
 
-static Settings settings = {.version = 1, .restore = 1, .saver = "LightHub"};
+static const uint16_t saver_choices[] = {15, 30, 60, 120, 300, 600, 0};
+static Settings settings = {.version = 2, .restore = 1, .saver = "LightHub", .saver_seconds = 30};
 static Lamp lamps[LIGHT_LIMIT];
+static Lamp kept[2][LIGHT_LIMIT]; // DIRECT and SYNCED lists while the other route is on screen
+static size_t kept_count[2];
 static uint8_t pending[LIGHT_LIMIT];
 static int8_t failure[LIGHT_LIMIT];
 static Card cards[LIGHT_LIMIT];
@@ -52,17 +78,21 @@ static nvs_handle_t store;
 static bool can_save, dirty, scan_requested, shutting_down, asleep, imu_ready;
 static Scope scope;
 static uintptr_t camera_job;
-static bool phone_mode, phone_ready, phone_list_received, requested_phone_mode;
-static Lamp direct_lamps[LIGHT_LIMIT];
-static size_t direct_count;
+static Route route, requested_route;
+static bool phone_mode, phone_ready, phone_list_received;
+static LinkJob link_job;
+static int64_t link_deadline;
+static Light incoming[LIGHT_LIMIT];
+static size_t incoming_count;
+static unsigned incoming_skipped;
+static uint32_t image_size, image_received;
 static uint8_t relay_seq;
 static uint8_t relay_caps[LIGHT_LIMIT];
-static uint16_t relay_min[LIGHT_LIMIT], relay_max[LIGHT_LIMIT];
 static lv_obj_t *status, *list, *saver_overlay, *add_text, *saver_text;
 static uint32_t revision[LIGHT_LIMIT];
 static int64_t activity_us, edited_us;
 static qmi8658_dev_t imu;
-static char message[MAX_STATUS] = "扫描直连灯，或在「我的」添加广播灯。";
+static char message[MAX_STATUS] = "点右上角 + 扫描直连灯，或在「我的」添加广播灯。";
 static i2c_master_dev_handle_t pmu;
 
 static void note(const char *text)
@@ -79,43 +109,110 @@ static void edited(void)
     edited_us = esp_timer_get_time();
 }
 
+static uint16_t clamp16(unsigned value, unsigned low, unsigned high)
+{
+    return value < low ? low : value > high ? high : value;
+}
+
+static void restore_light(Light *light)
+{
+    if (!settings.restore) {
+        light->brightness = 50;
+        light->kelvin = clamp16(5600, light->min_kelvin, light->max_kelvin);
+        light->hue = 0;
+        light->color = false;
+    }
+}
+
+static Light migrate_light(const LightV1 *old)
+{
+    Light light = {.link = old->link, .address_type = old->address_type, .group = old->group,
+                   .color_capable = old->color_capable, .color = old->color, .brightness = old->brightness,
+                   .kelvin = old->kelvin, .hue = old->hue, .min_kelvin = 2700, .max_kelvin = 6500};
+    memcpy(light.name, old->name, sizeof(old->name));
+    light.name[sizeof(old->name) - 1] = '\0';
+    memcpy(light.address, old->address, sizeof(light.address));
+    return light;
+}
+
+static bool read_settings(Settings *saved)
+{
+    size_t size = 0;
+    if (nvs_get_blob(store, "settings", NULL, &size) != ESP_OK) {
+        return false;
+    }
+    if (size == sizeof(Settings)) {
+        return nvs_get_blob(store, "settings", saved, &size) == ESP_OK && saved->version == 2;
+    }
+    static SettingsV1 old;
+    if (size != sizeof(old) || nvs_get_blob(store, "settings", &old, &size) != ESP_OK || old.version != 1 ||
+        old.count > LIGHT_LIMIT) {
+        return false;
+    }
+    *saved = (Settings){.version = 2, .count = old.count, .scope = old.scope, .idle_minutes = old.idle_minutes,
+                        .restore = old.restore, .route = DIRECT, .saver_seconds = 30};
+    memcpy(saved->saver, old.saver, sizeof(saved->saver));
+    for (size_t i = 0; i < old.count; i++) {
+        saved->lights[i] = migrate_light(&old.lights[i]);
+    }
+    return true;
+}
+
+static bool lights_valid(const Light *lights, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        if (!light_valid(&lights[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void load_settings(void)
 {
     if (nvs_open("console", NVS_READWRITE, &store) != ESP_OK) {
         return;
     }
     can_save = true;
-    Settings saved;
-    size_t size = sizeof(saved);
-    if (nvs_get_blob(store, "settings", &saved, &size) != ESP_OK || size != sizeof(saved) ||
-        saved.version != 1 || saved.count > LIGHT_LIMIT || saved.scope > LTF_ONLY ||
-        saved.idle_minutes > 30 || saved.restore > 1 ||
-        !memchr(saved.saver, '\0', sizeof(saved.saver))) {
+    static Settings saved;
+    bool seconds_ok = false;
+    if (!read_settings(&saved)) {
         return;
     }
-    for (size_t i = 0; i < saved.count; i++) {
-        if (!light_valid(&saved.lights[i])) {
-            return;
-        }
-        lamps[i].light = saved.lights[i];
-        if (!saved.restore) {
-            lamps[i].light.brightness = 50;
-            lamps[i].light.kelvin = 5600;
-            lamps[i].light.hue = 0;
-            lamps[i].light.color = false;
-        }
+    for (size_t i = 0; i < sizeof(saver_choices) / sizeof(saver_choices[0]); i++) {
+        seconds_ok |= saved.saver_seconds == saver_choices[i];
+    }
+    if (saved.count > LIGHT_LIMIT || saved.synced_count > LIGHT_LIMIT || saved.scope > LTF_ONLY ||
+        saved.idle_minutes > 30 || saved.restore > 1 || (saved.route != DIRECT && saved.route != SYNCED) ||
+        saved.saver_image > 1 || !seconds_ok || !memchr(saved.saver, '\0', sizeof(saved.saver)) ||
+        !lights_valid(saved.lights, saved.count) || !lights_valid(saved.synced, saved.synced_count)) {
+        return;
     }
     settings = saved;
-    scope = saved.scope;
+    for (size_t i = 0; i < saved.count; i++) {
+        lamps[i].light = saved.lights[i];
+        restore_light(&lamps[i].light);
+    }
+    for (size_t i = 0; i < saved.synced_count; i++) {
+        kept[1][i].light = saved.synced[i];
+        restore_light(&kept[1][i].light);
+    }
     lamp_count = saved.count;
+    kept_count[1] = saved.synced_count;
+    scope = saved.scope;
+    requested_route = saved.route;
 }
 
 static bool save_settings(void)
 {
-    settings.count = phone_mode ? direct_count : lamp_count;
+    const Lamp *direct = route == DIRECT ? lamps : kept[0];
+    const Lamp *synced = route == SYNCED ? lamps : kept[1];
+    settings.count = route == DIRECT ? lamp_count : kept_count[0];
+    settings.synced_count = route == SYNCED ? lamp_count : kept_count[1];
     settings.scope = scope;
-    for (size_t i = 0; i < settings.count; i++) {
-        settings.lights[i] = phone_mode ? direct_lamps[i].light : lamps[i].light;
+    for (size_t i = 0; i < LIGHT_LIMIT; i++) {
+        settings.lights[i] = i < settings.count ? direct[i].light : (Light){0};
+        settings.synced[i] = i < settings.synced_count ? synced[i].light : (Light){0};
     }
     return can_save && nvs_set_blob(store, "settings", &settings, sizeof(settings)) == ESP_OK &&
            nvs_commit(store) == ESP_OK;
@@ -144,7 +241,6 @@ static void queue_power(size_t index)
 
 static void show_home(void);
 static void show_settings(lv_event_t *event);
-static void show_saver(void);
 static void close_settings(lv_event_t *event);
 
 static void touch(void)
@@ -155,14 +251,23 @@ static void touch(void)
     }
 }
 
+static void drop_saver(void)
+{
+    if (saver_overlay) {
+        lv_obj_delete(saver_overlay);
+        saver_overlay = NULL;
+    }
+}
+
 static lv_obj_t *button(lv_obj_t *parent, const char *text, lv_event_cb_t callback, void *data)
 {
     lv_obj_t *object = lv_button_create(parent);
-    lv_obj_set_height(object, 41);
+    lv_obj_set_height(object, 46);
     lv_obj_set_style_radius(object, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(TRACK), 0);
     lv_obj_set_style_text_color(object, lv_color_hex(INK), 0);
     lv_obj_set_style_shadow_width(object, 0, 0);
+    lv_obj_set_style_pad_hor(object, 14, 0);
     lv_obj_add_event_cb(object, callback, LV_EVENT_CLICKED, data);
     lv_obj_t *label = lv_label_create(object);
     lv_label_set_text(label, text);
@@ -178,6 +283,32 @@ static lv_obj_t *caption(lv_obj_t *parent, const char *text, unsigned color)
     return label;
 }
 
+static lv_obj_t *plain_box(lv_obj_t *parent)
+{
+    lv_obj_t *box = lv_obj_create(parent);
+    lv_obj_set_style_pad_all(box, 0, 0);
+    lv_obj_set_style_bg_opa(box, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(box, 0, 0);
+    lv_obj_set_scrollable(box, false);
+    return box;
+}
+
+// One header row replaces the page titles: a scrolling status line on the left, actions on the right.
+static lv_obj_t *header(lv_obj_t *screen, lv_coord_t actions_width)
+{
+    status = caption(screen, message, MUTED);
+    lv_obj_set_width(status, SCREEN_W - 26 - actions_width);
+    lv_label_set_long_mode(status, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_align(status, LV_ALIGN_TOP_LEFT, 12, 16);
+    lv_obj_t *actions = plain_box(screen);
+    lv_obj_set_size(actions, actions_width, 46);
+    lv_obj_align(actions, LV_ALIGN_TOP_RIGHT, -8, 4);
+    lv_obj_set_flex_flow(actions, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(actions, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(actions, 6, 0);
+    return actions;
+}
+
 static void navigation(lv_obj_t *parent, bool settings_selected)
 {
     lv_obj_t *bar = lv_obj_create(parent);
@@ -187,13 +318,13 @@ static void navigation(lv_obj_t *parent, bool settings_selected)
     lv_obj_set_style_border_width(bar, 0, 0);
     lv_obj_set_style_radius(bar, 0, 0);
     lv_obj_set_style_bg_color(bar, lv_color_hex(SURFACE), 0);
-    lv_obj_set_style_pad_all(bar, 4, 0);
+    lv_obj_set_style_pad_all(bar, 5, 0);
     lv_obj_set_flex_flow(bar, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(bar, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *lights = button(bar, LV_SYMBOL_LIST "  灯光控制", close_settings, NULL);
+    lv_obj_t *lights = button(bar, LV_SYMBOL_LIST "  灯光", close_settings, NULL);
     lv_obj_t *settings_tab = button(bar, LV_SYMBOL_SETTINGS "  我的", show_settings, NULL);
-    lv_obj_set_width(lights, 164);
-    lv_obj_set_width(settings_tab, 164);
+    lv_obj_set_width(lights, 170);
+    lv_obj_set_width(settings_tab, 170);
     lv_obj_t *active = settings_selected ? settings_tab : lights;
     lv_obj_t *inactive = settings_selected ? lights : settings_tab;
     lv_obj_set_style_bg_color(active, lv_color_hex(ACCENT_SOFT), 0);
@@ -221,19 +352,19 @@ static void card_update(size_t index)
     }
     const Lamp *lamp = &lamps[index];
     card_status(index);
-    if (card->alternate && phone_mode && !lamp->light.color && !(relay_caps[index] & 2u)) {
+    const bool has_cct = lamp->light.min_kelvin < lamp->light.max_kelvin &&
+                         (!phone_mode || (relay_caps[index] & 2u));
+    if (card->alternate && !lamp->light.color && !has_cct) {
         card->alternate = false;
     }
     if (card->alternate && lamp->light.color) {
         lv_slider_set_range(card->slider, 0, 359);
         lv_slider_set_value(card->slider, lamp->light.hue, LV_ANIM_OFF);
-        lv_label_set_text_fmt(card->value, "色相  %u°", lamp->light.hue);
+        lv_label_set_text_fmt(card->value, "色相 %u°", lamp->light.hue);
     } else if (card->alternate) {
-        int min = phone_mode ? relay_min[index] : 2700;
-        int max = phone_mode ? relay_max[index] : 6500;
-        lv_slider_set_range(card->slider, min, max);
+        lv_slider_set_range(card->slider, lamp->light.min_kelvin, lamp->light.max_kelvin);
         lv_slider_set_value(card->slider, lamp->light.kelvin, LV_ANIM_OFF);
-        lv_label_set_text_fmt(card->value, "色温  %u K", lamp->light.kelvin);
+        lv_label_set_text_fmt(card->value, "%u K", lamp->light.kelvin);
     } else {
         lv_slider_set_range(card->slider, BRIGHTNESS_MIN, 100);
         lv_slider_set_value(card->slider, lamp->light.brightness, LV_ANIM_OFF);
@@ -259,10 +390,11 @@ static void toggle_light(lv_event_t *event)
 static void bind_light(lv_event_t *event)
 {
     size_t index = (uintptr_t)lv_event_get_user_data(event);
-    if (!shutting_down && lamps[index].light.link == GC) {
+    const Link link = lamps[index].light.link;
+    if (!shutting_down && (link == GC || link == ELFIN)) {
         touch();
         queue_change(index, BIND);
-        note("正在绑定。请仅让目标影器灯进入配对。");
+        note(link == GC ? "正在绑定。请仅让目标影器灯进入配对。" : "正在对码约 10 秒。请先让精灵灯断电再通电。");
     }
 }
 
@@ -323,14 +455,11 @@ static void slider_event(lv_event_t *event)
         } else if (lamp->light.color) {
             lamp->light.hue = value;
             change = COLOR;
-            lv_label_set_text_fmt(card->value, "色相  %d°", value);
+            lv_label_set_text_fmt(card->value, "色相 %d°", value);
         } else {
-            int kelvin = (value + 50) / 100 * 100;
-            int min = phone_mode ? relay_min[index] : 2700;
-            int max = phone_mode ? relay_max[index] : 6500;
-            lamp->light.kelvin = kelvin < min ? min : kelvin > max ? max : kelvin;
+            lamp->light.kelvin = clamp16((value + 50) / 100 * 100, lamp->light.min_kelvin, lamp->light.max_kelvin);
             change = TEMPERATURE;
-            lv_label_set_text_fmt(card->value, "色温  %u K", lamp->light.kelvin);
+            lv_label_set_text_fmt(card->value, "%u K", lamp->light.kelvin);
         }
         if (lamp->on) {
             queue_change(index, change);
@@ -339,20 +468,30 @@ static void slider_event(lv_event_t *event)
     }
 }
 
+static const char *brand_mark(Link link)
+{
+    static const char *marks[LINK_COUNT] = {
+        [PHONE_OTHER] = LV_SYMBOL_CHARGE, [ELFIN] = "ELF", [SJTY] = "BSC",
+        [ULANZI] = "ULZ", [YONGNUO] = "YN", [ZHIYUN] = "ZY",
+    };
+    return link < LINK_COUNT && marks[link] ? marks[link] : LV_SYMBOL_CHARGE;
+}
+
 static void make_card(size_t index)
 {
     Lamp *lamp = &lamps[index];
     Card *card = &cards[index];
     void *key = (void *)(uintptr_t)index;
     lv_obj_t *object = lv_obj_create(list);
-    lv_obj_set_size(object, lv_pct(100), 112);
+    lv_obj_set_size(object, lv_pct(100), CARD_H);
     lv_obj_set_scrollable(object, false);
-    lv_obj_set_style_pad_all(object, 12, 0);
+    lv_obj_set_style_pad_all(object, 10, 0);
     lv_obj_set_style_radius(object, 22, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_border_width(object, 0, 0);
+
     lv_obj_t *tile = lv_obj_create(object);
-    lv_obj_set_size(tile, 76, 42);
+    lv_obj_set_size(tile, 68, 40);
     lv_obj_set_style_pad_all(tile, 0, 0);
     lv_obj_set_style_radius(tile, 12, 0);
     lv_obj_set_style_bg_color(tile, lv_color_hex(TRACK), 0);
@@ -365,50 +504,54 @@ static void make_card(size_t index)
         lv_image_set_src(image, logo);
         lv_obj_center(image);
     } else {
-        lv_obj_center(caption(tile, LV_SYMBOL_CHARGE, MUTED));
+        lv_obj_t *mark = caption(tile, brand_mark(lamp->light.link), MUTED);
+        lv_obj_set_style_text_font(mark, &lv_font_montserrat_18, 0);
+        lv_obj_center(mark);
     }
+
     const char *name_text = lamp->light.name;
     if (phone_mode && (lamp->light.link == GC || lamp->light.link == LTF) &&
         name_text[0] && name_text[1] == ' ') {
         name_text += 2;
     }
     lv_obj_t *name = caption(object, name_text, INK);
-    lv_obj_set_width(name, lamp->light.color_capable ? 132 : 218);
-    lv_obj_align(name, LV_ALIGN_TOP_LEFT, 88, -2);
+    lv_obj_set_width(name, LIST_W - 20 - 78 - (lamp->light.color_capable ? 82 : 0));
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
-    const char *connection = phone_mode ? "手机转发" : lamp->light.link == LTF ? "蓝牙直连" : "蓝牙广播";
-    lv_obj_align(caption(object, connection, MUTED), LV_ALIGN_TOP_LEFT, 88, 20);
+    lv_obj_align(name, LV_ALIGN_TOP_LEFT, 78, 6);
     lv_obj_add_event_cb(object, card_tap, LV_EVENT_SHORT_CLICKED, key);
-    if (!phone_mode && lamp->light.link == GC) {
+    if (!phone_mode && (lamp->light.link == GC || lamp->light.link == ELFIN)) {
         lv_obj_add_event_cb(object, bind_light, LV_EVENT_LONG_PRESSED, key);
     }
-    card->status = caption(object, "", MUTED);
-    lv_obj_align(card->status, LV_ALIGN_BOTTOM_RIGHT, 0, -36);
-    card->power = lv_switch_create(object);
-    lv_obj_set_size(card->power, 55, 34);
-    lv_obj_align(card->power, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
-    lv_obj_set_style_bg_color(card->power, lv_color_hex(SWITCH_OFF), LV_PART_MAIN);
-    lv_obj_set_style_bg_color(card->power, lv_color_hex(ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
-    lv_obj_set_style_bg_color(card->power, lv_color_hex(SURFACE), LV_PART_KNOB);
-    lv_obj_set_ext_click_area(card->power, 6);
-    lv_obj_add_event_cb(card->power, toggle_light, LV_EVENT_VALUE_CHANGED, key);
     if (lamp->light.color_capable) {
         lv_obj_t *color = button(object, lamp->light.color ? "彩光" : "白光", change_color, key);
-        lv_obj_set_height(color, 32);
+        lv_obj_set_size(color, 76, 40);
+        lv_obj_set_style_pad_hor(color, 0, 0);
         lv_obj_align(color, LV_ALIGN_TOP_RIGHT, 0, 0);
     }
+
     card->slider = lv_slider_create(object);
-    lv_obj_set_size(card->slider, 236, 34);
+    lv_obj_set_size(card->slider, LIST_W - 20 - 74, 44);
     lv_obj_align(card->slider, LV_ALIGN_BOTTOM_LEFT, 0, 0);
-    lv_obj_set_style_radius(card->slider, 10, LV_PART_MAIN);
-    lv_obj_set_style_radius(card->slider, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(card->slider, 12, LV_PART_MAIN);
+    lv_obj_set_style_radius(card->slider, 12, LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(card->slider, lv_color_hex(TRACK), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(card->slider, LV_OPA_TRANSP, LV_PART_KNOB);
     lv_obj_set_style_outline_opa(card->slider, LV_OPA_TRANSP, LV_PART_KNOB);
     lv_obj_set_ext_click_area(card->slider, 6);
     card->value = caption(card->slider, "", INK);
     lv_obj_align(card->value, LV_ALIGN_LEFT_MID, 12, 0);
+    card->status = caption(card->slider, "", MUTED);
+    lv_obj_align(card->status, LV_ALIGN_RIGHT_MID, -10, 0);
     lv_obj_add_event_cb(card->slider, slider_event, LV_EVENT_ALL, key);
+
+    card->power = lv_switch_create(object);
+    lv_obj_set_size(card->power, 64, 40);
+    lv_obj_align(card->power, LV_ALIGN_BOTTOM_RIGHT, 0, -2);
+    lv_obj_set_style_bg_color(card->power, lv_color_hex(SWITCH_OFF), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(card->power, lv_color_hex(ACCENT), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_style_bg_color(card->power, lv_color_hex(SURFACE), LV_PART_KNOB);
+    lv_obj_set_ext_click_area(card->power, 6);
+    lv_obj_add_event_cb(card->power, toggle_light, LV_EVENT_VALUE_CHANGED, key);
     card_update(index);
 }
 
@@ -428,13 +571,47 @@ static void global_control(lv_event_t *event)
     }
 }
 
+static void end_link(void)
+{
+    if (!phone_mode) {
+        relay_set_active(false);
+        phone_ready = false;
+    }
+    link_job = LINK_NONE;
+    image_size = 0;
+}
+
+static void start_link(LinkJob job)
+{
+    if (shutting_down) {
+        return;
+    }
+    if (phone_mode) {
+        link_job = job;
+        phone_ready = phone_ready && (job != LINK_SYNC || relay_send(8, ++relay_seq, NULL, 0));
+        note(job == LINK_SYNC ? "正在读取手机灯库…" : "请在 App 的「我的」发送屏保图片。");
+        return;
+    }
+    if (!link_job && !relay_set_active(true)) {
+        note("无法开启手机连接，请重试。");
+        return;
+    }
+    link_job = job;
+    link_deadline = esp_timer_get_time() + (int64_t)LINK_SECONDS * 1000000;
+    phone_ready = false;
+    note(job == LINK_SYNC ? "请在 App 的「我的」连接小灯控台，连接后自动同步。"
+                          : "请在 App 的「我的」连接小灯控台，再发送屏保图片。");
+}
+
 static void request_scan(lv_event_t *event)
 {
     (void)event;
     touch();
-    if (!scan_requested && !shutting_down) {
+    if (route == SYNCED) {
+        start_link(LINK_SYNC);
+    } else if (!scan_requested && !shutting_down) {
         scan_requested = true;
-        note(phone_mode ? "正在读取手机灯具列表…" : "正在扫描 MODE1 直连灯…");
+        note(phone_mode ? "正在读取手机灯具列表…" : "正在扫描直连灯…");
     }
 }
 
@@ -451,13 +628,25 @@ static void show_saver(void)
         lv_obj_set_size(saver_overlay, lv_pct(100), lv_pct(100));
         lv_obj_center(saver_overlay);
         lv_obj_set_scrollable(saver_overlay, false);
+        lv_obj_set_style_pad_all(saver_overlay, 0, 0);
+        lv_obj_set_style_radius(saver_overlay, 0, 0);
         lv_obj_set_style_border_width(saver_overlay, 0, 0);
         lv_obj_set_style_bg_color(saver_overlay, lv_color_black(), 0);
         lv_obj_add_event_cb(saver_overlay, wake_saver, LV_EVENT_CLICKED, NULL);
-        lv_obj_t *label = lv_label_create(saver_overlay);
-        lv_label_set_text(label, settings.saver);
-        lv_obj_set_style_text_color(label, lv_color_white(), 0);
-        lv_obj_center(label);
+        const lv_image_dsc_t *picture = settings.saver_image ? saver_picture() : NULL;
+        if (picture) {
+            lv_obj_center(lv_image_create(saver_overlay));
+            lv_image_set_src(lv_obj_get_child(saver_overlay, 0), picture);
+        } else {
+            lv_obj_t *label = lv_label_create(saver_overlay);
+            lv_label_set_text(label, settings.saver);
+            lv_obj_set_style_text_color(label, lv_color_white(), 0);
+            lv_obj_set_style_transform_scale(label, 512, 0);
+            lv_obj_center(label);
+            lv_obj_update_layout(label);
+            lv_obj_set_style_transform_pivot_x(label, lv_obj_get_width(label) / 2, 0);
+            lv_obj_set_style_transform_pivot_y(label, lv_obj_get_height(label) / 2, 0);
+        }
     }
     lv_obj_set_hidden(saver_overlay, false);
 }
@@ -472,58 +661,48 @@ static void reset_screen(void)
     touch();
 }
 
+static const char *empty_hint(void)
+{
+    return route == SYNCED ? "点右上角刷新，从手机同步灯库。在 App 的「我的」连接小灯控台。" :
+           route == RELAY  ? "在 App 的「我的」连接小灯控台后，这里显示手机上的灯。" :
+                             "点右上角 + 扫描直连灯，或在「我的」添加广播灯。";
+}
+
 static void show_home(void)
 {
     reset_screen();
     lv_obj_t *screen = lv_screen_active();
-    lv_obj_t *title = caption(screen, "元火摄影箱", INK);
-    lv_obj_set_style_text_font(title, &ui_title_font, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 17, 17);
-    lv_obj_align(caption(screen, phone_mode ? "手机转发" : "板端直控", MUTED), LV_ALIGN_TOP_LEFT, 18, 57);
-    lv_obj_t *scan = button(screen, phone_mode ? LV_SYMBOL_REFRESH : "+", request_scan, NULL);
+    lv_obj_t *actions = header(screen, 196);
+    lv_obj_t *on = button(actions, "全开", global_control, (void *)1);
+    lv_obj_set_style_bg_color(on, lv_color_hex(ACCENT_SOFT), 0);
+    lv_obj_set_style_text_color(on, lv_color_hex(ACCENT), 0);
+    button(actions, "全关", global_control, NULL);
+    lv_obj_t *scan = button(actions, route == DIRECT ? LV_SYMBOL_PLUS : LV_SYMBOL_REFRESH, request_scan, NULL);
     lv_obj_set_size(scan, 46, 46);
     lv_obj_set_style_pad_all(scan, 0, 0);
     lv_obj_set_style_bg_color(scan, lv_color_hex(ACCENT), 0);
     lv_obj_set_style_text_color(scan, lv_color_hex(SURFACE), 0);
-    lv_obj_set_style_text_font(scan, phone_mode ? &lv_font_montserrat_18 : &lv_font_montserrat_24, 0);
-    lv_obj_align(scan, LV_ALIGN_TOP_RIGHT, -17, 18);
-    lv_obj_align(caption(screen, "设备", ACCENT), LV_ALIGN_TOP_LEFT, 19, 99);
-    lv_obj_t *underline = lv_obj_create(screen);
-    lv_obj_set_size(underline, 23, 3);
-    lv_obj_set_style_radius(underline, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(underline, 0, 0);
-    lv_obj_set_style_bg_color(underline, lv_color_hex(ACCENT), 0);
-    lv_obj_align(underline, LV_ALIGN_TOP_LEFT, 23, 121);
-    lv_obj_t *controls = lv_obj_create(screen);
-    lv_obj_set_size(controls, 205, 44);
-    lv_obj_align(controls, LV_ALIGN_TOP_RIGHT, -14, 88);
-    lv_obj_set_style_pad_all(controls, 0, 0);
-    lv_obj_set_style_bg_opa(controls, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(controls, 0, 0);
-    lv_obj_set_scrollable(controls, false);
-    lv_obj_set_flex_flow(controls, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(controls, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_t *on = button(controls, "全部开", global_control, (void *)1);
-    lv_obj_set_style_bg_color(on, lv_color_hex(ACCENT_SOFT), 0);
-    lv_obj_set_style_text_color(on, lv_color_hex(ACCENT), 0);
-    button(controls, "全部关", global_control, NULL);
-    status = caption(screen, message, MUTED);
-    lv_obj_set_width(status, 328);
-    lv_label_set_long_mode(status, LV_LABEL_LONG_DOT);
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 135);
 
     list = lv_obj_create(screen);
-    lv_obj_set_size(list, 344, 232);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 162);
+    lv_obj_set_size(list, LIST_W, SCREEN_H - HEADER - NAV_HEIGHT - 2);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, HEADER);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_pad_all(list, 0, 0);
     lv_obj_set_style_pad_row(list, 8, 0);
     lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    size_t shown = 0;
     for (size_t i = 0; i < lamp_count; i++) {
         if (in_scope(lamps[i].light.link, scope)) {
             make_card(i);
+            shown++;
         }
+    }
+    if (!shown) {
+        lv_obj_t *hint = caption(list, empty_hint(), MUTED);
+        lv_obj_set_width(hint, lv_pct(100));
+        lv_obj_set_style_pad_all(hint, 16, 0);
+        lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
     }
     navigation(screen, false);
 }
@@ -536,7 +715,6 @@ static bool add_light(const Light *light)
     for (size_t i = 0; i < lamp_count; i++) {
         const Light *old = &lamps[i].light;
         if (old->link == light->link && old->group == light->group &&
-            old->address_type == light->address_type &&
             !memcmp(old->address, light->address, sizeof(light->address))) {
             return false;
         }
@@ -552,13 +730,32 @@ static void add_broadcast(lv_event_t *event)
     if (shutting_down || phone_mode) {
         return;
     }
+    if (route == SYNCED) {
+        note("手机灯库由手机同步，请切到板端直控后添加。");
+        return;
+    }
     const char *text = lv_textarea_get_text(add_text);
     uintptr_t kind = (uintptr_t)lv_event_get_user_data(event);
-    Light light = {.brightness = 50, .kelvin = 5600};
+    Light light = {.brightness = 50, .kelvin = 5600, .min_kelvin = 2700, .max_kelvin = 6500};
     unsigned first, second, third, group;
     char trailing;
 
-    if (kind == 2) {
+    if (kind == 3) {
+        if (!text[0]) {
+            text = "2E2A00";
+        }
+        if (strlen(text) != 6 || strspn(text, "0123456789abcdefABCDEF") != 6 ||
+            sscanf(text, "%2x%2x%2x", &first, &second, &third) != 3) {
+            note("请输入 6 位精灵 PID，留空为 2E2A00。");
+            return;
+        }
+        light.link = ELFIN;
+        light.address[0] = first;
+        light.address[1] = second;
+        light.address[2] = third;
+        light.min_kelvin = 2800;
+        snprintf(light.name, sizeof(light.name), "精灵 %02X%02X%02X", first, second, third);
+    } else if (kind == 2) {
         if (sscanf(text, "%u %u %c", &first, &group, &trailing) != 2 ||
             first < 1 || first > 100 || group < 1 || group > 6) {
             note("请输入 MODE2 频道与分组编号。");
@@ -587,7 +784,7 @@ static void add_broadcast(lv_event_t *event)
     }
     if (add_light(&light)) {
         lv_textarea_set_text(add_text, "");
-        note("灯具已添加，可返回灯光控制。");
+        note(kind == 3 ? "已添加。长按卡片可对码。" : "灯具已添加，可返回灯光控制。");
     } else {
         note("地址无效、灯具重复或列表已满。");
     }
@@ -627,10 +824,21 @@ static void setting_change(lv_event_t *event)
         break;
     case 3:
         snprintf(settings.saver, sizeof(settings.saver), "%s", lv_textarea_get_text(target));
+        drop_saver();
         break;
     case 4:
-        requested_phone_mode = lv_dropdown_get_selected(target) == 1;
+        requested_route = lv_dropdown_get_selected(target);
         return;
+    case 5:
+        settings.saver_seconds = saver_choices[lv_dropdown_get_selected(target)];
+        break;
+    case 6:
+        settings.saver_image = lv_dropdown_get_selected(target);
+        if (settings.saver_image && !saver_picture()) {
+            note("还没有屏保图片，请从手机发送。");
+        }
+        drop_saver();
+        break;
     }
     edited();
 }
@@ -642,6 +850,12 @@ static void request_camera(lv_event_t *event)
         camera_job = (uintptr_t)lv_event_get_user_data(event);
         note("正在连接或操作 Nikon Zf…");
     }
+}
+
+static void request_link(lv_event_t *event)
+{
+    touch();
+    start_link((LinkJob)(uintptr_t)lv_event_get_user_data(event));
 }
 
 static void request_shutdown(lv_event_t *event)
@@ -672,7 +886,7 @@ static void keyboard_event(lv_event_t *event)
         lv_obj_t *form = lv_obj_get_parent(field);
         lv_keyboard_set_textarea(keyboard, field);
         lv_obj_set_hidden(keyboard, false);
-        lv_obj_set_height(form, 166);
+        lv_obj_set_height(form, SCREEN_H - HEADER - 200);
         lv_obj_update_layout(form);
         lv_obj_scroll_to_view(field, LV_ANIM_OFF);
     } else {
@@ -689,7 +903,7 @@ static lv_obj_t *dropdown(lv_obj_t *parent, const char *choices, unsigned value,
 {
     lv_obj_t *object = lv_dropdown_create(parent);
     lv_obj_set_width(object, lv_pct(100));
-    lv_obj_set_style_radius(object, 12, 0);
+    lv_obj_set_style_radius(object, 14, 0);
     lv_obj_set_style_border_width(object, 0, 0);
     lv_obj_set_style_bg_color(object, lv_color_hex(TRACK), 0);
     lv_dropdown_set_options(object, choices);
@@ -698,34 +912,57 @@ static lv_obj_t *dropdown(lv_obj_t *parent, const char *choices, unsigned value,
     return object;
 }
 
+static void form_button(lv_obj_t *form, const char *text, lv_event_cb_t callback, uintptr_t data)
+{
+    lv_obj_set_width(button(form, text, callback, (void *)data), lv_pct(100));
+}
+
+static lv_obj_t *text_field(lv_obj_t *form, const char *placeholder, size_t limit)
+{
+    lv_obj_t *field = lv_textarea_create(form);
+    lv_obj_set_width(field, lv_pct(100));
+    lv_textarea_set_one_line(field, true);
+    lv_textarea_set_max_length(field, limit);
+    lv_textarea_set_placeholder_text(field, placeholder);
+    return field;
+}
+
 static void show_settings(lv_event_t *event)
 {
     (void)event;
     reset_screen();
     lv_obj_t *screen = lv_screen_active();
-    lv_obj_t *title = caption(screen, "我的", INK);
-    lv_obj_set_style_text_font(title, &ui_title_font, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 17, 13);
-    lv_obj_t *off = button(screen, LV_SYMBOL_POWER "  关机", request_shutdown, NULL);
+    lv_obj_t *off = button(header(screen, 118), LV_SYMBOL_POWER " 关机", request_shutdown, NULL);
     lv_obj_set_style_text_color(off, lv_color_hex(ACCENT), 0);
-    lv_obj_align(off, LV_ALIGN_TOP_RIGHT, -17, 12);
-    status = caption(screen, message, MUTED);
-    lv_obj_set_width(status, 328);
-    lv_label_set_long_mode(status, LV_LABEL_LONG_DOT);
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, 54);
 
     lv_obj_t *form = lv_obj_create(screen);
-    lv_obj_set_size(form, 344, FORM_HEIGHT);
-    lv_obj_align(form, LV_ALIGN_TOP_MID, 0, 76);
+    lv_obj_set_size(form, LIST_W, FORM_HEIGHT);
+    lv_obj_align(form, LV_ALIGN_TOP_MID, 0, HEADER);
     lv_obj_set_flex_flow(form, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_bg_color(form, lv_color_hex(SURFACE), 0);
     lv_obj_set_style_border_width(form, 0, 0);
     lv_obj_set_style_radius(form, 22, 0);
-    lv_obj_set_style_pad_row(form, 9, 0);
+    lv_obj_set_style_pad_all(form, 12, 0);
+    lv_obj_set_style_pad_row(form, 10, 0);
 
-    caption(form, "连接设置", ACCENT);
-    dropdown(form, "板端直控\n手机转发", phone_mode, 4);
-    dropdown(form, phone_mode ? "全部品牌\n仅影器\n仅轻装时代" : "双品牌\n仅影器\n仅轻装时代", scope, 0);
+    caption(form, "控制方式", ACCENT);
+    dropdown(form, "板端直控\n手机转发\n手机灯库（同步后板端直控）", requested_route, 4);
+    dropdown(form, "全部品牌\n仅影器\n仅轻装时代", scope, 0);
+    form_button(form, LV_SYMBOL_REFRESH "  同步手机灯库", request_link, LINK_SYNC);
+
+    caption(form, "屏保", ACCENT);
+    unsigned seconds = 0;
+    while (saver_choices[seconds] != settings.saver_seconds) {
+        seconds++;
+    }
+    dropdown(form, "无操作 15 秒后\n无操作 30 秒后\n无操作 1 分钟后\n无操作 2 分钟后\n"
+                   "无操作 5 分钟后\n无操作 10 分钟后\n不进入屏保", seconds, 5);
+    dropdown(form, "显示文字\n显示图片", settings.saver_image, 6);
+    saver_text = text_field(form, "屏保文字", sizeof(settings.saver) - 1);
+    lv_textarea_set_text(saver_text, settings.saver);
+    lv_obj_add_event_cb(saver_text, setting_change, LV_EVENT_VALUE_CHANGED, (void *)3);
+    form_button(form, LV_SYMBOL_IMAGE "  从手机接收图片", request_link, LINK_IMAGE);
+
     caption(form, "使用偏好", ACCENT);
     uint8_t minutes = settings.idle_minutes;
     dropdown(form, "体感关灯已关闭\n静止 1 分钟关灯\n静止 5 分钟关灯\n静止 15 分钟关灯\n静止 30 分钟关灯",
@@ -736,34 +973,27 @@ static void show_settings(lv_event_t *event)
         lv_obj_add_state(restore, LV_STATE_CHECKED);
     }
     lv_obj_add_event_cb(restore, setting_change, LV_EVENT_VALUE_CHANGED, (void *)2);
-    caption(form, "屏保文字", MUTED);
-    saver_text = lv_textarea_create(form);
-    lv_obj_set_width(saver_text, lv_pct(100));
-    lv_textarea_set_one_line(saver_text, true);
-    lv_textarea_set_max_length(saver_text, sizeof(settings.saver) - 1);
-    lv_textarea_set_placeholder_text(saver_text, "屏保文字");
-    lv_textarea_set_text(saver_text, settings.saver);
-    lv_obj_add_event_cb(saver_text, setting_change, LV_EVENT_VALUE_CHANGED, (void *)3);
+
     caption(form, "添加广播灯", ACCENT);
-    caption(form, "GC: 1A2B3C 2 | MODE2: 12 1 (A)", MUTED);
-    add_text = lv_textarea_create(form);
-    lv_obj_set_width(add_text, lv_pct(100));
-    lv_textarea_set_one_line(add_text, true);
-    lv_textarea_set_max_length(add_text, 12);
+    lv_obj_t *help = caption(form, "影器 1A2B3C 2，MODE2 12 1，精灵 2E2A00", MUTED);
+    lv_obj_set_width(help, lv_pct(100));
+    lv_label_set_long_mode(help, LV_LABEL_LONG_WRAP);
+    add_text = text_field(form, "地址或频道，加分组", 12);
     lv_textarea_set_accepted_chars(add_text, "0123456789ABCDEFabcdef ");
-    lv_textarea_set_placeholder_text(add_text, "地址或频道，加分组");
-    button(form, "添加影器白光灯", add_broadcast, NULL);
-    button(form, "添加 GCA30C", add_broadcast, (void *)1);
-    button(form, "添加 Mi150 MODE2", add_broadcast, (void *)2);
+    form_button(form, "添加影器白光灯", add_broadcast, 0);
+    form_button(form, "添加 GCA30C", add_broadcast, 1);
+    form_button(form, "添加 Mi150 MODE2", add_broadcast, 2);
+    form_button(form, "添加智能精灵", add_broadcast, 3);
+
     caption(form, "尼康相机", ACCENT);
-    button(form, "配对 Nikon Zf", request_camera, (void *)1);
-    button(form, "重新连接相机", request_camera, (void *)2);
-    button(form, "拍照", request_camera, (void *)3);
-    button(form, "开始或停止录像", request_camera, (void *)4);
+    form_button(form, "配对 Nikon Zf", request_camera, 1);
+    form_button(form, "重新连接相机", request_camera, 2);
+    form_button(form, "拍照", request_camera, 3);
+    form_button(form, "开始或停止录像", request_camera, 4);
 
     navigation(screen, true);
     lv_obj_t *keyboard = lv_keyboard_create(screen);
-    lv_obj_set_height(keyboard, 176);
+    lv_obj_set_height(keyboard, 196);
     lv_obj_set_hidden(keyboard, true);
     lv_obj_add_event_cb(add_text, keyboard_event, LV_EVENT_FOCUSED, keyboard);
     lv_obj_add_event_cb(saver_text, keyboard_event, LV_EVENT_FOCUSED, keyboard);
@@ -773,8 +1003,9 @@ static void show_settings(lv_event_t *event)
 
 static void init_motion_and_power(void)
 {
-    i2c_master_bus_handle_t bus;
-    if (i2c_master_get_bus_handle(I2C_NUM_0, &bus) != ESP_OK) {
+    // The BSP owns the bus and picks its port (CONFIG_BSP_I2C_NUM); never hardcode it.
+    i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
+    if (!bus) {
         return;
     }
     const i2c_device_config_t config = {
@@ -856,7 +1087,7 @@ static void motion_and_saver(void)
             }
         }
     }
-    if (now - activity_us > (int64_t)SAVER_SECONDS * 1000000) {
+    if (settings.saver_seconds && now - activity_us > (int64_t)settings.saver_seconds * 1000000) {
         show_saver();
     }
 }
@@ -881,7 +1112,7 @@ static void run_scan(void)
     if (found < 0) {
         note("扫描失败，点右上角重试。");
     } else {
-        snprintf(text, sizeof(text), "MODE1 已连接 %d/%d 台", connected, found);
+        snprintf(text, sizeof(text), "直连灯已连接 %d/%d 台", connected, found);
         note(text);
     }
     scan_requested = false;
@@ -896,10 +1127,225 @@ static uint16_t le16(const uint8_t *bytes)
     return bytes[0] | (uint16_t)bytes[1] << 8;
 }
 
+static uint32_t le32(const uint8_t *bytes)
+{
+    return le16(bytes) | (uint32_t)le16(bytes + 2) << 16;
+}
+
+// Copies UTF-8 text, cutting at a character boundary.
+static void copy_text(char *out, size_t capacity, const uint8_t *text, size_t size)
+{
+    size_t n = size < capacity - 1 ? size : capacity - 1;
+    while (n && n < size && (text[n] & 0xc0) == 0x80) {
+        n--;
+    }
+    for (size_t i = 0; i < n; i++) {
+        out[i] = text[i] < 32 ? '?' : text[i];
+    }
+    out[n] = '\0';
+}
+
+static bool take_text(const RelayMessage *message, size_t *cursor, char *out, size_t capacity)
+{
+    if (*cursor >= message->size || *cursor + 1 + message->data[*cursor] > message->size) {
+        return false;
+    }
+    copy_text(out, capacity, message->data + *cursor + 1, message->data[*cursor]);
+    *cursor += 1 + message->data[*cursor];
+    return true;
+}
+
+static bool hex_bytes(const char *text, uint8_t *out, size_t count)
+{
+    if (strlen(text) != count * 2 || strspn(text, "0123456789abcdefABCDEF") != count * 2) {
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        unsigned byte;
+        sscanf(text + 2 * i, "%2x", &byte);
+        out[i] = byte;
+    }
+    return true;
+}
+
+// "AA:BB:CC:DD:EE:FF" into NimBLE's little-endian address bytes.
+static bool mac_bytes(const char *text, uint8_t out[6])
+{
+    unsigned b[6];
+    char trailing;
+    if (strlen(text) != 17 || sscanf(text, "%2x:%2x:%2x:%2x:%2x:%2x%c", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5],
+                                     &trailing) != 6) {
+        return false;
+    }
+    for (int i = 0; i < 6; i++) {
+        out[i] = b[5 - i];
+    }
+    return true;
+}
+
+static bool light_from_phone(Light *light, const char *brand, uint8_t caps, uint16_t min, uint16_t max,
+                             const char *address, uint8_t channel, uint8_t group, const char *name)
+{
+    *light = (Light){.brightness = 50, .address_type = ADDRESS_UNKNOWN,
+                     .min_kelvin = min >= 1000 && min <= max ? min : 2700,
+                     .max_kelvin = max <= 20000 && min <= max ? max : 6500};
+    snprintf(light->name, sizeof(light->name), "%s", name);
+    const bool hsi = caps & 8u;
+    bool ok;
+    if (!strcmp(brand, "GCSYNC")) {
+        light->link = GC;
+        light->group = 2;
+        light->color_capable = hsi;
+        light->min_kelvin = clamp16(light->min_kelvin, 2700, 6500);
+        light->max_kelvin = clamp16(light->max_kelvin, light->min_kelvin, 6500);
+        ok = hex_bytes(address, light->address, 3);
+    } else if (!strcmp(brand, "LTF") && channel >= 1 && channel <= 100) {
+        light->link = LYD;
+        light->address[0] = channel;
+        light->group = group;
+        light->color_capable = hsi;
+        light->max_kelvin = clamp16(light->max_kelvin, light->min_kelvin, 9900);
+        ok = group < 6;
+    } else if (!strcmp(brand, "ELFIN")) {
+        light->link = ELFIN;
+        ok = hex_bytes(address[0] ? address : "2E2A00", light->address, 3);
+    } else {
+        static const struct {
+            const char *brand;
+            Link link;
+            bool color;
+        } gatt[] = {{"LTF", LTF, true}, {"SJTY", SJTY, false}, {"ULANZI", ULANZI, true},
+                    {"YONGNUO", YONGNUO, true}, {"ZHIYUN", ZHIYUN, false}};
+        ok = false;
+        for (size_t i = 0; i < sizeof(gatt) / sizeof(gatt[0]) && !ok; i++) {
+            if (!strcmp(brand, gatt[i].brand)) {
+                light->link = gatt[i].link;
+                light->color_capable = hsi && gatt[i].color;
+                ok = mac_bytes(address, light->address);
+            }
+        }
+        light->group = light->link == ZHIYUN && (strstr(name, "X100") || strstr(name, "PL105"));
+    }
+    light->kelvin = clamp16(5600, light->min_kelvin, light->max_kelvin);
+    if (!light->name[0]) {
+        snprintf(light->name, sizeof(light->name), "%s", brand);
+    }
+    return ok && light_valid(light);
+}
+
+static void finish_sync(void)
+{
+    const size_t count = incoming_count;
+    for (size_t i = 0; i < count; i++) {
+        kept[1][i] = (Lamp){.light = incoming[i]};
+    }
+    kept_count[1] = count;
+    if (route == SYNCED) {
+        memcpy(lamps, kept[1], sizeof(lamps));
+        lamp_count = count;
+        memset(pending, 0, sizeof(pending));
+        memset(failure, 0, sizeof(failure));
+    } else if (route == DIRECT) {
+        requested_route = SYNCED;
+    }
+    edited();
+    end_link();
+    char text[MAX_STATUS];
+    snprintf(text, sizeof(text), "已同步 %u 台%s", (unsigned)count,
+             incoming_skipped ? "，Mesh 及不支持的灯留在手机转发。" : "。");
+    note(text);
+    if (list) {
+        show_home();
+    }
+}
+
+static void read_sync_record(const RelayMessage *message)
+{
+    const uint8_t *data = message->data;
+    if (message->size < 2) {
+        return;
+    }
+    const uint8_t index = data[0], total = data[1];
+    if (index == 0) {
+        incoming_count = 0;
+        incoming_skipped = 0;
+    }
+    if (total) {
+        char brand[16], address[24], name[NAME_SIZE];
+        size_t cursor = 2;
+        Light light;
+        bool ok = take_text(message, &cursor, brand, sizeof(brand)) && cursor + 5 <= message->size;
+        const uint8_t caps = ok ? data[cursor] : 0;
+        const uint16_t min = ok ? le16(data + cursor + 1) : 0, max = ok ? le16(data + cursor + 3) : 0;
+        cursor += 5;
+        ok = ok && take_text(message, &cursor, address, sizeof(address)) && cursor + 2 <= message->size;
+        const uint8_t channel = ok ? data[cursor] : 0, group = ok ? data[cursor + 1] : 0;
+        cursor += 2;
+        ok = ok && take_text(message, &cursor, name, sizeof(name)) && cursor == message->size &&
+             light_from_phone(&light, brand, caps, min, max, address, channel, group, name);
+        bool duplicate = false;
+        for (size_t i = 0; ok && i < incoming_count; i++) {
+            duplicate |= incoming[i].link == light.link && incoming[i].group == light.group &&
+                         !memcmp(incoming[i].address, light.address, sizeof(light.address));
+        }
+        if (ok && !duplicate && incoming_count < LIGHT_LIMIT) {
+            incoming[incoming_count++] = light;
+        } else {
+            incoming_skipped++;
+        }
+    }
+    if (index + 1 >= total) {
+        finish_sync();
+    }
+}
+
+static void read_picture_message(const RelayMessage *message)
+{
+    const uint8_t *data = message->data;
+    bool ok = false;
+    if (message->type == 0x0a && message->size == 4) {
+        image_size = le32(data);
+        image_received = 0;
+        ok = saver_begin(image_size);
+        note(ok ? "正在接收屏保图片…" : "图片太大，请换一张。");
+    } else if (message->type == 0x0b && message->size > 4) {
+        ok = image_size && saver_chunk(le32(data), data + 4, message->size - 4u);
+        if (ok) {
+            const unsigned before = image_received * 10 / image_size;
+            image_received += message->size - 4u;
+            if (image_received * 10 / image_size != before) {
+                char text[MAX_STATUS];
+                snprintf(text, sizeof(text), "正在接收屏保图片 %u%%", (unsigned)(image_received * 100 / image_size));
+                note(text);
+            }
+        }
+    } else if (message->type == 0x0c && message->size == 4) {
+        ok = image_size && saver_finish(le32(data));
+        image_size = 0;
+        if (ok) {
+            settings.saver_image = 1;
+            edited();
+            drop_saver();
+            if (link_job == LINK_IMAGE) {
+                end_link();
+            }
+        }
+        note(ok ? "屏保图片已更新。" : "图片校验或解码失败，请重新发送。");
+    } else {
+        return;
+    }
+    const uint8_t ack[] = {message->seq, ok ? 0 : 4};
+    relay_send(6, ++relay_seq, ack, sizeof(ack));
+}
+
 static void read_phone_message(const RelayMessage *message)
 {
     const uint8_t *data = message->data;
-    if (message->type == 3 && message->size >= 1 && data[0] <= LIGHT_LIMIT) {
+    if (message->type == 9 && link_job == LINK_SYNC) {
+        read_sync_record(message);
+    } else if (message->type >= 0x0a && message->type <= 0x0c) {
+        read_picture_message(message);
+    } else if (phone_mode && message->type == 3 && message->size >= 1 && data[0] <= LIGHT_LIMIT) {
         size_t cursor = 1;
         for (size_t i = 0; i < data[0]; i++) {
             if (cursor + 8 > message->size || cursor + 8 + data[cursor + 7] > message->size) {
@@ -921,29 +1367,27 @@ static void read_phone_message(const RelayMessage *message)
             light->address[0] = data[cursor];
             light->address[1] = data[cursor + 1];
             relay_caps[i] = data[cursor + 2];
-            relay_min[i] = le16(data + cursor + 3);
-            relay_max[i] = le16(data + cursor + 5);
-            if (relay_min[i] > relay_max[i] || relay_max[i] > 20000) {
+            light->min_kelvin = le16(data + cursor + 3);
+            light->max_kelvin = le16(data + cursor + 5);
+            if (light->min_kelvin > light->max_kelvin || light->max_kelvin > 20000) {
                 relay_caps[i] &= ~2u;
-                relay_min[i] = relay_max[i] = 5600;
+                light->min_kelvin = light->max_kelvin = 5600;
             }
             unsigned len = data[cursor + 7];
             const uint8_t *label = data + cursor + 8;
             light->link = len >= 2 && label[0] == 'G' && label[1] == ' ' ? GC :
                           len >= 2 && label[0] == 'L' && label[1] == ' ' ? LTF : PHONE_OTHER;
             light->brightness = 50;
-            light->kelvin = (relay_min[i] + relay_max[i]) / 2;
+            light->kelvin = (light->min_kelvin + light->max_kelvin) / 2;
             light->color_capable = (relay_caps[i] & 8u) != 0;
-            for (size_t j = 0; j < len && j < sizeof(light->name) - 1; j++) {
-                light->name[j] = label[j] >= 32 && label[j] <= 126 ? label[j] : '?';
-            }
+            copy_text(light->name, sizeof(light->name), label, len);
             cursor += 8 + len;
         }
         note("手机转发已连接。");
         if (list) {
             show_home();
         }
-    } else if (message->type == 4 && message->size == 13) {
+    } else if (phone_mode && message->type == 4 && message->size == 13) {
         for (size_t i = 0; i < lamp_count; i++) {
             Lamp *lamp = &lamps[i];
             if (memcmp(data, lamp->light.address, 2) || pending[i] || lamp->resume || cards[i].dragging) {
@@ -956,7 +1400,7 @@ static void read_phone_message(const RelayMessage *message)
             if (brightness >= 10 && brightness <= 1000) {
                 lamp->light.brightness = brightness / 10;
             }
-            if (kelvin >= relay_min[i] && kelvin <= relay_max[i]) {
+            if (kelvin >= lamp->light.min_kelvin && kelvin <= lamp->light.max_kelvin) {
                 lamp->light.kelvin = kelvin;
             }
             if (hue <= 359) {
@@ -969,9 +1413,8 @@ static void read_phone_message(const RelayMessage *message)
             break;
         }
     } else if (message->type == 7 && message->size == 12) {
-        uint32_t lat_bits = le16(data) | (uint32_t)le16(data + 2) << 16;
-        uint32_t lon_bits = le16(data + 4) | (uint32_t)le16(data + 6) << 16;
         int32_t lat, lon;
+        uint32_t lat_bits = le32(data), lon_bits = le32(data + 4);
         memcpy(&lat, &lat_bits, sizeof(lat));
         memcpy(&lon, &lon_bits, sizeof(lon));
         if (lat >= -900000000 && lat <= 900000000 && lon >= -1800000000 && lon <= 1800000000) {
@@ -982,7 +1425,7 @@ static void read_phone_message(const RelayMessage *message)
     }
 }
 
-static void poll_relay(void)
+static void poll_link(void)
 {
     bool connected = relay_connected();
     uint32_t passkey;
@@ -994,26 +1437,38 @@ static void poll_relay(void)
             note(text);
         }
     }
-    if (connected && (!phone_ready || scan_requested)) {
-        if (scan_requested) {
-            scan_requested = false;
-        }
+    if (connected && (!phone_ready || (phone_mode && scan_requested))) {
+        scan_requested = false;
         const uint8_t hello[] = {1, 7, 'C', 'o', 'n', 's', 'o', 'l', 'e'};
         phone_ready = relay_send(1, ++relay_seq, hello, sizeof(hello)) &&
-                      relay_send(2, ++relay_seq, NULL, 0);
+                      (!phone_mode || relay_send(2, ++relay_seq, NULL, 0)) &&
+                      (link_job != LINK_SYNC || relay_send(8, ++relay_seq, NULL, 0));
+        if (phone_ready && link_job) {
+            note(link_job == LINK_SYNC ? "正在读取手机灯库…" : "手机已连接，请在 App 发送屏保图片。");
+        }
     } else if (!connected && phone_ready) {
         phone_ready = false;
-        phone_list_received = false;
-        lamp_count = 0;
-        memset(pending, 0, sizeof(pending));
-        note("手机已断开，请在 App 中重新连接。");
-        if (list) {
-            show_home();
+        image_size = 0;
+        if (phone_mode) {
+            phone_list_received = false;
+            lamp_count = 0;
+            memset(pending, 0, sizeof(pending));
+            note("手机已断开，请在 App 中重新连接。");
+            if (list) {
+                show_home();
+            }
+        } else if (link_job) {
+            end_link();
+            note("手机已断开。");
         }
     }
-    RelayMessage message;
-    while (connected && relay_receive(&message, 0)) {
-        read_phone_message(&message);
+    if (link_job && !phone_mode && esp_timer_get_time() > link_deadline) {
+        end_link();
+        note("等待手机超时，可在「我的」重试。");
+    }
+    RelayMessage incoming_message;
+    while (connected && relay_receive(&incoming_message, 0)) {
+        read_phone_message(&incoming_message);
     }
 }
 
@@ -1064,30 +1519,43 @@ static bool send_relay_change(const Lamp *lamp, Change change)
 
 static void switch_route(void)
 {
-    if (requested_phone_mode) {
+    const Route next = requested_route;
+    if (link_job) {
+        end_link();
+    }
+    if (next == RELAY) {
         radio_release_lights();
+        if (!relay_set_active(true)) {
+            requested_route = route;
+            note("无法开启手机转发，请重试。");
+            return;
+        }
     }
-    if (requested_phone_mode && !relay_set_active(true)) {
-        requested_phone_mode = false;
-        note("无法开启手机转发，请重试。");
-        return;
-    }
-    if (requested_phone_mode) {
-        memcpy(direct_lamps, lamps, sizeof(lamps));
-        direct_count = lamp_count;
-        lamp_count = 0;
-        note("打开 App 的「我的」连接小灯控台。");
-    } else {
+    if (route == RELAY) {
         relay_set_active(false);
-        memcpy(lamps, direct_lamps, sizeof(lamps));
-        lamp_count = direct_count;
-        note("已切换到板端直控。");
+    } else {
+        memcpy(kept[route == SYNCED], lamps, sizeof(lamps));
+        kept_count[route == SYNCED] = lamp_count;
     }
-    phone_mode = requested_phone_mode;
+    memset(lamps, 0, sizeof(lamps));
+    lamp_count = 0;
+    if (next != RELAY) {
+        memcpy(lamps, kept[next == SYNCED], sizeof(lamps));
+        lamp_count = kept_count[next == SYNCED];
+        if (settings.route != next) {
+            settings.route = next;
+            edited();
+        }
+    }
+    note(next == RELAY ? "打开 App 的「我的」连接小灯控台。" :
+         next == SYNCED ? "手机灯库：点右上角刷新可重新同步。" : "已切换到板端直控。");
+    route = next;
+    phone_mode = route == RELAY;
     phone_ready = false;
     phone_list_received = false;
     scan_requested = false;
     asleep = false;
+    memset(pending, 0, sizeof(pending));
     memset(failure, 0, sizeof(failure));
     show_home();
 }
@@ -1111,7 +1579,8 @@ static bool do_one_change(void)
                     (mask & (1u << TEMPERATURE)) ? TEMPERATURE : __builtin_ctz(mask);
     unsigned dispatched = 1u << change;
     Lamp lamp = lamps[index];
-    if (!phone_mode && lamp.light.link != GC && change != BIND) {
+    // LTF and LYD frames carry the whole state, so pending changes go out as one frame.
+    if (!phone_mode && (lamp.light.link == LTF || lamp.light.link == LYD) && change != BIND) {
         dispatched = mask;
         change = STATE;
     }
@@ -1120,8 +1589,8 @@ static bool do_one_change(void)
     const int64_t start = esp_timer_get_time();
     bsp_display_unlock();
     bool ok = phone_mode ? send_relay_change(&lamp, change) : radio_send(&lamp, change);
-    ESP_LOGI("console", "%s index=%u change=%d start=%lld end=%lld result=%d",
-             phone_mode ? "relay" : "direct", (unsigned)index, change,
+    ESP_LOGI("console", "%s index=%u link=%d change=%d start=%lld end=%lld result=%d",
+             phone_mode ? "relay" : "direct", (unsigned)index, lamp.light.link, change,
              (long long)start, (long long)esp_timer_get_time(), ok);
     bsp_display_lock(0);
     if (!ok && sent_revision == revision[index]) {
@@ -1166,11 +1635,13 @@ void app_main(void)
     lv_obj_set_scrollable(screen, false);
     show_home();
     bsp_display_unlock();
+    ESP_LOGI("console", "ready route=%d lamps=%u synced=%u saver=%us",
+             requested_route, (unsigned)lamp_count, (unsigned)kept_count[1], settings.saver_seconds);
 
     while (true) {
         bsp_display_lock(0);
-        if (phone_mode && !shutting_down) {
-            poll_relay();
+        if ((phone_mode || link_job) && !shutting_down) {
+            poll_link();
         }
         if (!shutting_down) {
             motion_and_saver();
@@ -1186,7 +1657,7 @@ void app_main(void)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        if (!shutting_down && requested_phone_mode != phone_mode) {
+        if (!shutting_down && requested_route != route) {
             switch_route();
         }
         if (shutting_down) {
@@ -1202,7 +1673,7 @@ void app_main(void)
             note("关机未完成，请检查灯具后重试。");
             shutting_down = false;
         }
-        bool scan = scan_requested && !phone_mode;
+        bool scan = scan_requested && route == DIRECT;
         uintptr_t camera = camera_job;
         bsp_display_unlock();
         if (camera) {

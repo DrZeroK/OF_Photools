@@ -23,6 +23,10 @@ typedef struct {
     ble_addr_t peer;
     uint16_t conn;
     uint16_t write;
+    uint16_t notify;
+    bool no_response;
+    TickType_t used;
+    LinkState state;
 } Session;
 
 typedef struct {
@@ -31,7 +35,19 @@ typedef struct {
     uint16_t last;
 } Result;
 
-static QueueHandle_t scanning, completed;
+typedef struct {
+    uint16_t conn;
+    uint8_t size;
+    uint8_t data[64];
+} Notice;
+
+typedef struct {
+    ble_uuid_any_t service, write, notify;
+    bool has_notify;
+    unsigned gap_ms;
+} Profile;
+
+static QueueHandle_t scanning, completed, notices;
 static Session sessions[MAX_SESSIONS];
 static uint8_t own_type, sequence;
 static atomic_bool ready;
@@ -74,7 +90,8 @@ bool radio_start(void)
     completed = xQueueCreate(6, sizeof(Result));
     camera_peers = xQueueCreate(4, sizeof(ble_addr_t));
     camera_stages = xQueueCreate(4, 17);
-    if (!scanning || !completed || !camera_peers || !camera_stages ||
+    notices = xQueueCreate(8, sizeof(Notice));
+    if (!scanning || !completed || !camera_peers || !camera_stages || !notices ||
         nimble_port_init() != ESP_OK) {
         return false;
     }
@@ -119,7 +136,28 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             xQueueSend(camera_stages, stage, 0);
         }
     }
+    if (event->type == BLE_GAP_EVENT_NOTIFY_RX) {
+        for (size_t i = 0; i < MAX_SESSIONS; i++) {
+            if (sessions[i].notify && sessions[i].conn == event->notify_rx.conn_handle &&
+                sessions[i].notify == event->notify_rx.attr_handle) {
+                Notice notice = {.conn = sessions[i].conn};
+                uint16_t size = OS_MBUF_PKTLEN(event->notify_rx.om);
+                notice.size = size > sizeof(notice.data) ? sizeof(notice.data) : size;
+                if (os_mbuf_copydata(event->notify_rx.om, 0, notice.size, notice.data) == 0) {
+                    xQueueSend(notices, &notice, 0);
+                }
+                break;
+            }
+        }
+    }
     if (event->type != BLE_GAP_EVENT_DISC) {
+        return 0;
+    }
+    if (arg == (void *)2) {
+        // Address-type lookup: every advertiser is a candidate, the caller matches the address.
+        Light seen = {.address_type = event->disc.addr.type};
+        memcpy(seen.address, event->disc.addr.val, sizeof(seen.address));
+        xQueueSend(scanning, &seen, 0);
         return 0;
     }
     struct ble_hs_adv_fields fields;
@@ -143,15 +181,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         }
         return 0;
     }
-    if (!fields.name || fields.name_len < 9 ||
-        (memcmp(fields.name, "LTF_MWRGB", 9) && memcmp(fields.name, "LYD_MWRGB", 9))) {
+    Light result;
+    if (!fields.name || event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_NONCONN_IND ||
+        !light_from_name(&result, (const char *)fields.name, fields.name_len)) {
         return 0;
     }
-    Light result = {.link = LTF, .brightness = 50, .kelvin = 5600,
-                    .address_type = event->disc.addr.type};
-    for (size_t i = 0; i < fields.name_len && i < NAME_SIZE - 1; i++) {
-        result.name[i] = fields.name[i] >= 32 && fields.name[i] <= 126 ? fields.name[i] : '?';
-    }
+    result.address_type = event->disc.addr.type;
     memcpy(result.address, event->disc.addr.val, sizeof(result.address));
     xQueueSend(scanning, &result, 0);
     return 0;
@@ -218,29 +253,210 @@ static bool wait_for_result(Result *result, uint32_t timeout_ms)
            result->status == 0;
 }
 
+static bool same_lamp(const Session *session, const Light *light)
+{
+    return (light->address_type == ADDRESS_UNKNOWN || session->peer.type == light->address_type) &&
+           memcmp(session->peer.val, light->address, sizeof(light->address)) == 0;
+}
+
+// Returns the lamp's live session, else a free slot; when all are busy the least recently used
+// lamp is disconnected so any number of GATT lamps can share the controller's connections.
 static Session *session_for(const Light *light)
 {
-    Session *slot = NULL;
+    Session *slot = NULL, *oldest = NULL;
     struct ble_gap_conn_desc descriptor;
     for (size_t i = 0; i < MAX_SESSIONS; i++) {
         Session *session = &sessions[i];
         if (!session->write || ble_gap_conn_find(session->conn, &descriptor) ||
             ble_addr_cmp(&session->peer, &descriptor.peer_ota_addr)) {
-            session->write = 0;
+            session->write = session->notify = 0;
             slot = session;
             continue;
         }
-        if (session->peer.type == light->address_type &&
-            memcmp(session->peer.val, light->address, sizeof(light->address)) == 0) {
+        if (same_lamp(session, light)) {
             return session;
         }
+        if (!oldest || (int32_t)(session->used - oldest->used) < 0) {
+            oldest = session;
+        }
+    }
+    if (!slot && oldest) {
+        ble_gap_terminate(oldest->conn, BLE_ERR_REM_USER_CONN_TERM);
+        oldest->write = oldest->notify = 0;
+        vTaskDelay(pdMS_TO_TICKS(150));
+        slot = oldest;
     }
     return slot;
 }
 
+static Profile profile_for(Link link)
+{
+    // 128-bit UUIDs are little-endian: f000aa6x-0451-4000-b000-000000000000 and d44bc439-…-92541612960x.
+    static const ble_uuid128_t yongnuo = BLE_UUID128_INIT(0, 0, 0, 0, 0, 0, 0, 0xb0, 0, 0x40, 0x51, 0x04,
+                                                          0x60, 0xaa, 0, 0xf0);
+    static const ble_uuid128_t zhiyun = BLE_UUID128_INIT(0x00, 0x96, 0x12, 0x16, 0x54, 0x92, 0x75, 0xb5,
+                                                         0xa2, 0x45, 0xfd, 0xab, 0x39, 0xc4, 0x4b, 0xd4);
+    Profile profile = {.gap_ms = 60};
+    profile.service.u16 = *(ble_uuid16_t *)BLE_UUID16_DECLARE(0xfff0);
+    profile.write.u16 = *(ble_uuid16_t *)BLE_UUID16_DECLARE(0xfff2);
+    profile.notify.u16 = *(ble_uuid16_t *)BLE_UUID16_DECLARE(0xfff1);
+    profile.has_notify = true;
+    switch (link) {
+    case LTF:
+        profile.write.u16.value = 0xfff3;
+        profile.has_notify = false;
+        break;
+    case SJTY:
+        profile.gap_ms = 100;
+        break;
+    case YONGNUO:
+        profile.gap_ms = 80;
+        profile.service.u128 = yongnuo;
+        profile.write.u128 = yongnuo;
+        profile.write.u128.value[12] = 0x63;
+        profile.notify.u128 = yongnuo;
+        profile.notify.u128.value[12] = 0x61;
+        break;
+    case ZHIYUN:
+        profile.service.u16.value = 0xfee9;
+        profile.write.u128 = zhiyun;
+        profile.notify.u128 = zhiyun;
+        profile.notify.u128.value[0] = 0x01;
+        break;
+    default:
+        break;
+    }
+    return profile;
+}
+
+static bool resolve_type(ble_addr_t *peer)
+{
+    struct ble_gap_disc_params params = {.filter_duplicates = 1};
+    xQueueReset(scanning);
+    if (ble_gap_disc(own_type, 4000, &params, gap_event, (void *)2)) {
+        return false;
+    }
+    bool found = false;
+    TickType_t start = xTaskGetTickCount();
+    while (!found && xTaskGetTickCount() - start < pdMS_TO_TICKS(4100)) {
+        Light seen;
+        if (xQueueReceive(scanning, &seen, pdMS_TO_TICKS(60)) == pdTRUE &&
+            !memcmp(seen.address, peer->val, sizeof(peer->val))) {
+            peer->type = seen.address_type;
+            found = true;
+        }
+    }
+    if (ble_gap_disc_active()) {
+        ble_gap_disc_cancel();
+    }
+    return found;
+}
+
+static int wrote_cb(uint16_t conn, const struct ble_gatt_error *error,
+                    struct ble_gatt_attr *attribute, void *arg);
+static int descriptor_cb(uint16_t conn, const struct ble_gatt_error *error, uint16_t characteristic,
+                         const struct ble_gatt_dsc *descriptor, void *arg);
+
+static bool write_confirmed_on(uint16_t conn, uint16_t handle, const uint8_t *bytes, size_t size)
+{
+    Result result;
+    xQueueReset(completed);
+    return ble_gattc_write_flat(conn, handle, bytes, size, wrote_cb, NULL) == 0 &&
+           wait_for_result(&result, 1500);
+}
+
+static bool session_write(Session *session, const uint8_t *bytes, size_t size)
+{
+    session->used = xTaskGetTickCount();
+    return session->no_response ? ble_gattc_write_no_rsp_flat(session->conn, session->write, bytes, size) == 0
+                                : write_confirmed_on(session->conn, session->write, bytes, size);
+}
+
+// Collects notifications from one connection until `done` accepts the buffer or time runs out.
+static bool await_reply(const Session *session, uint8_t *buffer, size_t capacity, unsigned timeout_ms,
+                        bool (*done)(const uint8_t *, size_t, LinkState *), LinkState *state)
+{
+    size_t size = 0;
+    TickType_t start = xTaskGetTickCount();
+    while (xTaskGetTickCount() - start < pdMS_TO_TICKS(timeout_ms)) {
+        Notice notice;
+        if (xQueueReceive(notices, &notice, pdMS_TO_TICKS(40)) != pdTRUE || notice.conn != session->conn) {
+            continue;
+        }
+        size_t part = notice.size > capacity - size ? capacity - size : notice.size;
+        memcpy(buffer + size, notice.data, part);
+        size += part;
+        if (done(buffer, size, state)) {
+            return true;
+        }
+        if (size == capacity) {
+            size = 0;
+        }
+    }
+    return false;
+}
+
+static bool yongnuo_status(const uint8_t *data, size_t size, LinkState *state)
+{
+    static const uint16_t decimal[] = {287, 1044, 1051, 1053, 1052};
+    for (size_t i = 0; i + 7 <= size; i++) {
+        if (data[i] == 0xae && data[i + 1] == 0x23 && data[i + 6]) {
+            uint16_t product = data[i + 3] << 8 | data[i + 4];
+            state->channel = data[i + 6];
+            state->decimal = false;
+            for (size_t j = 0; j < sizeof(decimal) / sizeof(decimal[0]); j++) {
+                state->decimal |= product == decimal[j];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool zhiyun_id(const uint8_t *data, size_t size, LinkState *state)
+{
+    for (size_t i = 0; i + 14 <= size; i++) {
+        uint16_t body = data[i + 2] | data[i + 3] << 8;
+        if (data[i] != 0x24 || data[i + 1] != 0x3c || body != 8 || i + 12 + 2 > size) {
+            continue;
+        }
+        const uint8_t *frame = data + i;
+        uint16_t crc = frame[12] | frame[13] << 8;
+        if (crc == crc16_xmodem(frame + 4, 8) && frame[4] == 0x01 && frame[5] == 0 &&
+            frame[8] == 0x05 && frame[9] == 0x20) {
+            state->target = frame[10] | frame[11] << 8;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool handshake(Session *session, const Light *light)
+{
+    uint8_t buffer[64];
+    if (light->link == YONGNUO) {
+        const uint8_t query[] = {0xae, 0x22, 0x04, 0x56};
+        session->state.channel = 1;
+        // Without a reply the app also keeps channel 1.
+        return session_write(session, query, sizeof(query)) &&
+               (await_reply(session, buffer, sizeof(buffer), 800, yongnuo_status, &session->state), true);
+    }
+    if (light->link == ZHIYUN) {
+        Frame query = zhiyun_frame(++session->state.sequence, 0x2005, NULL, 0);
+        if (session_write(session, query.bytes, query.size) &&
+            await_reply(session, buffer, sizeof(buffer), 1250, zhiyun_id, &session->state)) {
+            return true;
+        }
+        // shortcut: the app also verifies the target by reading brightness; X100 falls back to 0x8003.
+        session->state.target = 0x8003;
+        return light->group == 1;
+    }
+    return true;
+}
+
 bool radio_connect(const Light *light)
 {
-    if (!ready || !light_valid(light) || light->link != LTF) {
+    if (!ready || !light_valid(light) || !link_uses_gatt(light->link)) {
         return false;
     }
     Session *session = session_for(light);
@@ -249,22 +465,40 @@ bool radio_connect(const Light *light)
     }
     ble_addr_t peer = {.type = light->address_type};
     memcpy(peer.val, light->address, sizeof(peer.val));
-    Result connected, service, chr;
+    if (light->address_type == ADDRESS_UNKNOWN && !resolve_type(&peer)) {
+        return false;
+    }
+    const Profile profile = profile_for(light->link);
+    Result connected, service, write, notify, cccd;
     xQueueReset(completed);
     if (ble_gap_connect(own_type, &peer, 3000, NULL, gap_event, NULL) ||
         !wait_for_result(&connected, 3400)) {
         return false;
     }
-
-    if (ble_gattc_disc_svc_by_uuid(connected.first, BLE_UUID16_DECLARE(0xfff0), service_cb, NULL) ||
-        !wait_for_result(&service, 1500) ||
-        ble_gattc_disc_chrs_by_uuid(connected.first, service.first, service.last,
-                                  BLE_UUID16_DECLARE(0xfff3), char_cb, NULL) ||
-        !wait_for_result(&chr, 1500) || !(chr.last & BLE_GATT_CHR_PROP_WRITE_NO_RSP)) {
-        ble_gap_terminate(connected.first, BLE_ERR_REM_USER_CONN_TERM);
+    const uint16_t conn = connected.first;
+    bool ok = ble_gattc_disc_svc_by_uuid(conn, &profile.service.u, service_cb, NULL) == 0 &&
+              wait_for_result(&service, 1500) &&
+              ble_gattc_disc_chrs_by_uuid(conn, service.first, service.last, &profile.write.u, char_cb, NULL) == 0 &&
+              wait_for_result(&write, 1500) &&
+              (write.last & (BLE_GATT_CHR_PROP_WRITE_NO_RSP | BLE_GATT_CHR_PROP_WRITE)) &&
+              (light->link != LTF || (write.last & BLE_GATT_CHR_PROP_WRITE_NO_RSP));
+    *session = (Session){.peer = peer, .conn = conn, .write = write.first, .used = xTaskGetTickCount(),
+                         .no_response = (write.last & BLE_GATT_CHR_PROP_WRITE_NO_RSP) != 0};
+    if (ok && profile.has_notify) {
+        const uint8_t enable[] = {1, 0};
+        xQueueReset(completed);
+        ok = ble_gattc_disc_chrs_by_uuid(conn, service.first, service.last, &profile.notify.u, char_cb, NULL) == 0 &&
+             wait_for_result(&notify, 1500) &&
+             ble_gattc_disc_all_dscs(conn, notify.first, service.last, descriptor_cb, NULL) == 0 &&
+             wait_for_result(&cccd, 1500) && write_confirmed_on(conn, cccd.first, enable, sizeof(enable));
+        session->notify = ok ? notify.first : 0;
+    }
+    xQueueReset(notices);
+    if (!ok || !handshake(session, light)) {
+        session->write = session->notify = 0;
+        ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
         return false;
     }
-    *session = (Session){.peer = peer, .conn = connected.first, .write = chr.first};
     return true;
 }
 
@@ -277,7 +511,7 @@ void radio_release_lights(void)
             ble_addr_cmp(&session->peer, &desc.peer_ota_addr) == 0) {
             ble_gap_terminate(session->conn, BLE_ERR_REM_USER_CONN_TERM);
         }
-        session->write = 0;
+        session->write = session->notify = 0;
     }
 }
 
@@ -308,10 +542,7 @@ static int wrote_cb(uint16_t conn, const struct ble_gatt_error *error,
 
 static bool write_confirmed(uint16_t handle, const uint8_t *bytes, size_t size)
 {
-    Result result;
-    xQueueReset(completed);
-    return ble_gattc_write_flat(camera_conn, handle, bytes, size, wrote_cb, NULL) == 0 &&
-           wait_for_result(&result, 1500);
+    return write_confirmed_on(camera_conn, handle, bytes, size);
 }
 
 static bool find_nikon_char(Result service, const ble_uuid_t *uuid, Result *characteristic)
@@ -435,28 +666,72 @@ bool radio_camera_trigger(bool video)
     return pressed && released;
 }
 
+static bool broadcast(const Frame *frame, unsigned duration_ms)
+{
+    struct ble_gap_adv_params params = {.conn_mode = BLE_GAP_CONN_MODE_NON,
+                                         .disc_mode = BLE_GAP_DISC_MODE_GEN,
+                                         .itvl_min = 160, .itvl_max = 160};
+    if (ble_gap_adv_set_data(frame->bytes, frame->size) ||
+        ble_gap_adv_start(own_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL)) {
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(duration_ms));
+    return ble_gap_adv_stop() == 0;
+}
+
+static LinkState elfin_state;
+
+// Pairing listens right after the lamp is powered on; the app repeats pair + state for 30 s.
+static bool elfin_pair(const Lamp *lamp)
+{
+    Lamp on = *lamp;
+    on.on = true;
+    const Change cycle[] = {BIND, POWER, BRIGHTNESS, TEMPERATURE};
+    bool ok = true;
+    for (int round = 0; round < 12 && ok; round++) {
+        for (size_t i = 0; i < sizeof(cycle) / sizeof(cycle[0]) && ok; i++) {
+            FrameList list = brand_frames(&on, cycle[i], &elfin_state, esp_random());
+            ok = list.count && broadcast(&list.items[0], 200);
+        }
+    }
+    return ok;
+}
+
 bool radio_send(const Lamp *lamp, Change change)
 {
     if (!ready || !light_valid(&lamp->light)) {
         return false;
     }
-    Frame frame = light_frame(lamp, change, ++sequence);
-    if (lamp->light.link == LTF) {
-        if (!radio_connect(&lamp->light)) {
-            return false;
-        }
-        Session *session = session_for(&lamp->light);
-        return session && session->write &&
-               ble_gattc_write_no_rsp_flat(session->conn, session->write, frame.bytes, frame.size) == 0;
+    const Link link = lamp->light.link;
+    if (link == GC || link == LYD) {
+        Frame frame = light_frame(lamp, change, ++sequence);
+        return broadcast(&frame, change == BIND ? 1800 : link == LYD ? 1600 : 240);
     }
-    struct ble_gap_adv_params params = {.conn_mode = BLE_GAP_CONN_MODE_NON,
-                                         .disc_mode = BLE_GAP_DISC_MODE_GEN,
-                                         .itvl_min = 160, .itvl_max = 160};
-    if (ble_gap_adv_set_data(frame.bytes, frame.size) ||
-        ble_gap_adv_start(own_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL)) {
+    if (link == ELFIN) {
+        if (change == BIND) {
+            return elfin_pair(lamp);
+        }
+        FrameList list = brand_frames(lamp, change, &elfin_state, esp_random());
+        // Each WFTX frame is one command; the app holds it on air before the next one.
+        return list.count && broadcast(&list.items[0], 600);
+    }
+    if (!radio_connect(&lamp->light)) {
         return false;
     }
-    unsigned duration = change == BIND ? 1800 : lamp->light.link == LYD ? 1600 : 240;
-    vTaskDelay(pdMS_TO_TICKS(duration));
-    return ble_gap_adv_stop() == 0;
+    Session *session = session_for(&lamp->light);
+    if (!session || !session->write) {
+        return false;
+    }
+    if (link == LTF) {
+        Frame frame = light_frame(lamp, change, ++sequence);
+        return session_write(session, frame.bytes, frame.size);
+    }
+    FrameList list = brand_frames(lamp, change, &session->state, 0);
+    const unsigned gap = profile_for(link).gap_ms;
+    bool ok = list.count > 0;
+    for (size_t i = 0; i < list.count && ok; i++) {
+        ok = session_write(session, list.items[i].bytes, list.items[i].size);
+        vTaskDelay(pdMS_TO_TICKS(gap));
+    }
+    return ok;
 }

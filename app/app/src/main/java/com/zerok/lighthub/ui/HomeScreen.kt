@@ -1061,6 +1061,9 @@ private fun MineTab(
     val relayStatus = relay?.status?.collectAsState()?.value
     var showNikonGps by remember { mutableStateOf(false) }
     var showNikonRemote by remember { mutableStateOf(false) }
+    val saverPicker = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia(),
+    ) { uri -> if (uri != null) relay?.sendSaverImage(uri) }
     if (showNikonGps) {
         com.zerok.lighthub.nikon.NikonGpsPanel(onClose = { showNikonGps = false })
     }
@@ -1113,6 +1116,13 @@ private fun MineTab(
             if (relayStatus != null) {
                 MineRow(relayStatus, relay::toggle)
                 MineRow("将手机定位发送到灯控台", relay::shareLocation)
+                MineRow("发送屏保图片到灯控台") {
+                    saverPicker.launch(
+                        androidx.activity.result.PickVisualMediaRequest(
+                            androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly,
+                        ),
+                    )
+                }
             }
         }
         Spacer(Modifier.height(12.dp))

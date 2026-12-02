@@ -3,3 +3,4 @@ dependencies:
   waveshare/esp32_s3_touch_amoled_1_8: "2.0.3"
   waveshare/qmi8658: "2.0.0"
   lvgl/lvgl: "^9.3"
+  espressif/esp_jpeg: "^1.3"
