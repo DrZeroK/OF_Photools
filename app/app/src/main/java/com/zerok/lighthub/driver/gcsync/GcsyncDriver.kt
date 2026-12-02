@@ -545,12 +545,12 @@ class GcsyncDriver(private val context: Context, device: LightDevice) : BaseLigh
     }
 
     override suspend fun setFan(mode: FanMode) {
-        super.setFan(mode)
-        val level = when (mode) {
-            FanMode.SMART -> GcsyncFrame.FAN_AUTO
-            else -> GcsyncFrame.FAN_MANUAL
-        }
-        send(GcsyncFrame.fan(seq, address, group, level))
+        // 影器型号表没有 Capability.FAN（官方 App 的风扇页只有自动 / 手动两档），
+        // 不走基类的 capability 校验，只要求已连接。
+        requireConnected()
+        val auto = mode == FanMode.SMART
+        send(GcsyncFrame.fan(seq, address, group, if (auto) GcsyncFrame.FAN_AUTO else GcsyncFrame.FAN_MANUAL))
+        updateState { it.copy(fanMode = if (auto) FanMode.SMART else FanMode.MANUAL) }
     }
 
     override suspend fun refresh() = Unit

@@ -4,7 +4,11 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronLeft
 import com.composables.icons.lucide.Ellipsis
+import com.composables.icons.lucide.Fan
+import com.composables.icons.lucide.Link
 import com.composables.icons.lucide.SlidersHorizontal
+import com.composables.icons.lucide.Unlink
+import com.composables.icons.lucide.Zap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.BorderStroke
@@ -38,6 +42,7 @@ import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -97,6 +102,7 @@ import com.zerok.lighthub.core.model.currentLydModel
 import com.zerok.lighthub.driver.gcsync.GcsyncDriver
 import com.zerok.lighthub.driver.nanlink.NanlinkMeshDriver
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
@@ -122,7 +128,7 @@ private val COLOR_PRESETS = listOf(
 fun ControlScreen(
     driver: LightDriver,
     onBack: () -> Unit,
-    /** 非 null 且设备是 MODE2 时，右上角出现「切换设备型号」三点菜单。 */
+    /** 非 null 且设备是 MODE2 时，三点菜单里出现「切换设备型号」；影器始终显示绑定 / 解绑 / 风扇 / 超频。 */
     onChangeModel: ((ProductOption) -> Unit)? = null,
 ) {
     val device = driver.device
@@ -134,9 +140,38 @@ fun ControlScreen(
 
     var menuOpen by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
+    // 影器（GCSYNC）三点菜单：绑定 / 解绑 / 风扇控制 / 超频。
+    val gcsync = driver as? GcsyncDriver
+    var bindDialog by remember { mutableStateOf(false) }
+    var unbindDialog by remember { mutableStateOf(false) }
+    var fanDialog by remember { mutableStateOf(false) }
+    var turboDialog by remember { mutableStateOf(false) }
+    var binding by remember { mutableStateOf(false) }
+    var bindJob by remember { mutableStateOf<Job?>(null) }
+    var note by remember { mutableStateOf<String?>(null) }
     val showModelMenu = onChangeModel != null && device.lydAddress != null
+    val showMenu = showModelMenu || gcsync != null
     val models = ProductCatalog.lydMode2()
     val currentModel = device.currentLydModel()
+
+    fun stopBind() {
+        bindJob?.cancel()
+        bindJob = null
+        if (binding) {
+            binding = false
+            gcsync?.bindStop()
+        }
+    }
+
+    // 离开详情页时绑定的常开广播必须停掉，否则会一直占用广播集。
+    DisposableEffect(driver) { onDispose { stopBind() } }
+
+    LaunchedEffect(note) {
+        if (note != null) {
+            delay(2_000)
+            note = null
+        }
+    }
 
     val run: (suspend () -> Unit) -> Unit = { block ->
         scope.launch {
@@ -246,7 +281,7 @@ fun ControlScreen(
                     NavIconButton(Lucide.ChevronLeft, "返回", onBack, Modifier.padding(start = 4.dp))
                 },
                 actions = {
-                    if (showModelMenu) {
+                    if (showMenu) {
                         Box(Modifier.padding(end = 4.dp)) {
                             NavIconButton(Lucide.Ellipsis, "更多", onClick = { menuOpen = true })
                             DropdownMenu(
@@ -255,11 +290,35 @@ fun ControlScreen(
                                 shape = RoundedCornerShape(14.dp),
                                 containerColor = Fill2,
                             ) {
-                                DropdownMenuItem(
-                                    text = { Text("切换设备型号") },
-                                    leadingIcon = { Icon(Lucide.SlidersHorizontal, null) },
-                                    onClick = { menuOpen = false; modelDialog = true },
-                                )
+                                if (gcsync != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("绑定") },
+                                        leadingIcon = { Icon(Lucide.Link, null) },
+                                        onClick = { menuOpen = false; bindDialog = true },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("解绑") },
+                                        leadingIcon = { Icon(Lucide.Unlink, null) },
+                                        onClick = { menuOpen = false; unbindDialog = true },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("风扇控制") },
+                                        leadingIcon = { Icon(Lucide.Fan, null) },
+                                        onClick = { menuOpen = false; fanDialog = true },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("超频") },
+                                        leadingIcon = { Icon(Lucide.Zap, null) },
+                                        onClick = { menuOpen = false; turboDialog = true },
+                                    )
+                                }
+                                if (showModelMenu) {
+                                    DropdownMenuItem(
+                                        text = { Text("切换设备型号") },
+                                        leadingIcon = { Icon(Lucide.SlidersHorizontal, null) },
+                                        onClick = { menuOpen = false; modelDialog = true },
+                                    )
+                                }
                             }
                         }
                     }
@@ -277,6 +336,7 @@ fun ControlScreen(
         ) {
             val online = connection is ConnectionState.Connected
             error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            note?.let { Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall) }
 
             if (wand != null) {
                 WandControls(wand, online, run)
@@ -389,6 +449,163 @@ fun ControlScreen(
                 TextButton(onClick = { modelDialog = false }) { Text("关闭") }
             },
         )
+    }
+
+    if (bindDialog && gcsync != null) {
+        AlertDialog(
+            onDismissRequest = { stopBind(); bindDialog = false },
+            title = { Text("绑定") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "影器只在通电后 10 秒内接收绑定帧。请先把灯断电再上电，然后点「开始广播」；" +
+                            "灯屏出现手机图标即绑定成功。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (binding) {
+                        Text(
+                            "正在广播绑定帧（100ms 间隔），60 秒后自动停止。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = device.address.isNotBlank(),
+                    onClick = {
+                        if (binding) {
+                            stopBind()
+                        } else {
+                            binding = true
+                            bindJob = scope.launch {
+                                try {
+                                    gcsync.ensureReady()
+                                    gcsync.bindStart()
+                                    delay(60_000)
+                                    if (binding) {
+                                        runCatching { gcsync.bindStopAndWait() }
+                                        binding = false
+                                        note = "已停止绑定广播"
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    error = "绑定失败：${e.message ?: "未知错误"}"
+                                    binding = false
+                                }
+                            }
+                        }
+                    },
+                ) { Text(if (binding) "停止广播" else "开始广播") }
+            },
+            dismissButton = { TextButton(onClick = { stopBind(); bindDialog = false }) { Text("关闭") } },
+        )
+    }
+
+    if (unbindDialog && gcsync != null) {
+        var unbinding by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { if (!unbinding) unbindDialog = false },
+            title = { Text("解绑") },
+            text = {
+                Text(
+                    "影器只在通电后 10 秒内接收解绑帧。请先把灯断电再上电，然后点「解绑」：" +
+                        "App 会广播解绑帧约 2.5 秒，灯屏手机图标消失即解绑成功。" +
+                        "解绑只让灯忘掉本机地址，设备仍保留在清单里。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !unbinding && device.address.isNotBlank(),
+                    onClick = {
+                        unbinding = true
+                        scope.launch {
+                            try {
+                                gcsync.ensureReady()
+                                gcsync.unbind()
+                                note = "已广播解绑帧"
+                                unbindDialog = false
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                error = "解绑失败：${e.message ?: "未知错误"}"
+                            } finally {
+                                unbinding = false
+                            }
+                        }
+                    },
+                ) { Text(if (unbinding) "解绑中…" else "解绑") }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (!unbinding) unbindDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (fanDialog && gcsync != null) {
+        AlertDialog(
+            onDismissRequest = { fanDialog = false },
+            title = { Text("风扇控制") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("影器风扇只有自动 / 手动两档。", style = MaterialTheme.typography.bodyMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(FanMode.SMART to "自动", FanMode.MANUAL to "手动").forEach { (mode, label) ->
+                            ChoiceChip(
+                                selected = state.fanMode == mode,
+                                enabled = connection is ConnectionState.Connected,
+                                onClick = { run { gcsync.ensureReady(); gcsync.setFan(mode) } },
+                                label = label,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { fanDialog = false }) { Text("关闭") } },
+        )
+    }
+
+    if (turboDialog && gcsync != null) {
+        AlertDialog(
+            onDismissRequest = { turboDialog = false },
+            title = { Text("超频") },
+            text = {
+                Text(
+                    "超频会让灯以更高功率输出，发热与耗电都会增加，建议短时使用。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        try {
+                            gcsync.ensureReady()
+                            gcsync.turbo()
+                            note = "已发送超频帧"
+                            turboDialog = false
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            error = "超频失败：${e.message ?: "未知错误"}"
+                        }
+                    }
+                }) { Text("启动超频") }
+            },
+            dismissButton = { TextButton(onClick = { turboDialog = false }) { Text("取消") } },
+        )
+    }
+}
+
+/** 影器发帧前确保蓝牙广播可用：connect() 失败只改状态不抛异常，这里统一转成可展示的错误。 */
+private suspend fun GcsyncDriver.ensureReady() {
+    if (connectionState.value is ConnectionState.Connected) return
+    connect()
+    val state = connectionState.value
+    if (state !is ConnectionState.Connected) {
+        throw IllegalStateException((state as? ConnectionState.Failed)?.message ?: "蓝牙不可用")
     }
 }
 
