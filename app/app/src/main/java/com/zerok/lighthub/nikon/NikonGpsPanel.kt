@@ -67,7 +67,10 @@ internal fun NikonGpsPanel(onClose: () -> Unit) {
         text = {
             Column {
                 Text(error ?: status.message)
-                if (!status.active) Text("首次使用时，在相机上选择「连接至智能设备 → 配对 → 开始配对」。")
+                if (!status.active) Text(
+                    "首次使用时，在相机上选择「连接至智能设备 → 配对 → 开始配对」。\n" +
+                        "若相机已配对其他手机（如 SnapBridge），先在相机菜单删除配对记录。",
+                )
                 status.candidates.forEach { candidate ->
                     TextButton(onClick = { send(NikonGpsService.PAIR, candidate.address) }) {
                         Text("${candidate.name} · ${candidate.address.takeLast(5)}")

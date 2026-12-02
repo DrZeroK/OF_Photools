@@ -66,7 +66,6 @@ fun <S> PushHost(
     var last by remember { mutableStateOf(target) }
     val forward = remember(target) { isForward(last, target) }
     SideEffect { last = target }
-    val background = MaterialTheme.colorScheme.background
 
     AnimatedContent(
         targetState = target,
@@ -99,7 +98,7 @@ fun <S> PushHost(
                         )
                     }
                 }
-                .then(if (moving) Modifier.background(background) else Modifier)
+                .then(if (moving) Modifier.pageFill() else Modifier)
                 .drawWithContent {
                     drawContent()
                     if (!onTop && away > 0.001f) drawRect(Color.Black.copy(alpha = 0.1f * away))

@@ -12,22 +12,43 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.ParcelUuid
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import com.zerok.lighthub.ble.BleClient
 import com.zerok.lighthub.ble.GattSession
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.security.SecureRandom
 
-internal data class NikonCandidate(val address: String, val name: String)
+internal data class NikonCandidate(val address: String, val name: String, val identity: Int? = null)
 internal data class NikonCamera(val name: String, val device: Int, val nonce: Int, val serial: String)
+
+private const val TAG = "NikonPairing"
+
+/** Classic discovery names can differ from the BLE name: spaces, truncation, serial suffix. */
+internal fun nikonClassicNameMatches(foundName: String?, bleName: String?, serial: String): Boolean {
+    val found = foundName?.trim().orEmpty()
+    if (found.isEmpty()) return false
+    val target = bleName?.trim().orEmpty()
+    if (target.isNotEmpty()) {
+        val plain = found.filter(Char::isLetterOrDigit)
+        if (plain.isNotEmpty() && plain.equals(target.filter(Char::isLetterOrDigit), ignoreCase = true)) return true
+        val a = found.lowercase()
+        val b = target.lowercase()
+        val (shorter, longer) = if (a.length <= b.length) a to b else b to a
+        if (shorter.length >= 4 && longer.startsWith(shorter)) return true
+    }
+    return serial.length >= 5 && serial.all(Char::isLetterOrDigit) && found.endsWith(serial, ignoreCase = true)
+}
 
 @SuppressLint("MissingPermission")
 internal class NikonConnection(private val context: Context) {
@@ -38,26 +59,40 @@ internal class NikonConnection(private val context: Context) {
 
     fun remoteCandidates(identity: Int? = null) = scan(identity, remote = true)
 
-    private fun scan(identity: Int?, remote: Boolean = false) = callbackFlow {
+    private fun scan(
+        identity: Int?,
+        remote: Boolean = false,
+        savedName: String? = null,
+        serial: String = "",
+    ) = callbackFlow {
         val scanner = ble.requireEnabled().bluetoothLeScanner ?: error("无法启动相机蓝牙扫描")
-        val filter = ScanFilter.Builder().apply {
-            if (identity == null) setServiceUuid(ParcelUuid(NikonProtocol.SERVICE))
-            else setManufacturerData(NikonProtocol.COMPANY, byteArrayOf())
-        }.build()
+        val filter = when {
+            identity == null -> ScanFilter.Builder().setServiceUuid(ParcelUuid(NikonProtocol.SERVICE)).build()
+            remote -> ScanFilter.Builder().setManufacturerData(NikonProtocol.COMPANY, byteArrayOf()).build()
+            // Reconnect ads may drop the service UUID or the manufacturer data; match by name instead.
+            else -> null
+        }
         val callback = object : ScanCallback() {
             override fun onScanResult(type: Int, result: ScanResult) {
                 val record = result.scanRecord ?: return
+                val name = record.deviceName ?: result.device.name
+                val advertised = NikonProtocol.advertisedIdentity(record.getManufacturerSpecificData(NikonProtocol.COMPANY))
+                if (identity != null && !remote && (advertised != null || name?.contains("Z_f", true) == true)) {
+                    Log.i(TAG, "scan name=$name addr=${result.device.address} connectable=${result.isConnectable} " +
+                        "advertised=$advertised raw=${record.bytes.joinToString(" ") { "%02X".format(it) }}")
+                }
                 if (!result.isConnectable) return
                 if (remote && ParcelUuid(NikonProtocol.SERVICE) !in record.serviceUuids.orEmpty()) return
-                val matches = if (identity == null) {
-                    record.manufacturerSpecificData.size() == 0
-                } else {
-                    NikonProtocol.advertisedIdentity(record.getManufacturerSpecificData(NikonProtocol.COMPANY)) == identity
+                val matches = when {
+                    identity == null -> record.manufacturerSpecificData.size() == 0
+                    remote -> advertised == identity
+                    // The advertised id is the controller identity the camera expects now,
+                    // which can differ from ours after SnapBridge or a skipped classic bond.
+                    else -> nikonClassicNameMatches(name, savedName, serial) || (advertised != null && advertised == identity)
                 }
                 if (matches) {
-                    val name = record.deviceName ?: result.device.name
                     if (remote || !name.isNullOrBlank() || identity != null) {
-                        trySend(NikonCandidate(result.device.address, name.orEmpty()))
+                        trySend(NikonCandidate(result.device.address, name.orEmpty(), advertised))
                     }
                 }
             }
@@ -66,7 +101,7 @@ internal class NikonConnection(private val context: Context) {
                 close(IllegalStateException("相机扫描失败（$errorCode）"))
             }
         }
-        scanner.startScan(listOf(filter), ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
+        scanner.startScan(filter?.let { listOf(it) }, ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), callback)
         awaitClose { scanner.stopScan(callback) }
     }
 
@@ -101,23 +136,33 @@ internal class NikonConnection(private val context: Context) {
         }
     }
 
-    suspend fun pair(candidate: NikonCandidate, awaitingConfirmation: () -> Unit): NikonCamera {
+    suspend fun pair(
+        candidate: NikonCandidate,
+        awaitingConfirmation: () -> Unit,
+        onMessage: (String) -> Unit = {},
+    ): NikonCamera {
         val camera = NikonCamera(candidate.name, random.nextInt() and -256 or 1, random.nextInt(), "")
         val (session, serial) = open(candidate.address, camera)
         session.close()
         awaitingConfirmation()
-        val bonded = withTimeoutOrNull(90_000) { classicBond(candidate, serial).first() } ?: false
-        check(bonded) { "相机配对未完成。请比较手机与相机上的数字并确认。" }
+        // The camera only becomes classic-discoverable after the BLE link drops.
+        delay(1_200)
+        val bonded = withTimeoutOrNull(90_000) { classicBond(candidate, serial, onMessage).first() } ?: false
+        check(bonded) {
+            "相机配对未完成：没有完成经典蓝牙绑定。请让相机保持在「连接至智能设备 → 配对 → 开始配对」，" +
+                "并在手机系统蓝牙设置里删除这台相机的旧配对后重试。"
+        }
         return camera.copy(serial = serial)
     }
 
-    suspend fun reconnect(camera: NikonCamera, justPairedAddress: String?): GattSession {
-        if (justPairedAddress != null) {
-            return open(justPairedAddress, camera).first
-        }
-        val candidate = withTimeoutOrNull(25_000) { scan(camera.device).first() }
-            ?: error("未找到已配对相机。请开启相机蓝牙并选中 LightHub。")
-        return open(candidate.address, camera).first
+    suspend fun reconnect(camera: NikonCamera): GattSession {
+        val candidate = withTimeoutOrNull(25_000) {
+            scan(camera.device, savedName = camera.name, serial = camera.serial).first()
+        } ?: error("未找到已配对相机。请唤醒相机蓝牙并选中 LightHub。")
+        Log.i(TAG, "reconnect ${candidate.address} name=${candidate.name} " +
+            "advertised=${candidate.identity} saved=${camera.device}")
+        val adopted = candidate.identity?.let { camera.copy(device = it) } ?: camera
+        return open(candidate.address, adopted).first
     }
 
     private suspend fun open(address: String, camera: NikonCamera): Pair<GattSession, String> {
@@ -170,57 +215,124 @@ internal class NikonConnection(private val context: Context) {
         }
     }
 
-    private fun classicBond(candidate: NikonCandidate, serial: String) = callbackFlow {
+    private fun classicBond(
+        candidate: NikonCandidate,
+        serial: String,
+        onMessage: (String) -> Unit,
+    ) = callbackFlow {
         val adapter = ble.requireEnabled()
+        // Reusing an old bond leaves the camera waiting for the classic pairing step, so re-pair.
+        adapter.bondedDevices.orEmpty()
+            .firstOrNull { nikonClassicNameMatches(it.name, candidate.name, serial) }
+            ?.let { old ->
+                Log.i(TAG, "remove stale bond ${old.address} (${old.name}) before pairing")
+                onMessage("检测到这台相机的旧蓝牙配对，正在删除并重新配对。")
+                removeBondCompat(old)
+                delay(1_200)
+            }
         var target: BluetoothDevice? = null
-        var started = false
+        var done = false
+        var attempts = 0
+        var restart: Job? = null
+
+        fun finish(bonded: Boolean) {
+            if (done) return
+            done = true
+            trySend(bonded)
+            channel.close()
+        }
+
+        fun startDiscovery() {
+            if (done) return
+            if (adapter.isDiscovering || adapter.startDiscovery()) return
+            restart?.cancel()
+            restart = launch {
+                delay(2_000)
+                startDiscovery()
+            }
+        }
+
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
-                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> if (target == null && started) {
-                        if (!adapter.startDiscovery()) trySend(false)
+                    BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> if (!done && target == null) {
+                        restart?.cancel()
+                        restart = launch {
+                            delay(1_000)
+                            startDiscovery()
+                        }
                     }
                     BluetoothDevice.ACTION_FOUND -> {
-                        if (target != null) return
+                        if (done || target != null) return
                         val found = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                             ?: return
+                        if (found.type == BluetoothDevice.DEVICE_TYPE_LE) return
                         val name = found.name ?: intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
-                        val matchesName = name?.filter(Char::isLetterOrDigit)
-                            .equals(candidate.name.filter(Char::isLetterOrDigit), ignoreCase = true)
-                        val matchesSerial = serial.length >= 5 && serial.all(Char::isLetterOrDigit) &&
-                            name?.endsWith(serial, ignoreCase = true) == true
-                        if (found.type == BluetoothDevice.DEVICE_TYPE_LE ||
-                            (found.address != candidate.address && !matchesName && !matchesSerial)) return
+                        if (found.address != candidate.address && !nikonClassicNameMatches(name, candidate.name, serial)) return
+                        Log.i(TAG, "classic camera ${found.address} name=$name bond=${found.bondState}")
                         target = found
                         adapter.cancelDiscovery()
-                        if (found.bondState == BluetoothDevice.BOND_BONDED) trySend(true)
-                        else if (found.bondState != BluetoothDevice.BOND_BONDING && !found.createBond()) trySend(false)
+                        when (found.bondState) {
+                            BluetoothDevice.BOND_BONDED -> finish(true)
+                            BluetoothDevice.BOND_BONDING -> Unit
+                            else -> if (!found.createBond()) {
+                                attempts++
+                                Log.w(TAG, "createBond failed ($attempts)")
+                                target = null
+                                if (attempts >= 3) finish(false) else {
+                                    restart?.cancel()
+                                    restart = launch {
+                                        delay(3_000)
+                                        startDiscovery()
+                                    }
+                                }
+                            } else attempts = 0
+                        }
                     }
                     BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
                         val changed = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
-                        val bondedDevice = target ?: return
-                        if (changed?.address != bondedDevice.address) return
-                        when (bondedDevice.bondState) {
-                            BluetoothDevice.BOND_BONDED -> trySend(true)
-                            BluetoothDevice.BOND_NONE -> trySend(false)
+                            ?: return
+                        val bonded = target ?: return
+                        if (changed.address != bonded.address) return
+                        when (intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.BOND_NONE)) {
+                            BluetoothDevice.BOND_BONDED -> finish(true)
+                            BluetoothDevice.BOND_NONE -> finish(false)
                         }
+                    }
+                    BluetoothDevice.ACTION_PAIRING_REQUEST -> {
+                        val device = IntentCompat.getParcelableExtra(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                            ?: return
+                        if (device.address != target?.address) return
+                        val key = intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_KEY, 0)
+                        Log.i(TAG, "pairing request ${device.address} key=$key " +
+                            "variant=${intent.getIntExtra(BluetoothDevice.EXTRA_PAIRING_VARIANT, 0)}")
+                        if (key != 0) onMessage("相机配对码 ${String.format(java.util.Locale.US, "%06d", key)}" +
+                            " · 请在手机上确认与相机显示的 6 位数字一致。")
                     }
                 }
             }
         }
         val actions = IntentFilter().apply {
-            addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+            addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
         }
         ContextCompat.registerReceiver(context, receiver, actions, ContextCompat.RECEIVER_EXPORTED)
         try {
-            started = adapter.startDiscovery()
-            if (!started) trySend(false)
+            startDiscovery()
             awaitClose()
         } finally {
+            restart?.cancel()
             context.unregisterReceiver(receiver)
-            if (started) adapter.cancelDiscovery()
+            if (adapter.isDiscovering) adapter.cancelDiscovery()
         }
+    }
+
+    private fun removeBondCompat(device: BluetoothDevice): Boolean = try {
+        BluetoothDevice::class.java.getMethod("removeBond").invoke(device) as? Boolean ?: false
+    } catch (e: Exception) {
+        Log.w(TAG, "removeBond failed: ${e.message}")
+        false
     }
 }

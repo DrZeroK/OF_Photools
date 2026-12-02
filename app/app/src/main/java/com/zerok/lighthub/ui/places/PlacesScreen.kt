@@ -1,5 +1,9 @@
 package com.zerok.lighthub.ui.places
 
+import com.zerok.lighthub.ui.theme.glassRim
+import com.zerok.lighthub.ui.theme.Capsule
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.layout.layout
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronDown
@@ -167,6 +171,8 @@ fun PlacesScreen(
     onNewSpot: (Spot) -> Unit,
     onEditSpot: (Spot) -> Unit,
     onApplyScene: (Scene) -> Unit,
+    bleedTop: Dp = 0.dp,
+    bleedBottom: Dp = 0.dp,
 ) {
     val context = LocalContext.current
     val spots by places.spots.collectAsState()
@@ -392,6 +398,14 @@ fun PlacesScreen(
     BoxWithConstraints(Modifier.fillMaxSize().then(backdrop)) {
         val wide = maxWidth >= 660.dp
         val panelWidth = if (wide) (maxWidth / 2 - 44.dp).coerceAtMost(420.dp) else 460.dp
+        // The map (and its centre crosshair) extends [bleedTop] / [bleedBottom] past this box, under the system bar and tab bar.
+        Box(Modifier.fillMaxSize().layout { measurable, constraints ->
+            val top = bleedTop.roundToPx()
+            val bottom = bleedBottom.roundToPx()
+            val height = constraints.maxHeight + top + bottom
+            val placeable = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+            layout(constraints.maxWidth, constraints.maxHeight) { placeable.place(0, -top) }
+        }) {
         SpotMap(
             engine = mapEngine,
             spots = if (studioMode) emptyList() else visibleSpots,
@@ -450,6 +464,7 @@ fun PlacesScreen(
                 }
             },
         )
+        }
         if (!active) return@BoxWithConstraints
 
         if (searchOpen) {
@@ -583,7 +598,7 @@ fun PlacesScreen(
                 onEdit = onEditSpot,
                 onDelete = { places.remove(it.id) },
             )
-            Box(Modifier.align(Alignment.BottomCenter).padding(14.dp).widthIn(max = 460.dp).mapPanel().padding(10.dp)) {
+            Box(Modifier.align(Alignment.BottomCenter).padding(14.dp).widthIn(max = 460.dp)) {
                 PlaceSearchBar(Modifier.fillMaxWidth()) { searchOpen = true }
             }
         }
@@ -624,8 +639,9 @@ fun PlacesScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(148.dp).mapPanel(LovelyTokens.SegmentShape).padding(3.dp)) {
+            Box(Modifier.width(156.dp).mapPanel(Capsule)) {
                 SegmentedControl(
+                    track = Color.Transparent,
                     options = PlaceMode.entries.map { it.label },
                     selected = mode.ordinal,
                     onSelect = {
@@ -761,13 +777,17 @@ private sealed interface BottomPanel {
 @Composable
 private fun BrowsePanel(onSearch: () -> Unit, onAdd: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().mapPanel().padding(10.dp),
+        Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         PlaceSearchBar(Modifier.weight(1f), onSearch)
+        // Glisse: the one primary action is filled; a circle because it is icon-only.
         Box(
-            Modifier.size(LovelyTokens.TouchTarget).clip(CircleShape).background(Accent).pressable(onClick = onAdd),
+            Modifier.size(LovelyTokens.SearchBarHeight)
+                .pressable(onClick = onAdd)
+                .shadow(LovelyTokens.PanelElevation, CircleShape, ambientColor = LovelyTokens.ShadowAmbient, spotColor = LovelyTokens.ShadowSpot)
+                .background(Accent, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Icon(Lucide.Plus, "标注点位", Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onPrimary)
@@ -780,10 +800,9 @@ private fun PlaceSearchBar(modifier: Modifier = Modifier, onSearch: () -> Unit) 
     Row(
         modifier
             .height(LovelyTokens.SearchBarHeight)
-            .clip(LovelyTokens.ControlShape)
-            .background(Fill2)
             .pressable(onClick = onSearch)
-            .padding(horizontal = 12.dp),
+            .mapPanel(Capsule)
+            .padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1421,20 +1440,15 @@ internal fun Modifier.mapPanel(shape: Shape = LovelyTokens.PanelShape): Modifier
     )
         .clip(shape)
         .background(MapPanel)
+        .border(1.dp, glassRim(), shape)
 
-/** Apple Maps-style vertical button stack: one panel, hairlines between buttons. */
+/** Glisse toolbar group: several buttons on one glass capsule. */
 @Composable
 private fun MapButtonStack(modifier: Modifier = Modifier, buttons: List<@Composable () -> Unit>) {
-    Column(modifier.width(LovelyTokens.ButtonStackWidth).mapPanel(LovelyTokens.ControlShape)) {
-        buttons.forEachIndexed { index, button ->
-            if (index > 0) {
-                Box(
-                    Modifier.padding(horizontal = 8.dp).fillMaxWidth().height(0.5.dp)
-                        .background(MaterialTheme.colorScheme.outlineVariant),
-                )
-            }
-            button()
-        }
+    Column(modifier.width(LovelyTokens.ButtonStackWidth).mapPanel(Capsule)) {
+        Spacer(Modifier.height(4.dp))
+        buttons.forEach { it() }
+        Spacer(Modifier.height(4.dp))
     }
 }
 
@@ -1450,7 +1464,7 @@ private fun MapRoundButton(
 ) {
     Box(
         (if (plain) modifier.size(LovelyTokens.TouchTarget)
-         else modifier.size(LovelyTokens.TouchTarget).mapPanel(LovelyTokens.ControlShape))
+         else modifier.size(LovelyTokens.TouchTarget).mapPanel(Capsule))
             .pressable(enabled = !loading, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

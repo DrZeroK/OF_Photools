@@ -85,11 +85,15 @@ class NikonGpsService : Service() {
                 val candidate = _status.value.candidates.firstOrNull { it.address == intent?.getStringExtra(ADDRESS) }
                 if (candidate != null) begin {
                     report("正在与 ${candidate.name} 握手。")
-                    val camera = connection.pair(candidate) { report("请在手机和相机上核对并确认配对数字。") }
+                    val camera = connection.pair(
+                        candidate,
+                        awaitingConfirmation = { report("请在手机和相机上核对并确认配对数字。") },
+                        onMessage = { message -> report(message) },
+                    )
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                         .putString("camera", camera.name).putInt("device", camera.device)
                         .putInt("nonce", camera.nonce).putString("serial", camera.serial).apply()
-                    synchronize(camera, candidate.address)
+                    synchronize(camera)
                 } else if (task?.isActive != true) stopSelf()
             }
             else -> stopSelf()
@@ -125,15 +129,12 @@ class NikonGpsService : Service() {
         error("选择相机超时，请重新扫描。")
     }
 
-    private suspend fun synchronize(camera: NikonCamera, firstAddress: String? = null) {
+    private suspend fun synchronize(camera: NikonCamera) {
         var failures = 0
-        var pendingAddress = firstAddress
         while (true) {
             report(if (failures == 0) "正在连接 ${camera.name}。" else "等待 ${camera.name} 重新连接。")
             try {
-                val address = pendingAddress
-                pendingAddress = null
-                val session = connection.reconnect(camera, address)
+                val session = connection.reconnect(camera)
                 try {
                     report("相机已连接，正在等待手机 GPS 定位。")
                     sendFixes(session)
