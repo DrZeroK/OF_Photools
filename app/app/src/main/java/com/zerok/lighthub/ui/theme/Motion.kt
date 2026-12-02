@@ -9,6 +9,8 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -61,12 +63,13 @@ fun <S> PushHost(
     isForward: (from: S, to: S) -> Boolean,
     modifier: Modifier = Modifier,
     label: String = "push",
+    /** False for a base page: it must not paint pageFill over the live content underneath during a pop. */
+    pageBackground: (S) -> Boolean = { true },
     content: @Composable (S) -> Unit,
 ) {
     var last by remember { mutableStateOf(target) }
     val forward = remember(target) { isForward(last, target) }
     SideEffect { last = target }
-    val background = MaterialTheme.colorScheme.background
 
     AnimatedContent(
         targetState = target,
@@ -99,7 +102,7 @@ fun <S> PushHost(
                         )
                     }
                 }
-                .then(if (moving) Modifier.background(background) else Modifier)
+                .then(if (moving && pageBackground(state)) Modifier.pageFill() else Modifier)
                 .drawWithContent {
                     drawContent()
                     if (!onTop && away > 0.001f) drawRect(Color.Black.copy(alpha = 0.1f * away))
@@ -114,10 +117,10 @@ private fun <S> AnimatedContentTransitionScope<S>.pushTransform(forward: Boolean
         slideInHorizontally(slide) { it } togetherWith
             slideOutHorizontally(slide) { -(it * PARALLAX).toInt() }
     } else {
-        (
-            slideInHorizontally(slide) { -(it * PARALLAX).toInt() } togetherWith
-                slideOutHorizontally(slide) { it }
-            ).apply { targetContentZIndex = -1f }
+        // Instant pop: the pushed page used to slide away, but the hardware layer culled the live page
+        // underneath as fully occluded, so the motion showed only the window wallpaper. Returning at once
+        // shows the real previous page without a stall.
+        EnterTransition.None togetherWith ExitTransition.None
     }
 }
 

@@ -85,11 +85,16 @@ class NikonGpsService : Service() {
                 val candidate = _status.value.candidates.firstOrNull { it.address == intent?.getStringExtra(ADDRESS) }
                 if (candidate != null) begin {
                     report("正在与 ${candidate.name} 握手。")
-                    val camera = connection.pair(candidate) { report("请在手机和相机上核对并确认配对数字。") }
+                    val camera = connection.pair(
+                        candidate,
+                        awaitingConfirmation = { report("请在手机和相机上核对并确认配对数字。") },
+                        onMessage = { message -> report(message) },
+                    )
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString("camera", camera.name).putInt("device", camera.device)
-                        .putInt("nonce", camera.nonce).putString("serial", camera.serial).apply()
-                    synchronize(camera, candidate.address)
+                        .putString("camera", cleanCameraName(camera.name)).putInt("device", camera.device)
+                        .putInt("nonce", camera.nonce).putString("serial", camera.serial)
+                        .putBoolean("connected", false).apply()
+                    synchronize(camera)
                 } else if (task?.isActive != true) stopSelf()
             }
             else -> stopSelf()
@@ -125,15 +130,13 @@ class NikonGpsService : Service() {
         error("选择相机超时，请重新扫描。")
     }
 
-    private suspend fun synchronize(camera: NikonCamera, firstAddress: String? = null) {
+    private suspend fun synchronize(camera: NikonCamera) {
         var failures = 0
-        var pendingAddress = firstAddress
         while (true) {
             report(if (failures == 0) "正在连接 ${camera.name}。" else "等待 ${camera.name} 重新连接。")
             try {
-                val address = pendingAddress
-                pendingAddress = null
-                val session = connection.reconnect(camera, address)
+                val session = connection.reconnect(camera)
+                markConnected(camera)
                 try {
                     report("相机已连接，正在等待手机 GPS 定位。")
                     sendFixes(session)
@@ -207,6 +210,13 @@ class NikonGpsService : Service() {
         }
     }
 
+    private fun markConnected(camera: NikonCamera) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString("camera", cleanCameraName(camera.name))
+            .putInt("device", camera.device).putInt("nonce", camera.nonce)
+            .putString("serial", camera.serial).putBoolean("connected", true).apply()
+    }
+
     private fun report(message: String) {
         _status.value = NikonGpsStatus(message, active = true)
     }
@@ -245,10 +255,15 @@ class NikonGpsService : Service() {
 
         internal fun savedCamera(context: Context): NikonCamera? {
             val saved = context.getSharedPreferences(PREFS, MODE_PRIVATE)
-            val name = saved.getString("camera", null) ?: return null
+            val name = cleanCameraName(saved.getString("camera", null))
+            if (name.isBlank()) return null
             val serial = saved.getString("serial", null) ?: return null
             return NikonCamera(name, saved.getInt("device", 0), saved.getInt("nonce", 0), serial)
         }
+
+        /** True once a camera has actually connected; records from older builds default to true. */
+        internal fun lastConnected(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean("connected", true)
 
         internal fun command(context: Context, action: String, address: String? = null) {
             val intent = Intent(context, NikonGpsService::class.java).setAction(action).putExtra(ADDRESS, address)

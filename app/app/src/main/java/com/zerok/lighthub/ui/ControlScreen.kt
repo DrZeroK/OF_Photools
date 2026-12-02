@@ -40,7 +40,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.zerok.lighthub.ui.theme.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -74,6 +74,8 @@ import androidx.compose.animation.togetherWith
 import com.zerok.lighthub.ui.theme.iosSpring
 import com.zerok.lighthub.ui.theme.IosGreen
 import com.zerok.lighthub.ui.theme.Fill2
+import com.zerok.lighthub.ui.theme.MenuShape
+import com.zerok.lighthub.ui.theme.MenuContainer
 import com.zerok.lighthub.ui.theme.Fill3
 import com.zerok.lighthub.ui.theme.IosSwitch
 import com.zerok.lighthub.ui.theme.SurfaceCard
@@ -287,8 +289,8 @@ fun ControlScreen(
                             DropdownMenu(
                                 expanded = menuOpen,
                                 onDismissRequest = { menuOpen = false },
-                                shape = RoundedCornerShape(14.dp),
-                                containerColor = Fill2,
+                                shape = MenuShape,
+                                containerColor = MenuContainer,
                             ) {
                                 if (gcsync != null) {
                                     DropdownMenuItem(
@@ -353,6 +355,7 @@ fun ControlScreen(
 
             if (tabs.size > 1) {
                 SegmentedControl(
+                    glass = true,
                     options = tabs.map(::modeLabel),
                     selected = tab,
                     onSelect = { index ->

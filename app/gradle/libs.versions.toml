@@ -19,6 +19,7 @@ androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "u
 androidx-compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 androidx-compose-material-icons-core = { group = "androidx.compose.material", name = "material-icons-core" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
+backdrop = { group = "io.github.kyant0", name = "backdrop", version = "1.0.1" }
 icons-lucide = { group = "com.composables", name = "icons-lucide-android", version = "1.1.0" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 

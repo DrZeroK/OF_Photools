@@ -208,6 +208,31 @@ class NordicMeshStack private constructor(private val context: Context) {
         return b to key
     }
 
+    /** Credentials the console needs to send vendor frames directly; null when the lamp is not ours / bound. */
+    data class SyncCredentials(
+        val element: Int,
+        val appKey: ByteArray,
+        val netKey: ByteArray,
+        val ivIndex: Long,
+        val uuid: String,
+    )
+
+    suspend fun syncCredentials(unicast: Int): SyncCredentials? {
+        val meshNetwork = runCatching { ensureNetwork() }.getOrNull() ?: return null
+        val bound = liveBinding(meshNetwork, unicast)?.first ?: return null
+        val appKey = meshNetwork.appKeys.firstOrNull { it.keyIndex == bound.appKeyIndex } ?: return null
+        val netKey = meshNetwork.netKeys.firstOrNull { it.keyIndex == appKey.boundNetKeyIndex }
+            ?: meshNetwork.primaryNetworkKey ?: return null
+        val node = meshNetwork.nodes.firstOrNull { it.unicastAddress == unicast }
+        return SyncCredentials(
+            element = bound.element,
+            appKey = appKey.key,
+            netKey = netKey.key,
+            ivIndex = meshNetwork.ivIndex.ivIndex.toLong(),
+            uuid = node?.uuid.orEmpty(),
+        )
+    }
+
     @Volatile
     var provisionStep: String = "空闲"
         private set

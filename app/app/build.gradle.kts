@@ -172,6 +172,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.icons.lucide)
+    // Liquid Glass backdrop (Kyant0/AndroidLiquidGlass, Apache-2.0); 1.0.1 is the last release on Compose 1.9.
+    implementation(libs.backdrop)
     implementation(libs.kotlinx.coroutines.android)
     implementation("no.nordicsemi.android:mesh:3.3.7")
     implementation("com.huawei.hms:wearengine:5.0.3.305")
