@@ -169,7 +169,7 @@ fn run(name: &str, a: &Args) -> String {
             .map(|p| format!("{};{};{};{};{}", p.channel, p.light_type, p.device_id, p.version, p.wand_cct_mode().render()))
             .render(),
         "nanlink.settings" => custom_settings(a.s(0)).encode().render(),
-        n if n.starts_with("nanlink.") => {
+        n if n.starts_with("nanlink.") && n != "nanlink.defaults" => {
             let p = NanlinkProtocol::from_uuid(UUIDS[a.i(0) as usize]).unwrap();
             let (roll, x) = (a.i(1), a.i(2));
             match n {
@@ -305,8 +305,83 @@ fn run(name: &str, a: &Args) -> String {
             )
         }
 
+        "catalog.of" => catalog::of(a.s(0)).iter().map(option).collect::<Vec<_>>().join("/"),
+        "catalog.single" => catalog::single(a.s(0)).as_ref().map(option).render(),
+        "catalog.lyd_mode2" => catalog::lyd_mode2().iter().map(option).collect::<Vec<_>>().join("/"),
+        "catalog.default_lyd_mode2" => option(&catalog::default_lyd_mode2()),
+
+        "godox.products" => godox::PRODUCTS.iter().map(godox_product).collect::<Vec<_>>().join("/"),
+        "godox.fallback" => godox_product(&godox::FALLBACK),
+        "godox.by_radio_id" => nullable(a.s(0)).and_then(godox::product_by_radio_id).as_ref().map(godox_product).render(),
+        "godox.by_model" => nullable(a.s(0)).and_then(godox::product_by_model).as_ref().map(godox_product).render(),
+        "godox.resolve" => godox_product(&godox::resolve_product(nullable(a.s(0)), nullable(a.s(1)))),
+
+        "gcsync.pacer" => {
+            let mut p = pacer::FramePacer::new(a.i(0) as i64);
+            a.s(1)
+                .split(' ')
+                .filter_map(|token| {
+                    if token == "R" {
+                        p.reset();
+                        return None;
+                    }
+                    let (cmd, at) = token.split_once('@').unwrap();
+                    let mut frame = [0u8; 16];
+                    frame[pacer::CMD_INDEX] = cmd.parse::<i64>().unwrap() as u8;
+                    Some(p.gap_before(&frame, at.parse().unwrap()).unwrap().to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(";")
+        }
+        "gcsync.pacer_short" => pacer::FramePacer::new(a.i(0) as i64).gap_before(&[0u8; 10], 0).map(|w| w as i32).render(),
+
+        "nanlink.defaults" => {
+            use nanlink::WandEffectSettings as W;
+            let settings = W::defaults(NanlinkEffect::from_name(a.s(0)).unwrap());
+            let extra = match &settings {
+                W::Party { saturation, .. } | W::Firework { saturation, .. } => Some(*saturation),
+                _ => None,
+            };
+            format!("{};{}", hex(&settings.encode()), extra.render())
+        }
+
         _ => panic!("unknown case {name}"),
     }
+}
+
+/// "~" stands for a null argument.
+fn nullable(s: &str) -> Option<&str> {
+    (s != "~").then_some(s)
+}
+
+fn option(o: &catalog::ProductOption) -> String {
+    let caps: Vec<&str> = o.capabilities.iter().map(|c| c.name()).collect();
+    format!(
+        "{};{};{};{};{};{}",
+        o.model,
+        o.detail,
+        caps.join("+"),
+        o.min_kelvin,
+        o.max_kelvin,
+        o.name_prefix.map(str::to_string).render(),
+    )
+}
+
+fn godox_product(p: &godox::Product) -> String {
+    [
+        p.radio_id.to_string(),
+        p.model.to_string(),
+        p.min_kelvin.to_string(),
+        p.max_kelvin.to_string(),
+        p.min_tint.to_string(),
+        p.max_tint.to_string(),
+        p.supports_cct.render(),
+        p.supports_color.render(),
+        p.fractional_brightness.render(),
+        p.supports_tint().render(),
+        p.supports_brightness_only().render(),
+    ]
+    .join(";")
 }
 
 #[test]

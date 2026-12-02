@@ -1,6 +1,7 @@
 package com.zerok.lighthub.driver.nanlink
 
 import com.zerok.lighthub.protocol.ffi.WandSettings
+import com.zerok.lighthub.protocol.ffi.wandDefaults
 import com.zerok.lighthub.protocol.ffi.wandSettingsEncode
 
 /**
@@ -17,32 +18,30 @@ internal sealed interface WandEffectSettings {
     fun encode(): ByteArray = wandSettingsEncode(toFfi())
 
     companion object {
-        fun defaults(effect: NanlinkEffect): WandEffectSettings = when (effect) {
-            NanlinkEffect.HUE_LOOP -> HueLoop(hues = listOf(0, 360), saturation = 100, seconds = 8, direction = 2, addOn = 1)
-            NanlinkEffect.FLASH -> Flash(kelvin = 5600, saturation = 100, intervalMs = 1000, ratio = 50, pause = 1)
-            NanlinkEffect.PULSE -> Pulse(kelvin = 5600, saturation = 100, rate = 40)
-            NanlinkEffect.STORM -> Storm(kelvin = 5600, interval = 2..6, flashes = 3..6, pause = 1)
-            NanlinkEffect.POLICE -> Police(color = 4, flashes = 2, speed = 50)
-            NanlinkEffect.TV -> Tv(
-                kelvin = 5600, saturation = 100, kelvinOffset = 600, hueOffset = 60,
-                speed = 50, brightness = 0..40,
+        /** Official defaults, from the Rust core (`WandEffectSettings::defaults`). */
+        fun defaults(effect: NanlinkEffect): WandEffectSettings = wandDefaults(effect.toFfi()).toModel()
+
+        private fun WandSettings.toModel(): WandEffectSettings = when (this) {
+            is WandSettings.HueLoop -> HueLoop(listOf(hueFrom, hueTo), saturation, seconds, direction, addOn)
+            is WandSettings.Flash -> Flash(colorMode, kelvin, greenMagenta, hue, saturation, intervalMs, ratio, pause)
+            is WandSettings.Pulse -> Pulse(colorMode, kelvin, greenMagenta, hue, saturation, rate)
+            is WandSettings.Storm -> Storm(trigger, kelvin, intervalFirst..intervalLast, flashesFirst..flashesLast, pause)
+            is WandSettings.Police -> Police(color, flashes, speed)
+            is WandSettings.Tv -> Tv(
+                colorMode, kelvin, greenMagenta, hue, saturation, kelvinOffset, hueOffset, speed,
+                brightnessFirst..brightnessLast,
             )
-            NanlinkEffect.PAPARAZZI -> Paparazzi(kelvin = 5600, speed = 50)
-            NanlinkEffect.FIRE -> Fire(
-                kelvin = 2700, saturation = 100, kelvinOffset = 600, hueOffset = 60,
-                speed = 50, brightness = 0..40, flicker = 1,
+            is WandSettings.Paparazzi -> Paparazzi(kelvin, greenMagenta, speed)
+            is WandSettings.Fire -> Fire(
+                colorMode, kelvin, greenMagenta, hue, saturation, kelvinOffset, hueOffset, speed,
+                brightnessFirst..brightnessLast, flicker,
             )
-            NanlinkEffect.PARTY -> Party(
-                source = 7, count = 9, speed = 50, saturation = 100,
-                hues = listOf(0, 30, 60, 90, 120, 150), saturations = List(7) { 100 },
+            is WandSettings.Party -> Party(source, count, speed, saturation, hues, saturations)
+            is WandSettings.BadBulb -> BadBulb(colorMode, kelvin, greenMagenta, hue, saturation, intensity, speed)
+            is WandSettings.Firework -> Firework(
+                source, count, speed, afterglow, kelvin, greenMagenta, kelvinOffset, saturation, hues, saturations,
             )
-            NanlinkEffect.BAD_BULB -> BadBulb(kelvin = 5600, saturation = 100, intensity = 50, speed = 50)
-            NanlinkEffect.FIREWORK -> Firework(
-                source = 7, count = 9, speed = 50, afterglow = 50, kelvin = 5600,
-                kelvinOffset = 600, saturation = 100,
-                hues = listOf(0, 30, 60, 90, 120, 150), saturations = List(7) { 100 },
-            )
-            NanlinkEffect.EXPLOSION -> Explosion(trigger = 1, kelvin = 5600, saturation = 100, speed = 50, afterglow = 50)
+            is WandSettings.Explosion -> Explosion(trigger, colorMode, kelvin, greenMagenta, hue, saturation, speed, afterglow)
         }
     }
 }

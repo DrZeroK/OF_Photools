@@ -1,12 +1,23 @@
 # lighthub-protocol
 
-灯控协议核心：13 个品牌的帧编解码（Rust，`no_std` + `alloc`）。只管「参数 ↔ 字节」，不碰蓝牙。
+灯控协议核心（Rust，`no_std` + `alloc`）：13 个品牌的帧编解码、型号表、广播帧节奏，以及手机 ↔ 小灯控台的通信协议。只管「参数 ↔ 字节」，不碰蓝牙。
 
 | 目录 | 内容 |
 | --- | --- |
-| `src/` | 协议核心，各品牌一个模块 |
+| `src/` | 协议核心：各品牌一个模块；`catalog.rs` 型号表；`pacer.rs` 广播节奏；`console.rs` 灯控台协议（规格见 `docs/console-protocol.md`） |
 | `ffi/` | UniFFI 绑定层（`lighthub-protocol-ffi`），给 Kotlin（以后也给 Swift）调用 |
-| `tests/golden.txt` | 1,982 条黄金向量，Kotlin 与 Rust 两边都按它校验 |
+| `capi/` | C 接口（`lighthub-protocol-capi`，静态库 + `include/lighthub_console.h`），目前只含灯控台协议，给 ESP32-S3 固件用 |
+| `tests/golden.txt` | 2,062 条黄金向量，Kotlin 与 Rust 两边都按它校验 |
+
+C 接口的冒烟测试（CI 也会跑）：
+
+```bash
+cargo build -p lighthub-protocol-capi
+```
+
+```bash
+cc -std=c99 -I capi/include capi/tests/smoke.c target/debug/liblighthub_protocol_capi.a -o target/console-smoke
+```
 
 ## 安卓怎么用到它
 

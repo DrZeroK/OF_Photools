@@ -1,6 +1,7 @@
 package com.zerok.lighthub
 
 import android.app.Application
+import com.zerok.lighthub.ble.ConsoleRelay
 import com.zerok.lighthub.data.DeviceRepository
 import com.zerok.lighthub.data.HomeRepository
 import com.zerok.lighthub.data.places.PlaceRepository
@@ -15,6 +16,7 @@ class LightHubApp : Application() {
 
     /** Lives as long as the process; for work that must outlive a screen. */
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    val consoleRelay by lazy { ConsoleRelay(this, repository, appScope) }
 
     override fun onCreate() {
         super.onCreate()

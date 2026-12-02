@@ -10,7 +10,7 @@ class NoMapEngine : MapEngine {
 
     override val available: Boolean = false
 
-    override fun attach(container: ViewGroup) = Unit
+    override fun attach(container: ViewGroup, prewarm: Boolean) = Unit
     override fun resume() = Unit
     override fun pause() = Unit
     override fun destroy() = Unit

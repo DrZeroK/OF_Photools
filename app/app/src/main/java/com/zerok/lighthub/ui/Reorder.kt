@@ -39,7 +39,9 @@ internal class Reorder<T>(
     private val scope: CoroutineScope,
     private val keyOf: (T) -> Any,
 ) {
-    internal var source: List<T> = emptyList()
+    // Snapshot-backed: the lazy grid's content DSL reads [items] once per execution, so a plain
+    // field would leave renamed/edited rows stale whenever the grid itself skips recomposition.
+    internal var source: List<T> by mutableStateOf(emptyList())
     internal var onCommit: (List<T>) -> Unit = {}
     private var local by mutableStateOf<List<T>?>(null)
     // Source the last commit was made against: keep showing [local] until the repository's new list arrives.

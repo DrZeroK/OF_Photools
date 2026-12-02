@@ -1,19 +1,16 @@
 package com.zerok.lighthub.map
 
-/**
- * 地图页的跨页面会话状态。
- *
- * 进「标注点位」表单会整页替换地点页，`PlacesScreen` 被销毁、MapView 跟着 destroy，
- * 回来时是全新的一张图：高德默认相机停在北京 zoom 10，定位要重新等几秒。
- * 表现就是保存完点位，地图莫名缩到城市级、蓝点消失。
- *
- * 这里只存三样东西：最后一次相机位置、最后一次定位结果、当前选中的点位 id。
- * 进程内有效，不做持久化——重启后回到「等定位」是正常行为。
- */
+import android.content.Context
+import android.content.SharedPreferences
+
+/** 视角和最近一次定位仅保存在本机，点位选中状态保留在进程内。 */
 object PlaceMapSession {
+
+    private var preferences: SharedPreferences? = null
 
     var camera: GeoPoint? = null
     var zoom: Float = DEFAULT_ZOOM
+    var bearing: Float = 0f
 
     var fix: GeoPoint? = null
     var accuracyMeters: Float = 0f
@@ -25,7 +22,29 @@ object PlaceMapSession {
 
     const val DEFAULT_ZOOM = 16.5f
 
-    /** 60 秒内的定位结果可以直接复用，不必重新等一次 fix。 */
+    fun restore(context: Context) {
+        if (preferences != null) return
+        val prefs = context.getSharedPreferences("place_map_session", Context.MODE_PRIVATE)
+        camera = prefs.readPoint("camera")
+        zoom = prefs.getFloat("zoom", DEFAULT_ZOOM)
+        bearing = prefs.getFloat("bearing", 0f)
+        fix = prefs.readPoint("fix")
+        fixAt = prefs.getLong("fix_at", 0L)
+        accuracyMeters = prefs.getFloat("accuracy", 0f)
+        address = prefs.getString("address", null)
+        preferences = prefs
+    }
+
+    fun saveCamera(point: GeoPoint, zoom: Float, bearing: Float) {
+        if (camera == point && this.zoom == zoom && this.bearing == bearing) return
+        camera = point
+        this.zoom = zoom
+        this.bearing = bearing
+        preferences?.edit()?.putPoint("camera", point)
+            ?.putFloat("zoom", zoom)?.putFloat("bearing", bearing)?.apply()
+    }
+
+    /** 标注机位只采用 60 秒内的定位，地图蓝点仍可显示上一次的位置。 */
     fun recentFix(now: Long = System.currentTimeMillis()): GeoPoint? =
         fix?.takeIf { now - fixAt in 0..60_000L }
 
@@ -34,5 +53,16 @@ object PlaceMapSession {
         accuracyMeters = accuracy
         address = addr
         fixAt = System.currentTimeMillis()
+        preferences?.edit()?.putPoint("fix", point)
+            ?.putLong("fix_at", fixAt)?.putFloat("accuracy", accuracy)?.putString("address", addr)?.apply()
     }
+
+    private fun SharedPreferences.readPoint(key: String): GeoPoint? {
+        val lat = getString("${key}_lat", null)?.toDoubleOrNull() ?: return null
+        val lng = getString("${key}_lng", null)?.toDoubleOrNull() ?: return null
+        return GeoPoint(lat, lng).takeIf { lat in -90.0..90.0 && lng in -180.0..180.0 }
+    }
+
+    private fun SharedPreferences.Editor.putPoint(key: String, point: GeoPoint): SharedPreferences.Editor =
+        putString("${key}_lat", point.lat.toString()).putString("${key}_lng", point.lng.toString())
 }

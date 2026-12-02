@@ -16,6 +16,7 @@
     <!-- 有灯连着时用前台服务保活，切到后台不被系统杀掉断连。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- 地点页：地图底图与定位。只申请「使用时」，不申请后台定位。 -->
@@ -43,6 +44,11 @@
             android:name=".LightSessionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name=".nikon.NikonGpsService"
+            android:exported="false"
+            android:foregroundServiceType="location|connectedDevice" />
 
         <activity
             android:name=".LightHubActivity"

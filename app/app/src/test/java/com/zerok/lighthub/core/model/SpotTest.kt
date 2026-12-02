@@ -12,6 +12,7 @@ class SpotTest {
     private val sample = Spot(
         name = "西岸灯塔机位",
         kind = SpotKind.SEASCAPE,
+        icon = "🌅",
         lat = 30.24531,
         lng = 120.12345,
         accuracyMeters = 8f,
@@ -48,6 +49,7 @@ class SpotTest {
         val spot = Spot.fromJson(minimal)
         assertEquals(SpotKind.OTHER, spot.kind)
         assertEquals(SpotSource.MINE, spot.source)
+        assertNull(spot.icon)
         assertNull(spot.facing)
         assertNull(spot.sceneId)
         assertNull(spot.visitedAt)
@@ -77,6 +79,31 @@ class SpotTest {
             .put("lng", 2.0)
             .put("sceneId", JSONObject.NULL)
         assertNull(Spot.fromJson(json).sceneId)
+    }
+
+    @Test
+    fun icon_survivesJsonRoundTrip() {
+        assertEquals("📷", Spot.fromJson(sample.copy(icon = "📷").toJson()).icon)
+        assertNull(Spot.fromJson(sample.copy(icon = null).toJson()).icon)
+    }
+
+    @Test
+    fun fromJson_treatsNullAndBlankIconAsAbsent() {
+        assertNull(Spot.fromJson(JSONObject().put("icon", JSONObject.NULL)).icon)
+        assertNull(Spot.fromJson(JSONObject().put("icon", "   ")).icon)
+    }
+
+    @Test
+    fun sourceCollectionId_survivesJsonRoundTrip() {
+        val collected = sample.copy(sourceCollectionId = "seed-bj-sunset")
+        assertEquals("seed-bj-sunset", Spot.fromJson(collected.toJson()).sourceCollectionId)
+        assertNull(Spot.fromJson(sample.toJson()).sourceCollectionId)
+    }
+
+    @Test
+    fun fromJson_treatsNullAndBlankSourceCollectionIdAsAbsent() {
+        assertNull(Spot.fromJson(JSONObject().put("sourceCollectionId", JSONObject.NULL)).sourceCollectionId)
+        assertNull(Spot.fromJson(JSONObject().put("sourceCollectionId", "   ")).sourceCollectionId)
     }
 
     @Test

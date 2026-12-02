@@ -65,7 +65,10 @@ object GeoUtils {
         return labels[index]
     }
 
-    /** 相机朝向与太阳方位的夹角 → 顺光 / 侧光 / 逆光。 */
+    /**
+     * 相机朝向与光线行进方向的夹角 → 顺光 / 侧光 / 逆光。
+     * [lightAzimuth] 是光线射去的方向（太阳方位 + 180°），不是太阳本身的方位。
+     */
     fun lightDirectionLabel(facing: Int?, lightAzimuth: Float?): String? {
         if (facing == null || lightAzimuth == null) return null
         var diff = abs(((facing - lightAzimuth) % 360 + 360) % 360)

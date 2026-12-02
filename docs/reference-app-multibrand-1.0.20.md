@@ -74,7 +74,9 @@ APK：`Multi-brand.light.link-v1.0.20-测试版02.apk.1`（3.3 MB，compileSdk 3
 
 | 品牌 | 状态 | 说明 |
 | --- | --- | --- |
-| 南光 / 轻装时代 / 影器 | 可用，已真机验证 | — |
+| 影器 GCSync | 可用，已真机验证 | GC30、GC150、GCA30C：2026-12-01 实测通过 |
+| 南光 Nanlink | 可用，已真机验证 | wand 豌豆：2026-12-01 实测通过 |
+| 轻装时代 LTF | 可用，已真机验证 | Mi150（双色温）：2026-12-01 MODE1（BLE 直连）与 MODE2（BLE 广播）均实测通过 |
 | 过曝 BSC | 已实现，未验证 | `SjtyDriver` |
 | 神牛 / amaran | 已接入 Mesh 传输层，待实灯 | `NordicVendorTransport` + 自建配网页 |
 | 优篮子 Ulanzi | 已接入 | `UlanziFrame` + `UlanziDriver`，GATT FFF0/FFF2/FFF1 |

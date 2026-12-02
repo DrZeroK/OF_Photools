@@ -990,3 +990,192 @@ mod tests {
         assert_eq!(nanlink::NanlinkEffect::from(WandEffect::HueLoop), nanlink::NanlinkEffect::HueLoop);
     }
 }
+
+// ------------------------------------------------------------------ catalog
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ProductOptionRecord {
+    pub model: String,
+    pub detail: String,
+    /// Kotlin `Capability` names, in enum order.
+    pub capabilities: Vec<String>,
+    pub min_kelvin: i32,
+    pub max_kelvin: i32,
+    pub name_prefix: Option<String>,
+}
+
+fn product_option(o: &lighthub_protocol::catalog::ProductOption) -> ProductOptionRecord {
+    ProductOptionRecord {
+        model: o.model.to_string(),
+        detail: o.detail.to_string(),
+        capabilities: o.capabilities.iter().map(|c| c.name().to_string()).collect(),
+        min_kelvin: o.min_kelvin,
+        max_kelvin: o.max_kelvin,
+        name_prefix: o.name_prefix.map(str::to_string),
+    }
+}
+
+/// Products of a brand, by Kotlin `Brand` name.
+#[uniffi::export]
+pub fn catalog_of(brand: String) -> Vec<ProductOptionRecord> {
+    lighthub_protocol::catalog::of(&brand).iter().map(product_option).collect()
+}
+
+#[uniffi::export]
+pub fn catalog_single(brand: String) -> Option<ProductOptionRecord> {
+    lighthub_protocol::catalog::single(&brand).as_ref().map(product_option)
+}
+
+#[uniffi::export]
+pub fn catalog_lyd_mode2() -> Vec<ProductOptionRecord> {
+    lighthub_protocol::catalog::lyd_mode2().iter().map(product_option).collect()
+}
+
+#[uniffi::export]
+pub fn catalog_default_lyd_mode2() -> ProductOptionRecord {
+    product_option(&lighthub_protocol::catalog::default_lyd_mode2())
+}
+
+// ------------------------------------------------------------------ godox products
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct GodoxProductRecord {
+    pub radio_id: String,
+    pub model: String,
+    pub min_kelvin: i32,
+    pub max_kelvin: i32,
+    pub min_tint: i32,
+    pub max_tint: i32,
+    pub supports_cct: bool,
+    pub supports_color: bool,
+    pub fractional_brightness: bool,
+}
+
+fn godox_product(p: godox::Product) -> GodoxProductRecord {
+    GodoxProductRecord {
+        radio_id: p.radio_id.to_string(),
+        model: p.model.to_string(),
+        min_kelvin: p.min_kelvin,
+        max_kelvin: p.max_kelvin,
+        min_tint: p.min_tint,
+        max_tint: p.max_tint,
+        supports_cct: p.supports_cct,
+        supports_color: p.supports_color,
+        fractional_brightness: p.fractional_brightness,
+    }
+}
+
+#[uniffi::export]
+pub fn godox_products() -> Vec<GodoxProductRecord> {
+    godox::PRODUCTS.into_iter().map(godox_product).collect()
+}
+
+#[uniffi::export]
+pub fn godox_fallback() -> GodoxProductRecord {
+    godox_product(godox::FALLBACK)
+}
+
+#[uniffi::export]
+pub fn godox_product_by_radio_id(radio_id: Option<String>) -> Option<GodoxProductRecord> {
+    radio_id.as_deref().and_then(godox::product_by_radio_id).map(godox_product)
+}
+
+#[uniffi::export]
+pub fn godox_product_by_model(model: Option<String>) -> Option<GodoxProductRecord> {
+    model.as_deref().and_then(godox::product_by_model).map(godox_product)
+}
+
+#[uniffi::export]
+pub fn godox_resolve_product(radio_id: Option<String>, model: Option<String>) -> GodoxProductRecord {
+    godox_product(godox::resolve_product(radio_id.as_deref(), model.as_deref()))
+}
+
+// ------------------------------------------------------------------ broadcast pacing
+
+/// Stateful air-time pacer for one-way broadcast commands; one per broadcasting driver.
+#[derive(uniffi::Object)]
+pub struct BroadcastPacer(std::sync::Mutex<lighthub_protocol::pacer::FramePacer>);
+
+#[uniffi::export]
+impl BroadcastPacer {
+    #[uniffi::constructor]
+    pub fn new(air_millis: i64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(std::sync::Mutex::new(lighthub_protocol::pacer::FramePacer::new(air_millis))))
+    }
+
+    /// How long to wait before putting `frame` on air.
+    pub fn gap_before(&self, frame: Vec<u8>, now_millis: i64) -> R<i64> {
+        ok(self.0.lock().unwrap_or_else(|e| e.into_inner()).gap_before(&frame, now_millis))
+    }
+
+    pub fn reset(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).reset()
+    }
+}
+
+// ------------------------------------------------------------------ wand defaults
+
+impl From<nanlink::WandEffectSettings> for WandSettings {
+    fn from(s: nanlink::WandEffectSettings) -> Self {
+        use nanlink::WandEffectSettings as W;
+        match s {
+            W::HueLoop { hues, saturation, seconds, direction, add_on } => {
+                Self::HueLoop { hue_from: hues[0], hue_to: hues[1], saturation, seconds, direction, add_on }
+            }
+            W::Flash { color_mode, kelvin, green_magenta, hue, saturation, interval_ms, ratio, pause } => {
+                Self::Flash { color_mode, kelvin, green_magenta, hue, saturation, interval_ms, ratio, pause }
+            }
+            W::Pulse { color_mode, kelvin, green_magenta, hue, saturation, rate } => {
+                Self::Pulse { color_mode, kelvin, green_magenta, hue, saturation, rate }
+            }
+            W::Storm { trigger, kelvin, interval, flashes, pause } => Self::Storm {
+                trigger, kelvin, interval_first: interval.0, interval_last: interval.1,
+                flashes_first: flashes.0, flashes_last: flashes.1, pause,
+            },
+            W::Police { color, flashes, speed } => Self::Police { color, flashes, speed },
+            W::Tv { color_mode, kelvin, green_magenta, hue, saturation, kelvin_offset, hue_offset, speed, brightness } => Self::Tv {
+                color_mode, kelvin, green_magenta, hue, saturation, kelvin_offset, hue_offset, speed,
+                brightness_first: brightness.0, brightness_last: brightness.1,
+            },
+            W::Paparazzi { kelvin, green_magenta, speed } => Self::Paparazzi { kelvin, green_magenta, speed },
+            W::Fire { color_mode, kelvin, green_magenta, hue, saturation, kelvin_offset, hue_offset, speed, brightness, flicker } => {
+                Self::Fire {
+                    color_mode, kelvin, green_magenta, hue, saturation, kelvin_offset, hue_offset, speed,
+                    brightness_first: brightness.0, brightness_last: brightness.1, flicker,
+                }
+            }
+            W::Party { source, count, speed, saturation, hues, saturations } => {
+                Self::Party { source, count, speed, saturation, hues, saturations }
+            }
+            W::BadBulb { color_mode, kelvin, green_magenta, hue, saturation, intensity, speed } => {
+                Self::BadBulb { color_mode, kelvin, green_magenta, hue, saturation, intensity, speed }
+            }
+            W::Firework { source, count, speed, afterglow, kelvin, green_magenta, kelvin_offset, saturation, hues, saturations } => {
+                Self::Firework { source, count, speed, afterglow, kelvin, green_magenta, kelvin_offset, saturation, hues, saturations }
+            }
+            W::Explosion { trigger, color_mode, kelvin, green_magenta, hue, saturation, speed, afterglow } => {
+                Self::Explosion { trigger, color_mode, kelvin, green_magenta, hue, saturation, speed, afterglow }
+            }
+        }
+    }
+}
+
+/// The official default parameters of a wand effect (they encode to the factory frame).
+#[uniffi::export]
+pub fn wand_defaults(effect: WandEffect) -> WandSettings {
+    nanlink::WandEffectSettings::defaults(effect.into()).into()
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn wand_defaults_round_trip() {
+        for e in nanlink::NanlinkEffect::ALL {
+            let core = nanlink::WandEffectSettings::defaults(e);
+            let ffi: WandSettings = core.clone().into();
+            assert_eq!(nanlink::WandEffectSettings::from(ffi), core, "{}", e.name());
+        }
+    }
+}

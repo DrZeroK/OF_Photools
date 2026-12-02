@@ -36,10 +36,26 @@ android {
         manifestPlaceholders["AMAP_KEY"] = amapKey
     }
 
+    // 高德地图 so 只提供 arm64-v8a / armeabi-v7a（x86 目录只有 androidx 的 so，模拟器跑不了高德）。
+    // 拆包后每个 ABI APK 只带一份地图 so；universal 保留给不分发的场景，debug 包也从 ~80MB 降下来。
+    // 注：splits 对 debug/release 都生效，:app:assembleDebug 会产出多个 APK，见 README。
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            // 高德 SDK 有大量 assets/反射资源，先只开代码压缩；资源裁剪留到单独一轮验证。
+            isShrinkResources = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro", "proguard-uniffi.pro")
+            // 本地真机验证用 debug keystore 手动 apksigner 签名，构建脚本里不写死任何签名材料。
+            // 正式发布前必须换成 release signingConfig（高德 key 也要按正式签名 SHA1 重新登记）。
         }
     }
 

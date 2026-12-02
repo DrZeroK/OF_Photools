@@ -5,10 +5,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/**
- * 会话缓存的关键规则是「多久之内的定位还能复用」。
- * 太久不复用会让从表单返回时白等一次 fix，太久仍复用则会拿着过期的位置画蓝点。
- */
 class PlaceMapSessionTest {
 
     @After
@@ -17,6 +13,7 @@ class PlaceMapSessionTest {
         PlaceMapSession.fixAt = 0L
         PlaceMapSession.camera = null
         PlaceMapSession.zoom = PlaceMapSession.DEFAULT_ZOOM
+        PlaceMapSession.bearing = 0f
         PlaceMapSession.selectedId = null
     }
 
@@ -35,13 +32,23 @@ class PlaceMapSessionTest {
     }
 
     @Test
-    fun recentFix_expiresAfterOneMinute() {
+    fun recentFix_expiresForPinningButLastLocationRemains() {
         val point = GeoPoint(39.9854, 116.3584)
         PlaceMapSession.saveFix(point, accuracy = 30f, addr = null)
         val staleAt = PlaceMapSession.fixAt + 60_001L
         assertNull(PlaceMapSession.recentFix(now = staleAt))
+        assertEquals(point, PlaceMapSession.fix)
         // 边界：正好 60 秒还算新鲜
         assertEquals(point, PlaceMapSession.recentFix(now = PlaceMapSession.fixAt + 60_000L))
+    }
+
+    @Test
+    fun saveCamera_keepsCenterZoomAndBearingTogether() {
+        val point = GeoPoint(39.9854, 116.3584)
+        PlaceMapSession.saveCamera(point, zoom = 17f, bearing = 35f)
+        assertEquals(point, PlaceMapSession.camera)
+        assertEquals(17f, PlaceMapSession.zoom, 0.01f)
+        assertEquals(35f, PlaceMapSession.bearing, 0.01f)
     }
 
     @Test

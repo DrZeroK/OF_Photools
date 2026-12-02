@@ -1,10 +1,16 @@
 package com.zerok.lighthub.driver
 
+import com.zerok.lighthub.core.model.Brand
 import com.zerok.lighthub.core.model.EffectType
 import com.zerok.lighthub.core.model.LydAddress
+import com.zerok.lighthub.core.model.ProductCatalog
+import com.zerok.lighthub.core.model.ProductOption
 import com.zerok.lighthub.driver.elfin.WftxFrame
+import com.zerok.lighthub.driver.gcsync.FramePacer
 import com.zerok.lighthub.driver.gcsync.GcsyncFrame
 import com.zerok.lighthub.driver.godox.GodoxFrame
+import com.zerok.lighthub.driver.godox.GodoxProduct
+import com.zerok.lighthub.driver.godox.GodoxProducts
 import com.zerok.lighthub.driver.jinbei.JinbeiFrame
 import com.zerok.lighthub.driver.ltf.LtfFrame
 import com.zerok.lighthub.driver.ltf.LydFrame
@@ -25,6 +31,7 @@ import com.zerok.lighthub.driver.nanlink.Police
 import com.zerok.lighthub.driver.nanlink.Pulse
 import com.zerok.lighthub.driver.nanlink.Storm
 import com.zerok.lighthub.driver.nanlink.Tv
+import com.zerok.lighthub.driver.nanlink.WandEffectSettings
 import com.zerok.lighthub.driver.sidus.SidusPayload
 import com.zerok.lighthub.driver.sjty.SjtyFrame
 import com.zerok.lighthub.driver.ulanzi.UlanziFrame
@@ -94,6 +101,85 @@ class ProtocolGoldenTest {
         lyd()
         wftx()
         zhiyun()
+        catalog()
+        godoxProducts()
+        pacer()
+        wandDefaults()
+    }
+
+    private fun option(o: ProductOption) = listOf(
+        o.model, o.detail, o.capabilities.sortedBy { it.ordinal }.joinToString("+") { it.name },
+        o.minKelvin, o.maxKelvin, o.namePrefix,
+    ).joinToString(";") { render(it) }
+
+    private fun catalog() {
+        for (b in Brand.entries) {
+            case("catalog.of", b.name) { ProductCatalog.of(b).joinToString("/") { option(it) } }
+            case("catalog.single", b.name) { ProductCatalog.single(b)?.let { option(it) } }
+        }
+        case("catalog.lyd_mode2") { ProductCatalog.lydMode2().joinToString("/") { option(it) } }
+        case("catalog.default_lyd_mode2") { option(ProductCatalog.defaultLydMode2()) }
+    }
+
+    private fun godox(p: GodoxProduct) = listOf(
+        p.radioId, p.model, p.minKelvin, p.maxKelvin, p.minTint, p.maxTint,
+        p.supportsCct, p.supportsColor, p.fractionalBrightness, p.supportsTint, p.supportsBrightnessOnly,
+    ).joinToString(";") { render(it) }
+
+    private fun godoxProducts() {
+        case("godox.products") { GodoxProducts.all.joinToString("/") { godox(it) } }
+        case("godox.fallback") { godox(GodoxProducts.fallback) }
+        // "~" stands for a null argument.
+        fun arg(s: String) = s.takeUnless { it == "~" }
+        for (id in listOf("0001", " 00da ", "00DA", "FFFF", "", "~")) {
+            case("godox.by_radio_id", id) { GodoxProducts.byRadioId(arg(id))?.let { godox(it) } }
+        }
+        // SL300R and DL200Bi appear twice in the table: the later entry wins.
+        for (m in listOf("TL60", "tl60 ", " LC500R Mini II", "unknown", "神牛Godox", "~", "SL300R", "dl200bi")) {
+            case("godox.by_model", m) { GodoxProducts.byModel(arg(m))?.let { godox(it) } }
+        }
+        for (id in listOf("0002", "FFFF", "~")) for (m in listOf("TL60", "unknown", "~")) {
+            case("godox.resolve", id, m) { godox(GodoxProducts.resolve(arg(id), arg(m))) }
+        }
+    }
+
+    /** Script tokens: `cmd@time` feeds a frame whose cmd byte is `cmd`; `R` resets. Output: the waits. */
+    private fun pacer() {
+        val scripts = listOf(
+            "65@0",
+            "67@0 67@5",
+            "65@0 67@5",
+            "65@0 67@5 70@605",
+            "65@0 70@1200",
+            "65@0 R 67@5",
+            "65@0 67@5 67@10 70@20 65@2000",
+        )
+        for (air in listOf(600L, 0L)) for (script in scripts) case("gcsync.pacer", air, script) {
+            val pacer = FramePacer(air)
+            script.split(' ').mapNotNull { token ->
+                if (token == "R") {
+                    pacer.reset()
+                    null
+                } else {
+                    val (cmd, at) = token.split('@').map { it.toLong() }
+                    pacer.gapBefore(ByteArray(16).also { it[FramePacer.CMD_INDEX] = cmd.toByte() }, at)
+                }
+            }.joinToString(";")
+        }
+        case("gcsync.pacer_short", 600) { FramePacer(600).gapBefore(ByteArray(10), 0) }
+    }
+
+    private fun wandDefaults() {
+        for (e in NanlinkEffect.entries) case("nanlink.defaults", e.name) {
+            val settings = WandEffectSettings.defaults(e)
+            // Party / Firework keep a saturation the frame does not carry; pin it too.
+            val extra = when (settings) {
+                is Party -> settings.saturation
+                is Firework -> settings.saturation
+                else -> null
+            }
+            render(settings.encode()) + ";" + render(extra)
+        }
     }
 
     private fun gcsync() {
