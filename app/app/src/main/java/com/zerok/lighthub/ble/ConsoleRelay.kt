@@ -12,6 +12,7 @@ import com.zerok.lighthub.core.model.Capability
 import com.zerok.lighthub.core.model.ConnectionState
 import com.zerok.lighthub.core.model.LightDevice
 import com.zerok.lighthub.core.model.PowerState
+import com.zerok.lighthub.core.model.currentLydModel
 import com.zerok.lighthub.data.DeviceRepository
 import com.zerok.lighthub.driver.nanlink.NanlinkProtocol
 import com.zerok.lighthub.mesh.nordic.NordicMeshStack
@@ -330,7 +331,8 @@ class ConsoleRelay(context: Context, private val repository: DeviceRepository, p
         out.write(consoleText(device.address))
         out.write(device.lydAddress?.channel ?: 0)
         out.write(device.lydAddress?.group?.minus('A') ?: 0)
-        out.write(consoleText(device.model?.takeIf { it.isNotBlank() } ?: device.name))
+        out.write(consoleText(device.name))
+        out.write(consoleText(modelLabel(device)))
         meshBlock(device)?.let { out.write(it) }
         return out.toByteArray()
     }
@@ -510,6 +512,13 @@ private fun ByteArrayOutputStream.le32(value: Int) {
     write(value and 0xff); write(value shr 8 and 0xff); write(value shr 16 and 0xff); write(value shr 24 and 0xff)
 }
 
+/** Same text as the app card's subtitle, so the console card matches the phone exactly. */
+private fun modelLabel(device: LightDevice): String = when {
+    device.model != null -> device.model
+    device.lydAddress != null -> device.currentLydModel().model
+    else -> device.brand.displayName
+}
+
 private fun deviceList(drivers: List<LightDriver>) = ByteArrayOutputStream().apply {
     write(drivers.size)
     drivers.forEachIndexed { index, driver ->
@@ -519,13 +528,13 @@ private fun deviceList(drivers: List<LightDriver>) = ByteArrayOutputStream().app
             Brand.LTF -> "L "
             else -> ""
         }
-        val model = device.model?.takeIf { it.isNotBlank() } ?: device.name
-        val name = prefix + model.ifBlank { "${device.brand.name} ${index + 1}" }
+        val name = prefix + device.name.ifBlank { "${device.brand.name} ${index + 1}" }
         le16(index + 1)
         write(Capability.entries.filter(device::supports).sumOf { 1 shl it.ordinal })
         le16(device.minKelvin)
         le16(device.maxKelvin)
         write(consoleText(name))
+        write(consoleText(modelLabel(device)))
     }
 }.toByteArray()
 
