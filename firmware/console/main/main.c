@@ -20,6 +20,7 @@
 #include "nvs_flash.h"
 #include "qmi8658.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +48,8 @@ enum {
 };
 
 enum { SOUND_CIALLO, SOUND_CUSTOM, SOUND_OFF };
+static atomic_uint boot_inputs;
+static atomic_bool boot_dispatch_ready;
 
 // One dark tint per card position so the list reads at a glance; text stays INK.
 static const uint32_t card_tints[] = {
@@ -845,6 +848,7 @@ static void set_group_power(bool turn_on)
     if (turn_on) {
         asleep = false;
     }
+    radio_retry_mesh();
     for (size_t i = 0; i < lamp_count; i++) {
         if (in_scope(lamps[i].light.link, scope)) {
             set_power(&lamps[i], turn_on);
@@ -891,7 +895,7 @@ static void boot_key_task(void *arg)
         return;
     }
     ESP_LOGI("console", "BOOT key ready, level=%d", gpio_get_level(GPIO_NUM_0));
-    bool sampled = gpio_get_level(GPIO_NUM_0) == 0, stable = sampled;
+    bool sampled = false, stable = false;
     int64_t sampled_us = 0;
     while (true) {
         const bool pressed = gpio_get_level(GPIO_NUM_0) == 0;
@@ -903,7 +907,11 @@ static void boot_key_task(void *arg)
         if (pressed != stable && now - sampled_us >= 30000) {
             stable = pressed;
             if (pressed) {
-                xTaskNotifyGive(dispatch_task);
+                atomic_fetch_add(&boot_inputs, 1);
+                ESP_LOGI("console", "BOOT input");
+                if (boot_dispatch_ready) {
+                    xTaskNotifyGive(dispatch_task);
+                }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(10));
@@ -3029,13 +3037,87 @@ static void rounder_cb(lv_area_t *area)
     area->y2 = ((area->y2 >> 1) << 1) | 1;
 }
 
+static esp_timer_handle_t frame_wake;
+static TaskHandle_t frame_task;
+static int64_t next_frame_us;
+enum { FRAME_PERIOD_US = 16667 };
+
+static uint32_t display_tick_ms(void)
+{
+    return esp_timer_get_time() / 1000;
+}
+
+static void wake_display(void *arg)
+{
+    (void)arg;
+    xTaskNotifyGive(frame_task);
+}
+
+static void schedule_frame(void)
+{
+    if (!esp_timer_is_active(frame_wake)) {
+        const int64_t wait_us = next_frame_us - esp_timer_get_time();
+        esp_timer_start_once(frame_wake, wait_us > 100 ? wait_us : 100);
+    }
+}
+
+static void request_display_frame(lv_event_t *event)
+{
+    (void)event;
+    schedule_frame();
+}
+
+static void draw_frames(void *arg)
+{
+    (void)arg;
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        ui_lock();
+        const int64_t start = esp_timer_get_time();
+        if (start < next_frame_us) {
+            schedule_frame();
+        } else {
+            // Absorb small delays on the next frame instead of shifting every deadline.
+            if (start - next_frame_us >= FRAME_PERIOD_US) {
+                next_frame_us = start;
+            }
+            next_frame_us += FRAME_PERIOD_US;
+            // All LVGL work still shares the port mutex; its task owns input and ordinary timers.
+            lv_anim_refr_now();
+            lv_display_refr_timer(NULL);
+            if (lv_anim_count_running()) {
+                schedule_frame();
+            }
+        }
+        bsp_display_unlock();
+        taskYIELD();
+    }
+}
+
+static void enable_frame_pacing(lv_display_t *display)
+{
+    const esp_timer_create_args_t timer = {.callback = wake_display, .name = "ui_frames"};
+    if (esp_timer_create(&timer, &frame_wake) != ESP_OK) {
+        return;
+    }
+    if (xTaskCreatePinnedToCore(draw_frames, "ui_frames", 7168, NULL, 4, &frame_task, 1) != pdPASS) {
+        esp_timer_delete(frame_wake);
+        return;
+    }
+    lv_display_delete_refr_timer(display);
+    lv_display_add_event_cb(display, request_display_frame, LV_EVENT_REFR_REQUEST, NULL);
+    schedule_frame();
+    ESP_LOGI("console", "display cadence 60 Hz, render core 1");
+}
+
 /**
  * Display bring-up follows Waveshare's 05_LVGL_WITH_RAM: two DMA draw buffers.
  * The BSP default is one small non-DMA buffer, which renders and tears far worse.
  */
 static lv_display_t *start_display(void)
 {
-    const lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    port_cfg.task_affinity = 1; // NimBLE and the console dispatcher run on core 0.
     if (lvgl_port_init(&port_cfg) != ESP_OK) {
         return NULL;
     }
@@ -3055,8 +3137,9 @@ static lv_display_t *start_display(void)
         .monochrome = false,
         .rotation = {.swap_xy = false, .mirror_x = false, .mirror_y = false},
         .rounder_cb = rounder_cb,
-        .color_format = LV_COLOR_FORMAT_RGB565,
-        .flags = {.buff_dma = true, .swap_bytes = true},
+        // Render directly in the panel byte order, avoiding a pass over each DMA strip.
+        .color_format = LV_COLOR_FORMAT_RGB565_SWAPPED,
+        .flags = {.buff_dma = true},
     };
     lv_display_t *display = lvgl_port_add_disp(&disp_cfg);
     if (!display) {
@@ -3116,8 +3199,13 @@ void app_main(void)
         ESP_LOGE("console", "AMOLED initialization failed");
         return;
     }
+    if (xTaskCreate(boot_key_task, "boot_key", 3072, xTaskGetCurrentTaskHandle(), 3, NULL) != pdPASS) {
+        ESP_LOGW("console", "BOOT key task failed");
+    }
     bsp_display_brightness_set(display_brightness);
     ui_lock();
+    lv_tick_set_cb(display_tick_ms);
+    enable_frame_pacing(display);
     lv_display_set_theme(display, lv_theme_default_init(display, lv_color_hex(ACCENT_FILL),
                          lv_color_hex(ACCENT_FILL), true, &ui_body_font));
     lv_obj_t *screen = lv_screen_active();
@@ -3170,12 +3258,13 @@ void app_main(void)
     boot_progress(bar, stage, 100, bluetooth_started ? "启动完成" : "蓝牙启动失败");
 
     ui_lock();
+    if (requested_route != route && (requested_route != RELAY || radio_ready())) {
+        switch_route();
+    } else {
+        show_home();
+    }
     if (!bluetooth_started) {
         note("蓝牙启动失败。");
-    }
-    show_home();
-    if (xTaskCreate(boot_key_task, "boot_key", 3072, xTaskGetCurrentTaskHandle(), 3, NULL) != pdPASS) {
-        ESP_LOGW("console", "BOOT key task failed");
     }
     lv_indev_t *input = disp_indev;
     if (input) {
@@ -3185,17 +3274,18 @@ void app_main(void)
         }
     }
     bsp_display_unlock();
+    boot_dispatch_ready = true;
     ESP_LOGI("console", "ready route=%d lamps=%u synced=%u saver=%us display=%u%%",
-             requested_route, (unsigned)lamp_count, (unsigned)kept_count[1], settings.saver_seconds,
+             route, (unsigned)lamp_count, (unsigned)kept_count[1], settings.saver_seconds,
              (unsigned)display_brightness);
 
-    uint32_t boot_presses = 0;
     while (true) {
         ui_lock();
-        boot_presses += ulTaskNotifyTake(pdTRUE, 0);
-        while (boot_presses) {
-            --boot_presses;
-            if (!shutting_down) {
+        if (radio_ready()) {
+            if (requested_route != route && !shutting_down && atomic_load(&boot_inputs)) {
+                switch_route();
+            }
+            for (unsigned presses = atomic_exchange(&boot_inputs, 0); presses && !shutting_down; --presses) {
                 boot_toggle();
             }
         }
@@ -3221,7 +3311,7 @@ void app_main(void)
             taskYIELD();
             continue;
         }
-        if (!shutting_down && requested_route != route) {
+        if (!shutting_down && requested_route != route && (requested_route != RELAY || radio_ready())) {
             switch_route();
         }
         if (shutting_down) {
@@ -3278,6 +3368,6 @@ void app_main(void)
         } else if (connect) {
             connect_selected_light();
         }
-        boot_presses = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(25));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(25));
     }
 }

@@ -75,6 +75,55 @@ uint8_t mesh_k4(const uint8_t app_key[16])
     return out[15] & 0x3f;
 }
 
+MeshProxyIdentity mesh_proxy_identity(const uint8_t net_key[16])
+{
+    MeshProxyIdentity identity;
+    uint8_t t[16], out[16];
+    keyed("smk3", net_key, t);
+    mesh_cmac(t, (const uint8_t *)"id64\x01", 5, out);
+    memcpy(identity.network_id, out + 8, sizeof(identity.network_id));
+    keyed("nkik", net_key, t);
+    mesh_cmac(t, (const uint8_t *)"id128\x01", 6, identity.identity_key);
+    return identity;
+}
+
+bool mesh_proxy_matches(const MeshProxyIdentity *identity, const uint8_t *data, size_t size,
+                        const uint16_t *elements, size_t count)
+{
+    if (size < 3 || data[0] != 0x28 || data[1] != 0x18) {
+        return false;
+    }
+    const uint8_t type = data[2];
+    if (size == 11 && type == 0) {
+        return memcmp(data + 3, identity->network_id, 8) == 0;
+    }
+    if (size != 19 || type < 1 || type > 3) {
+        return false;
+    }
+    uint8_t block[16] = {0}, hash[16];
+    if (type == 2) {
+        memcpy(block, identity->network_id, 8);
+        memcpy(block + 8, data + 11, 8);
+        mesh_aes(identity->identity_key, block, hash);
+        return memcmp(data + 3, hash + 8, 8) == 0;
+    }
+    block[5] = type == 3 ? 3 : 0;
+    memcpy(block + 6, data + 11, 8);
+    for (size_t i = 0; i < count; ++i) {
+        const uint16_t address = elements[i];
+        if (address == 0 || address > 0x7fff) {
+            continue;
+        }
+        block[14] = (uint8_t)(address >> 8);
+        block[15] = (uint8_t)address;
+        mesh_aes(identity->identity_key, block, hash);
+        if (memcmp(data + 3, hash + 8, 8) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void mesh_ccm(const uint8_t key[16], const uint8_t nonce[13], uint8_t *data, size_t size, uint8_t *mic,
               size_t mic_size)
 {

@@ -14,6 +14,11 @@ typedef struct {
 } MeshNetwork;
 
 typedef struct {
+    uint8_t network_id[8];
+    uint8_t identity_key[16];
+} MeshProxyIdentity;
+
+typedef struct {
     uint8_t bytes[MESH_SEGMENTS][MESH_PDU];
     uint8_t size[MESH_SEGMENTS];
     size_t count;
@@ -23,6 +28,9 @@ void mesh_aes(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
 void mesh_cmac(const uint8_t key[16], const uint8_t *message, size_t size, uint8_t out[16]);
 uint8_t mesh_k2(const uint8_t net_key[16], uint8_t encryption[16], uint8_t privacy[16]);
 uint8_t mesh_k4(const uint8_t app_key[16]);
+MeshProxyIdentity mesh_proxy_identity(const uint8_t net_key[16]);
+bool mesh_proxy_matches(const MeshProxyIdentity *identity, const uint8_t *data, size_t size,
+                        const uint16_t *elements, size_t count);
 // AES-CCM with a 13-byte nonce and no additional data; encrypts in place.
 void mesh_ccm(const uint8_t key[16], const uint8_t nonce[13], uint8_t *data, size_t size, uint8_t *mic,
               size_t mic_size);

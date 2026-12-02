@@ -71,6 +71,21 @@ static void mesh_checks(void)
     uint8_t key[16], encryption[16], privacy[16], nonce[13], data[32], mic[8];
     MeshNetwork network = {.iv_index = 0x12345678, .source = 0x1201};
     hex("7dd7364cd842ad18c17c2b820c84c3d6", network.net_key);
+    const MeshProxyIdentity identity = mesh_proxy_identity(network.net_key);
+    const uint16_t elements[] = {0, 0x1201};
+    uint8_t advert[19];
+    const char *samples[] = {"2818003ecaff672f673370", "28180100861765aefcc57b34ae608fbbc1f2c6",
+                             "281802d30f7229ef04543534ae608fbbc1f2c6", "2818032c64a8cbca65bfe134ae608fbbc1f2c6"};
+    for (size_t i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        const size_t advert_size = hex(samples[i], advert);
+        assert(mesh_proxy_matches(&identity, advert, advert_size, elements, 2));
+        assert(!mesh_proxy_matches(&identity, advert, advert_size - 1, elements, 2));
+        if (i == 1 || i == 3) {
+            assert(!mesh_proxy_matches(&identity, advert, advert_size, elements, 1));
+        }
+        advert[3] ^= 1;
+        assert(!mesh_proxy_matches(&identity, advert, advert_size, elements, 2));
+    }
     assert(mesh_k2(network.net_key, encryption, privacy) == 0x68);
     same(encryption, 16, "0953fa93e7caac9638f58820220a398e");
     same(privacy, 16, "8b84eedec100067d670971dd2aa700cf");

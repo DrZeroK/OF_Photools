@@ -1,4 +1,5 @@
 #include "radio.h"
+#include "esp_timer.h"
 #include "relay.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -20,6 +21,7 @@
 void ble_store_config_init(void);
 
 enum { MAX_SESSIONS = 4 };
+enum { SCAN_CAMERA = 1, SCAN_ADDRESS, SCAN_PROXY, PROXY_SCAN_MS = 1300, PROXY_RETRY_MS = 5000 };
 
 typedef struct {
     ble_addr_t peer;
@@ -29,6 +31,7 @@ typedef struct {
     bool no_response;
     bool proxy;
     TickType_t used;
+    int64_t next_write_us;
     LinkState state;
 } Session;
 
@@ -76,6 +79,9 @@ typedef struct {
 
 static MeshStore mesh;
 static bool mesh_known;
+static MeshProxyIdentity proxy_identity;
+static uint16_t proxy_elements[LIGHT_LIMIT];
+static int64_t proxy_retry_us;
 // Sequence numbers are reserved in NVS in blocks so a reboot never reuses one (replay protection).
 static uint32_t mesh_seq, mesh_seq_reserved;
 enum { MESH_SEQ_BLOCK = 256 };
@@ -103,6 +109,15 @@ static void mesh_load(void)
     nvs_close(handle);
 }
 
+static void prepare_proxy_search(void)
+{
+    proxy_identity = mesh_proxy_identity(mesh.network.net_key);
+    for (size_t i = 0; i < LIGHT_LIMIT; ++i) {
+        proxy_elements[i] = mesh.nodes[i].element;
+    }
+    radio_retry_mesh();
+}
+
 bool radio_mesh_set(const MeshNetwork *network, const MeshNode nodes[LIGHT_LIMIT])
 {
     nvs_handle_t handle;
@@ -114,8 +129,12 @@ bool radio_mesh_set(const MeshNetwork *network, const MeshNode nodes[LIGHT_LIMIT
     bool ok = nvs_set_blob(handle, "mesh", &next, sizeof(next)) == ESP_OK && nvs_commit(handle) == ESP_OK;
     nvs_close(handle);
     if (ok) {
+        if (mesh_known && memcmp(mesh.network.net_key, next.network.net_key, sizeof(mesh.network.net_key))) {
+            radio_release_lights();
+        }
         mesh = next;
         mesh_known = true;
+        prepare_proxy_search();
     }
     return ok;
 }
@@ -175,6 +194,9 @@ bool radio_start(void)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_store_config_init();
     mesh_load();
+    if (mesh_known) {
+        prepare_proxy_search();
+    }
     if (!relay_register()) {
         return false;
     }
@@ -187,6 +209,11 @@ bool radio_start(void)
 bool radio_ready(void)
 {
     return ready;
+}
+
+void radio_retry_mesh(void)
+{
+    proxy_retry_us = 0;
 }
 
 static void report(int status, uint16_t first, uint16_t last)
@@ -255,7 +282,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     if (event->type != BLE_GAP_EVENT_DISC) {
         return 0;
     }
-    if (arg == (void *)2) {
+    if (arg == (void *)SCAN_ADDRESS) {
         // Address-type lookup: every advertiser is a candidate, the caller matches the address.
         Light seen = {.address_type = event->disc.addr.type};
         memcpy(seen.address, event->disc.addr.val, sizeof(seen.address));
@@ -264,6 +291,16 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
     struct ble_hs_adv_fields fields;
     if (ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data)) {
+        return 0;
+    }
+    if (arg == (void *)SCAN_PROXY) {
+        if (event->disc.event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND &&
+            mesh_proxy_matches(&proxy_identity, fields.svc_data_uuid16, fields.svc_data_uuid16_len,
+                               proxy_elements, LIGHT_LIMIT)) {
+            Light seen = {.address_type = event->disc.addr.type};
+            memcpy(seen.address, event->disc.addr.val, sizeof(seen.address));
+            xQueueSend(scanning, &seen, 0);
+        }
         return 0;
     }
     if (arg) {
@@ -300,7 +337,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
-int radio_scan(Light results[], size_t capacity)
+int radio_scan(Link link, Light results[], size_t capacity)
 {
     struct ble_gap_disc_params params = {.filter_duplicates = 1};
     xQueueReset(scanning);
@@ -311,7 +348,7 @@ int radio_scan(Light results[], size_t capacity)
     TickType_t start = xTaskGetTickCount();
     while (xTaskGetTickCount() - start < pdMS_TO_TICKS(5100) && count < capacity) {
         Light result;
-        if (xQueueReceive(scanning, &result, pdMS_TO_TICKS(60)) != pdTRUE) {
+        if (xQueueReceive(scanning, &result, pdMS_TO_TICKS(60)) != pdTRUE || result.link != link) {
             continue;
         }
         size_t i = 0;
@@ -458,7 +495,7 @@ static bool resolve_type(ble_addr_t *peer)
 {
     struct ble_gap_disc_params params = {.filter_duplicates = 1};
     xQueueReset(scanning);
-    if (ble_gap_disc(own_type, 4000, &params, gap_event, (void *)2)) {
+    if (ble_gap_disc(own_type, 4000, &params, gap_event, (void *)SCAN_ADDRESS)) {
         return false;
     }
     bool found = false;
@@ -474,6 +511,26 @@ static bool resolve_type(ble_addr_t *peer)
     if (ble_gap_disc_active()) {
         ble_gap_disc_cancel();
     }
+    return found;
+}
+
+static bool find_proxy(ble_addr_t *peer)
+{
+    const struct ble_gap_disc_params params = {.itvl = 48, .window = 48, .filter_duplicates = 1, .passive = 1};
+    xQueueReset(scanning);
+    if (ble_gap_disc(own_type, PROXY_SCAN_MS, &params, gap_event, (void *)SCAN_PROXY)) {
+        return false;
+    }
+    Light seen;
+    const bool found = xQueueReceive(scanning, &seen, pdMS_TO_TICKS(PROXY_SCAN_MS + 50)) == pdTRUE;
+    if (ble_gap_disc_active()) {
+        ble_gap_disc_cancel();
+    }
+    if (found) {
+        peer->type = seen.address_type;
+        memcpy(peer->val, seen.address, sizeof(peer->val));
+    }
+    ESP_LOGI("radio", "mesh proxy scan: %s", found ? "found" : "none");
     return found;
 }
 
@@ -585,20 +642,29 @@ bool radio_connect(const Light *light)
     if (!ready || !light_valid(light) || !(link_uses_gatt(light->link) || (proxy && mesh_known))) {
         return false;
     }
+    if (proxy && esp_timer_get_time() < proxy_retry_us) {
+        return false;
+    }
     Session *session = session_for(light);
     if (!session || session->write) {
         return session != NULL;
     }
     ble_addr_t peer = {.type = light->address_type};
     memcpy(peer.val, light->address, sizeof(peer.val));
-    if (light->address_type == ADDRESS_UNKNOWN && !resolve_type(&peer)) {
+    if (proxy ? !find_proxy(&peer) : light->address_type == ADDRESS_UNKNOWN && !resolve_type(&peer)) {
+        if (proxy) {
+            proxy_retry_us = esp_timer_get_time() + PROXY_RETRY_MS * 1000;
+        }
         return false;
     }
     const Profile profile = profile_for(light->link);
-    Result connected, service, write, notify, cccd;
+    Result connected, service, write = {0}, notify, cccd;
     xQueueReset(completed);
     if (ble_gap_connect(own_type, &peer, 3000, NULL, gap_event, NULL) ||
         !wait_for_result(&connected, 3400)) {
+        if (proxy) {
+            proxy_retry_us = esp_timer_get_time() + PROXY_RETRY_MS * 1000;
+        }
         return false;
     }
     const uint16_t conn = connected.first;
@@ -623,6 +689,9 @@ bool radio_connect(const Light *light)
     if (!ok || !handshake(session, light)) {
         session->write = session->notify = 0;
         ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+        if (proxy) {
+            proxy_retry_us = esp_timer_get_time() + PROXY_RETRY_MS * 1000;
+        }
         return false;
     }
     return true;
@@ -773,7 +842,7 @@ bool radio_camera_connect(bool pair)
     ble_addr_t peer;
     xQueueReset(camera_peers);
     const int32_t scan_ms = pair ? 15000 : 8000;
-    if (ble_gap_disc(own_type, scan_ms, &params, gap_event, (void *)1)) {
+    if (ble_gap_disc(own_type, scan_ms, &params, gap_event, (void *)SCAN_CAMERA)) {
         nvs_close(handle);
         return false;
     }
@@ -856,6 +925,14 @@ static bool broadcast(const Frame *frame, unsigned duration_ms)
 
 static LinkState elfin_state;
 
+static void wait_for_write_slot(const Session *session)
+{
+    int64_t remaining;
+    while ((remaining = session->next_write_us - esp_timer_get_time()) > 0) {
+        vTaskDelay((remaining * configTICK_RATE_HZ + 999999) / 1000000);
+    }
+}
+
 // Pairing listens right after the lamp is powered on; the app repeats pair + state for 30 s.
 static bool elfin_pair(const Lamp *lamp)
 {
@@ -880,6 +957,7 @@ static bool mesh_send(Session *session, const Lamp *lamp, Change change)
     const unsigned gap = profile_for(lamp->light.link).gap_ms;
     bool ok = list.count > 0;
     for (size_t i = 0; i < list.count && ok; i++) {
+        wait_for_write_slot(session);
         MeshPdus pdus;
         ok = mesh_reserve() && mesh_access_pdus(&mesh.network, node->app_key, node->element, &mesh_seq,
                                                 list.items[i].bytes, list.items[i].size, &pdus);
@@ -890,7 +968,7 @@ static bool mesh_send(Session *session, const Lamp *lamp, Change change)
                 ok = session_write(session, proxy[s], sizes[s]);
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(gap));
+        session->next_write_us = esp_timer_get_time() + 1000 * gap;
     }
     return ok;
 }
@@ -931,8 +1009,10 @@ bool radio_send(const Lamp *lamp, Change change)
     const unsigned gap = profile_for(link).gap_ms;
     bool ok = list.count > 0;
     for (size_t i = 0; i < list.count && ok; i++) {
+        // The gap protects this connection. A write to another lamp can start immediately.
+        wait_for_write_slot(session);
         ok = session_write(session, list.items[i].bytes, list.items[i].size);
-        vTaskDelay(pdMS_TO_TICKS(gap));
+        session->next_write_us = esp_timer_get_time() + 1000 * gap;
     }
     return ok;
 }
