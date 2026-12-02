@@ -9,6 +9,8 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -115,10 +117,10 @@ private fun <S> AnimatedContentTransitionScope<S>.pushTransform(forward: Boolean
         slideInHorizontally(slide) { it } togetherWith
             slideOutHorizontally(slide) { -(it * PARALLAX).toInt() }
     } else {
-        (
-            slideInHorizontally(slide) { -(it * PARALLAX).toInt() } togetherWith
-                slideOutHorizontally(slide) { it }
-            ).apply { targetContentZIndex = -1f }
+        // Instant pop: the pushed page used to slide away, but the hardware layer culled the live page
+        // underneath as fully occluded, so the motion showed only the window wallpaper. Returning at once
+        // shows the real previous page without a stall.
+        EnterTransition.None togetherWith ExitTransition.None
     }
 }
 

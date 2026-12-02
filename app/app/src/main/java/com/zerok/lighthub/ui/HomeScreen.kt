@@ -209,6 +209,7 @@ import com.zerok.lighthub.ui.theme.IosSwitch
 import com.zerok.lighthub.ui.theme.IosTextField
 import com.zerok.lighthub.ui.theme.LovelyTokens
 import com.zerok.lighthub.ui.theme.transparentTopBarColors
+import com.zerok.lighthub.ui.theme.pageFill
 import com.zerok.lighthub.ui.theme.pressable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -380,250 +381,6 @@ fun HomeScreen(
     }
 
     // iOS push / pop between the home page and its sub-pages.
-    PushHost(
-        target = overlay,
-        isForward = { from, to -> to.depth >= from.depth },
-        label = "overlay",
-        pageBackground = { it != null },
-    ) { current ->
-        if (current != null) {
-            val back = { overlay = null }
-            // Fallback for overlays without OverlayScaffold (spot editor); OverlayScaffold's own handler wins.
-            BackHandler(onBack = back)
-            when (current) {
-                Overlay.NewGroup -> NewGroupScreen(
-                    drivers = drivers,
-                    onBack = back,
-                    onSave = { name, ids ->
-                        home.addGroup(DeviceGroup(name = name, deviceIds = ids))
-                        overlay = null
-                    },
-                )
-
-                is Overlay.EditScene -> NewSceneScreen(
-                    drivers = drivers,
-                    groups = groups,
-                    initial = current.scene,
-                    onBack = back,
-                    onSave = { name, ids ->
-                        // Kept devices keep their captured settings; newly added ones capture what they show now.
-                        val kept = current.scene?.actions.orEmpty().filter { it.deviceId in ids }
-                        val added = drivers.filter { d -> d.device.id in ids && kept.none { it.deviceId == d.device.id } }
-                        val actions = kept + added.map { it.snapshot() }
-                        if (current.scene == null) {
-                            home.addScene(Scene(name = name, actions = actions))
-                        } else {
-                            home.updateScene(current.scene.copy(name = name, actions = actions))
-                        }
-                        overlay = null
-                    },
-                )
-
-                is Overlay.EditShortcut -> NewShortcutScreen(
-                    drivers = current.sceneId?.let { id -> sceneDrivers(scenes.firstOrNull { it.id == id }, drivers) } ?: drivers,
-                    initial = current.shortcut,
-                    onBack = back,
-                    onSave = { name, actions ->
-                        if (current.shortcut == null) {
-                            home.addShortcut(Shortcut(name = name, actions = actions, sceneId = current.sceneId))
-                        } else {
-                            home.updateShortcut(current.shortcut.copy(name = name, actions = actions))
-                        }
-                        overlay = null
-                    },
-                )
-
-                is Overlay.EditSpot -> SpotEditorScreen(
-                    spot = current.draft,
-                    places = places,
-                    scenes = scenes,
-                    isNew = current.isNew,
-                    onBack = back,
-                    onSave = { spot ->
-                        // 存不进去（到上限）就留在编辑页，由编辑页提示，不能报「已标注」
-                        places.upsert(spot).also { saved ->
-                            if (saved) {
-                                // 回来时直接选中刚存下的点位，省得在地图上再找一遍
-                                PlaceMapSession.selectedId = spot.id
-                                overlay = null
-                                message = if (current.isNew) "已标注 ${spot.name}" else "已更新 ${spot.name}"
-                            }
-                        }
-                    },
-                )
-
-                Overlay.ManageDevices -> ManageDevicesScreen(
-                    drivers = drivers,
-                    onBack = back,
-                    onRemove = { device ->
-                        onRemoveDevice(device)
-                        message = "已删除 ${device.name}"
-                    },
-                )
-
-                Overlay.Settings -> SettingsScreen(onBack = back)
-
-                Overlay.AddDevice -> BrandPickerScreen(
-                    onBack = back,
-                    onPick = { option ->
-                        // LTF 必须进「选择产品型号」页：MODE2 的 CH/Gr 入口挂在那里。
-                        overlay = if (option.brand == Brand.LTF || ProductCatalog.of(option.brand).size > 1) {
-                            Overlay.AddProduct(option)
-                        } else {
-                            Overlay.AddBrand(option, ProductCatalog.single(option.brand))
-                        }
-                    },
-                )
-
-                is Overlay.AddProduct -> ProductPickerScreen(
-                    option = current.option,
-                    existing = drivers.map { it.device },
-                    onBack = { overlay = Overlay.AddDevice },
-                    onPick = { product -> overlay = Overlay.AddBrand(current.option, product) },
-                    onAddMode2 = { addr ->
-                        onAddDevice(
-                            LightDevice(
-                                id = "custom:ltf:mode2:${addr.label}",
-                                name = "轻装时代 ${addr.label}",
-                                brand = Brand.LTF,
-                                address = "",
-                                lydAddress = addr,
-                                // MODE2 帧支持 CCT / HSI / 特效三种模式，色温 2500–9900K。
-                                capabilities = setOf(
-                                    Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS,
-                                ),
-                                minKelvin = LydFrame.MIN_KELVIN,
-                                maxKelvin = LydFrame.MAX_KELVIN,
-                            ),
-                        )
-                        message = "已添加 轻装时代 ${addr.label}"
-                        overlay = null
-                    },
-                )
-
-                is Overlay.AddBrand -> when (current.option.brand) {
-                    Brand.LTF, Brand.SJTY, Brand.ULANZI, Brand.YONGNUO, Brand.ZHIYUN -> ScanAddScreen(
-                        option = current.option,
-                        product = current.product,
-                        existing = drivers.map { it.device },
-                        onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.GCSYNC -> AddGcsyncScreen(
-                        product = current.product,
-                        existing = drivers.map { it.device },
-                        onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.NANLINK -> NanlinkProvisionScreen(
-                        product = current.product,
-                        drivers = drivers,
-                        onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已配网并添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.GODOX -> VendorProvisionScreen(
-                        label = "神牛（配网到 元火摄影箱）",
-                        profile = NordicMeshStack.VendorProfile.GODOX,
-                        brand = Brand.GODOX,
-                        namePrefix = "神牛",
-                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
-                        onBack = { overlay = Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已配网并添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.AMARAN -> VendorProvisionScreen(
-                        label = "amaran（配网到 元火摄影箱）",
-                        profile = NordicMeshStack.VendorProfile.AMARAN,
-                        brand = Brand.AMARAN,
-                        namePrefix = "amaran",
-                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
-                        onBack = { overlay = Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已配网并添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.LUMIN -> VendorProvisionScreen(
-                        label = "印迹（配网到 元火摄影箱）",
-                        profile = NordicMeshStack.VendorProfile.LUMIN,
-                        brand = Brand.LUMIN,
-                        namePrefix = "印迹",
-                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
-                        onBack = { overlay = Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已配网并添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.JINBEI -> VendorProvisionScreen(
-                        label = "金贝（配网到 元火摄影箱）",
-                        profile = NordicMeshStack.VendorProfile.JINBEI,
-                        brand = Brand.JINBEI,
-                        namePrefix = "金贝",
-                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
-                        onBack = { overlay = Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已配网并添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.VILTROX -> VendorProvisionScreen(
-                        label = "唯卓仕（配网到 元火摄影箱）",
-                        profile = NordicMeshStack.VendorProfile.VILTROX,
-                        brand = Brand.VILTROX,
-                        namePrefix = "唯卓仕",
-                        capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
-                        onBack = { overlay = Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已配网并添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    Brand.ELFIN -> AddElfinScreen(
-                        existing = drivers.map { it.device },
-                        onBack = { overlay = Overlay.AddDevice },
-                        onAdd = { device ->
-                            onAddDevice(device)
-                            message = "已添加 ${device.name}"
-                            overlay = null
-                        },
-                    )
-
-                    else -> MeshAddInfoScreen(
-                        option = current.option,
-                        onBack = { overlay = Overlay.AddDevice },
-                    )
-                }
-            }
-            return@PushHost
-        }
 
         val context = LocalContext.current
         val prefs = remember(context) { context.getSharedPreferences("home_ui", android.content.Context.MODE_PRIVATE) }
@@ -988,6 +745,254 @@ fun HomeScreen(
                 onRemove = onRemoveDevice,
                 onResult = { message = it },
             )
+        }
+
+    PushHost(
+        target = overlay,
+        isForward = { from, to -> to.depth >= from.depth },
+        label = "overlay",
+        // The overlay pages carry their own pageFill wrapper; leaving the host background off keeps the
+        // page layer translucent enough that the retained home below is never culled.
+        pageBackground = { false },
+    ) { current ->
+        if (current != null) {
+            Box(Modifier.fillMaxSize().pageFill()) {
+                val back = { overlay = null }
+                // Fallback for overlays without OverlayScaffold (spot editor); OverlayScaffold's own handler wins.
+                BackHandler(onBack = back)
+                when (current) {
+                    Overlay.NewGroup -> NewGroupScreen(
+                        drivers = drivers,
+                        onBack = back,
+                        onSave = { name, ids ->
+                            home.addGroup(DeviceGroup(name = name, deviceIds = ids))
+                            overlay = null
+                        },
+                    )
+    
+                    is Overlay.EditScene -> NewSceneScreen(
+                        drivers = drivers,
+                        groups = groups,
+                        initial = current.scene,
+                        onBack = back,
+                        onSave = { name, ids ->
+                            // Kept devices keep their captured settings; newly added ones capture what they show now.
+                            val kept = current.scene?.actions.orEmpty().filter { it.deviceId in ids }
+                            val added = drivers.filter { d -> d.device.id in ids && kept.none { it.deviceId == d.device.id } }
+                            val actions = kept + added.map { it.snapshot() }
+                            if (current.scene == null) {
+                                home.addScene(Scene(name = name, actions = actions))
+                            } else {
+                                home.updateScene(current.scene.copy(name = name, actions = actions))
+                            }
+                            overlay = null
+                        },
+                    )
+    
+                    is Overlay.EditShortcut -> NewShortcutScreen(
+                        drivers = current.sceneId?.let { id -> sceneDrivers(scenes.firstOrNull { it.id == id }, drivers) } ?: drivers,
+                        initial = current.shortcut,
+                        onBack = back,
+                        onSave = { name, actions ->
+                            if (current.shortcut == null) {
+                                home.addShortcut(Shortcut(name = name, actions = actions, sceneId = current.sceneId))
+                            } else {
+                                home.updateShortcut(current.shortcut.copy(name = name, actions = actions))
+                            }
+                            overlay = null
+                        },
+                    )
+    
+                    is Overlay.EditSpot -> SpotEditorScreen(
+                        spot = current.draft,
+                        places = places,
+                        scenes = scenes,
+                        isNew = current.isNew,
+                        onBack = back,
+                        onSave = { spot ->
+                            // 存不进去（到上限）就留在编辑页，由编辑页提示，不能报「已标注」
+                            places.upsert(spot).also { saved ->
+                                if (saved) {
+                                    // 回来时直接选中刚存下的点位，省得在地图上再找一遍
+                                    PlaceMapSession.selectedId = spot.id
+                                    overlay = null
+                                    message = if (current.isNew) "已标注 ${spot.name}" else "已更新 ${spot.name}"
+                                }
+                            }
+                        },
+                    )
+    
+                    Overlay.ManageDevices -> ManageDevicesScreen(
+                        drivers = drivers,
+                        onBack = back,
+                        onRemove = { device ->
+                            onRemoveDevice(device)
+                            message = "已删除 ${device.name}"
+                        },
+                    )
+    
+                    Overlay.Settings -> SettingsScreen(onBack = back)
+    
+                    Overlay.AddDevice -> BrandPickerScreen(
+                        onBack = back,
+                        onPick = { option ->
+                            // LTF 必须进「选择产品型号」页：MODE2 的 CH/Gr 入口挂在那里。
+                            overlay = if (option.brand == Brand.LTF || ProductCatalog.of(option.brand).size > 1) {
+                                Overlay.AddProduct(option)
+                            } else {
+                                Overlay.AddBrand(option, ProductCatalog.single(option.brand))
+                            }
+                        },
+                    )
+    
+                    is Overlay.AddProduct -> ProductPickerScreen(
+                        option = current.option,
+                        existing = drivers.map { it.device },
+                        onBack = { overlay = Overlay.AddDevice },
+                        onPick = { product -> overlay = Overlay.AddBrand(current.option, product) },
+                        onAddMode2 = { addr ->
+                            onAddDevice(
+                                LightDevice(
+                                    id = "custom:ltf:mode2:${addr.label}",
+                                    name = "轻装时代 ${addr.label}",
+                                    brand = Brand.LTF,
+                                    address = "",
+                                    lydAddress = addr,
+                                    // MODE2 帧支持 CCT / HSI / 特效三种模式，色温 2500–9900K。
+                                    capabilities = setOf(
+                                        Capability.BRIGHTNESS, Capability.CCT, Capability.HSI, Capability.EFFECTS,
+                                    ),
+                                    minKelvin = LydFrame.MIN_KELVIN,
+                                    maxKelvin = LydFrame.MAX_KELVIN,
+                                ),
+                            )
+                            message = "已添加 轻装时代 ${addr.label}"
+                            overlay = null
+                        },
+                    )
+    
+                    is Overlay.AddBrand -> when (current.option.brand) {
+                        Brand.LTF, Brand.SJTY, Brand.ULANZI, Brand.YONGNUO, Brand.ZHIYUN -> ScanAddScreen(
+                            option = current.option,
+                            product = current.product,
+                            existing = drivers.map { it.device },
+                            onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.GCSYNC -> AddGcsyncScreen(
+                            product = current.product,
+                            existing = drivers.map { it.device },
+                            onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.NANLINK -> NanlinkProvisionScreen(
+                            product = current.product,
+                            drivers = drivers,
+                            onBack = { overlay = if (ProductCatalog.of(current.option.brand).size > 1) Overlay.AddProduct(current.option) else Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已配网并添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.GODOX -> VendorProvisionScreen(
+                            label = "神牛（配网到 元火摄影箱）",
+                            profile = NordicMeshStack.VendorProfile.GODOX,
+                            brand = Brand.GODOX,
+                            namePrefix = "神牛",
+                            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
+                            onBack = { overlay = Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已配网并添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.AMARAN -> VendorProvisionScreen(
+                            label = "amaran（配网到 元火摄影箱）",
+                            profile = NordicMeshStack.VendorProfile.AMARAN,
+                            brand = Brand.AMARAN,
+                            namePrefix = "amaran",
+                            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                            onBack = { overlay = Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已配网并添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.LUMIN -> VendorProvisionScreen(
+                            label = "印迹（配网到 元火摄影箱）",
+                            profile = NordicMeshStack.VendorProfile.LUMIN,
+                            brand = Brand.LUMIN,
+                            namePrefix = "印迹",
+                            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                            onBack = { overlay = Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已配网并添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.JINBEI -> VendorProvisionScreen(
+                            label = "金贝（配网到 元火摄影箱）",
+                            profile = NordicMeshStack.VendorProfile.JINBEI,
+                            brand = Brand.JINBEI,
+                            namePrefix = "金贝",
+                            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM, Capability.HSI),
+                            onBack = { overlay = Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已配网并添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.VILTROX -> VendorProvisionScreen(
+                            label = "唯卓仕（配网到 元火摄影箱）",
+                            profile = NordicMeshStack.VendorProfile.VILTROX,
+                            brand = Brand.VILTROX,
+                            namePrefix = "唯卓仕",
+                            capabilities = setOf(Capability.BRIGHTNESS, Capability.CCT, Capability.GM),
+                            onBack = { overlay = Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已配网并添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        Brand.ELFIN -> AddElfinScreen(
+                            existing = drivers.map { it.device },
+                            onBack = { overlay = Overlay.AddDevice },
+                            onAdd = { device ->
+                                onAddDevice(device)
+                                message = "已添加 ${device.name}"
+                                overlay = null
+                            },
+                        )
+    
+                        else -> MeshAddInfoScreen(
+                            option = current.option,
+                            onBack = { overlay = Overlay.AddDevice },
+                        )
+                    }
+                }
+            }
         }
     }
     }
