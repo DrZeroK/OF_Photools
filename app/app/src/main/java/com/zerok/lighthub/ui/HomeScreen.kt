@@ -680,6 +680,7 @@ fun HomeScreen(
                                 )
 
                                 4 -> MineTab(
+                                    devices = drivers.map { it.device },
                                     deviceCount = drivers.size,
                                     onlineCount = drivers.count { it.connectionState.value is ConnectionState.Connected },
                                     appearance = appearance,
@@ -1090,6 +1091,7 @@ private fun BottomBar(selected: Int, modifier: Modifier = Modifier, onSelect: (I
 /** 「我的」: device overview, device management, app version. */
 @Composable
 private fun MineTab(
+    devices: List<LightDevice>,
     deviceCount: Int,
     onlineCount: Int,
     appearance: AppearanceMode,
@@ -1100,8 +1102,53 @@ private fun MineTab(
     val context = LocalContext.current
     val relay = (context.applicationContext as? com.zerok.lighthub.LightHubApp)?.consoleRelay
     val relayStatus = relay?.status?.collectAsState()?.value
+    val soundStatus = relay?.sound?.collectAsState()?.value
     var showNikonGps by remember { mutableStateOf(false) }
     var showNikonRemote by remember { mutableStateOf(false) }
+    var showConsoleDevices by remember { mutableStateOf(false) }
+    var consoleSelection by remember(showConsoleDevices) {
+        mutableStateOf(relay?.visibleDeviceIds() ?: devices.map { it.id }.toSet())
+    }
+    val pickSound = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) relay?.sendSound(uri)
+    }
+    if (showConsoleDevices) {
+        AlertDialog(
+            onDismissRequest = { showConsoleDevices = false },
+            title = { Text("灯控台显示的设备") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "未勾选的设备不会出现在灯控台上。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondaryLabel,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    devices.forEach { device ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(device.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                            IosSwitch(
+                                checked = device.id in consoleSelection,
+                                onCheckedChange = { on ->
+                                    consoleSelection = if (on) consoleSelection + device.id else consoleSelection - device.id
+                                },
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    relay?.setVisibleDevices(consoleSelection)
+                    showConsoleDevices = false
+                }) { Text("完成") }
+            },
+            dismissButton = { TextButton(onClick = { showConsoleDevices = false }) { Text("取消") } },
+        )
+    }
     if (showNikonGps) {
         com.zerok.lighthub.nikon.NikonGpsPanel(onClose = { showNikonGps = false })
     }
@@ -1153,6 +1200,17 @@ private fun MineTab(
             MineRow("尼康相机遥控") { showNikonRemote = true }
             if (relayStatus != null) {
                 MineRow(relayStatus, relay::toggle)
+                MineRow("灯控台显示的设备") { showConsoleDevices = true }
+                MineRow("同步时间日期到灯控台") { relay?.syncClock() }
+                MineRow("灯控台开机音效") { pickSound.launch("audio/*") }
+                soundStatus?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SecondaryLabel,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                    )
+                }
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -1257,7 +1315,6 @@ private fun SettingsScreen(onBack: () -> Unit) {
                         modifier = Modifier.padding(top = 6.dp),
                     )
                     Row(Modifier.align(Alignment.End)) {
-                        TextButton(onClick = { relay.sendScreensaver(null) }) { Text("恢复文字屏保") }
                         TextButton(onClick = { pickScreensaver.launch(imagesOnly) }) { Text("选择图片") }
                     }
                 }

@@ -8,64 +8,63 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.zip.CRC32
 
 class ScreensaverTransferTest {
-    /** A fake console: records each 0x08 payload and answers with [answer] (null = stay silent). */
-    private class Console(val answer: (attempt: Int, payload: ByteArray) -> Int?) {
+    /** A fake console: records each payload and answers with [answer] (null = stay silent). */
+    private class Console(val answer: (attempt: Int, type: Int, payload: ByteArray) -> Int?) {
         val acks = MutableSharedFlow<Pair<Int, Int>>(extraBufferCapacity = 8)
-        val sent = mutableListOf<ByteArray>()
+        val sent = mutableListOf<Pair<Int, ByteArray>>()
         private var sequence = 0
         suspend fun send(type: Int, payload: ByteArray): Int {
-            assertEquals(8, type)
-            sent += payload
+            sent += type to payload
             val seq = ++sequence and 0xff
-            answer(sent.size, payload)?.let { acks.emit(seq to it) }
+            answer(sent.size, type, payload)?.let { acks.emit(seq to it) }
             return seq
         }
     }
 
-    private fun header(payload: ByteArray) = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN).let { it.int to it.int }
+    private fun ints(payload: ByteArray) = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+
+    private suspend fun send(console: Console, data: ByteArray, timeout: Long = 3_000) =
+        sendBlobChunks(console::send, console.acks, 0x0a, 0x0b, 0x0c, data, timeoutMillis = timeout) {}
 
     @Test
-    fun sendsTheImageInAckedChunksThatReassemble() = runBlocking {
-        val jpeg = ByteArray(SCREENSAVER_CHUNK * 2 + 7) { it.toByte() }
-        val console = Console { _, _ -> 0 }
-        val progress = mutableListOf<Int>()
-        assertEquals(0, sendScreensaverChunks(console::send, console.acks, jpeg) { progress += it })
-        assertEquals(3, console.sent.size)
-        val rebuilt = ByteArray(jpeg.size)
-        for (payload in console.sent) {
-            val (total, offset) = header(payload)
-            assertEquals(jpeg.size, total)
-            payload.copyInto(rebuilt, offset, 8)
+    fun sendsBeginChunksAndEndThatReassemble() = runBlocking {
+        val data = ByteArray(BLOB_CHUNK * 2 + 7) { it.toByte() }
+        val console = Console { _, _, _ -> 0 }
+        assertEquals(0, send(console, data))
+        assertEquals(5, console.sent.size)
+        assertEquals(0x0a, console.sent.first().first)
+        assertEquals(0x0c, console.sent.last().first)
+        assertEquals(data.size, ints(console.sent.first().second).int)
+        val rebuilt = ByteArray(data.size)
+        for ((type, payload) in console.sent.drop(1).dropLast(1)) {
+            assertEquals(0x0b, type)
+            val buffer = ints(payload)
+            val offset = buffer.int
+            payload.copyInto(rebuilt, offset, 4)
         }
-        assertArrayEquals(jpeg, rebuilt)
-        assertEquals(listOf(49, 99, 100), progress)
+        assertArrayEquals(data, rebuilt)
+        val crc = CRC32().apply { update(data) }.value
+        assertEquals(crc, ints(console.sent.last().second).int.toLong() and 0xffffffffL)
     }
 
     @Test
-    fun resendsAChunkTheConsoleMissed() = runBlocking {
-        val console = Console { attempt, _ -> if (attempt == 1) null else 0 }
-        assertEquals(0, sendScreensaverChunks(console::send, console.acks, ByteArray(10), timeoutMillis = 50) {})
-        assertEquals(2, console.sent.size)
-        assertArrayEquals(console.sent[0], console.sent[1])
+    fun resendsAFrameTheConsoleMissed() = runBlocking {
+        val console = Console { attempt, _, _ -> if (attempt == 2) null else 0 }
+        assertEquals(0, send(console, ByteArray(BLOB_CHUNK + 1), 50))
+        assertEquals(5, console.sent.size)
+        assertEquals(console.sent[1], console.sent[2])
     }
 
     @Test
     fun stopsAtTheFirstRefusalAndGivesUpOnSilence() = runBlocking {
-        val refusing = Console { _, _ -> 3 }
-        assertEquals(3, sendScreensaverChunks(refusing::send, refusing.acks, ByteArray(SCREENSAVER_CHUNK * 3), timeoutMillis = 50) {})
+        val refusing = Console { _, _, _ -> 4 }
+        assertEquals(4, send(refusing, ByteArray(BLOB_CHUNK * 3), 50))
         assertEquals(1, refusing.sent.size)
-        val silent = Console { _, _ -> null }
-        assertNull(sendScreensaverChunks(silent::send, silent.acks, ByteArray(10), timeoutMillis = 50) {})
+        val silent = Console { _, _, _ -> null }
+        assertNull(send(silent, ByteArray(10), 50))
         assertEquals(3, silent.sent.size)
-    }
-
-    @Test
-    fun emptyImageIsOneClearFrame() = runBlocking {
-        val console = Console { _, _ -> 0 }
-        assertEquals(0, sendScreensaverChunks(console::send, console.acks, ByteArray(0)) {})
-        assertEquals(listOf(0 to 0), console.sent.map(::header))
-        assertEquals(8, console.sent.single().size)
     }
 }
