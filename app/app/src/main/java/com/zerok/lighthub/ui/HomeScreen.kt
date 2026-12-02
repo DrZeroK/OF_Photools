@@ -1566,7 +1566,7 @@ private fun HomeCard(
 private fun CardMenu(items: @Composable ColumnScope.(close: () -> Unit) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
-        NavIconButton(Lucide.EllipsisVertical, "更多", { open = true }, size = 51.dp, tint = MaterialTheme.colorScheme.onSurface)
+        NavIconButton(Lucide.EllipsisVertical, "更多", { open = true }, size = 51.dp, tint = MaterialTheme.colorScheme.onSurface, glass = false)
         DropdownMenu(
             expanded = open,
             onDismissRequest = { open = false },

@@ -82,11 +82,30 @@ val Fill2: Color @Composable get() = MaterialTheme.colorScheme.surfaceContainer
 val Fill3: Color @Composable get() = MaterialTheme.colorScheme.surfaceContainerHighest
 val Separator: Color @Composable get() = MaterialTheme.colorScheme.outlineVariant
 val SecondaryLabel: Color @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
-val CardShape = RoundedCornerShape(16.dp)
+val CardShape = RoundedCornerShape(22.dp)
+val Capsule = RoundedCornerShape(50)
 
 @Composable
 fun Modifier.subtleFill(shape: Shape = CardShape, selected: Boolean = false): Modifier =
     background(if (selected) Accent else Fill2, shape)
+
+/**
+ * Liquid Glass chrome after Glisse: translucent tint, a rim lit from above, and (light mode) a soft drop.
+ * shortcut: no backdrop blur or refraction (Compose can't sample what's behind a node cheaply); add a
+ * RenderEffect-based backdrop if glass ever floats over photos or maps.
+ */
+@Composable
+fun Modifier.glass(shape: Shape = Capsule): Modifier {
+    val dark = LocalDarkAppearance.current
+    val tint = if (dark) Color(0x596E6E6E) else Color(0xD9FFFFFF)
+    val rim = Brush.verticalGradient(
+        if (dark) listOf(Color.White.copy(alpha = 0.27f), Color.White.copy(alpha = 0.08f))
+        else listOf(Color.White, Color.Black.copy(alpha = 0.10f)),
+    )
+    return (if (dark) this else shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.14f)))
+        .background(tint, shape)
+        .border(1.dp, rim, shape)
+}
 
 /** Clickable with iOS-style press feedback (soft dim + spring shrink) instead of a ripple. */
 @Composable
@@ -133,7 +152,7 @@ fun SurfaceCard(
     )
 }
 
-/** Preset / option button: grey rounded rect, accent fill when selected. */
+/** Preset / option button: grey capsule, accent fill when selected. */
 @Composable
 fun ChoiceChip(
     selected: Boolean,
@@ -147,7 +166,7 @@ fun ChoiceChip(
             .alpha(if (enabled) 1f else 0.4f)
             .pressable(enabled) { onClick() }
             .semantics { this.selected = selected }
-            .clip(RoundedCornerShape(10.dp))
+            .clip(Capsule)
             .background(if (selected) Accent else Fill2)
             .heightIn(min = 34.dp)
             .padding(horizontal = 14.dp, vertical = 7.dp),
@@ -162,7 +181,7 @@ fun ChoiceChip(
     }
 }
 
-/** UISegmentedControl look: grey track, raised grey thumb that slides. */
+/** Liquid Glass segmented control: grey capsule track, glass capsule thumb that slides. */
 @Composable
 fun SegmentedControl(
     options: List<String>,
@@ -171,8 +190,8 @@ fun SegmentedControl(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
 ) {
-    val outer = RoundedCornerShape(9.dp)
-    val inner = RoundedCornerShape(7.dp)
+    val outer = Capsule
+    val inner = Capsule
     BoxWithConstraints(
         modifier
             .fillMaxWidth()
@@ -190,9 +209,7 @@ fun SegmentedControl(
         )
         if (selected in options.indices) {
             Box(
-                Modifier.offset(x = x).width(itemWidth).fillMaxHeight()
-                    .shadow(2.dp, inner)
-                    .background(if (LocalDarkAppearance.current) Fill3 else Fill1, inner),
+                Modifier.offset(x = x).width(itemWidth).fillMaxHeight().glass(inner),
             )
         }
         Row(Modifier.fillMaxSize()) {
@@ -224,7 +241,7 @@ fun SegmentedControl(
     }
 }
 
-/** Navigation-bar button: a plain accent-tinted icon with a 44dp touch target. */
+/** Navigation-bar button: an icon on a glass disc (Liquid Glass toolbar), [size] is the touch target. */
 @Composable
 fun NavIconButton(
     icon: ImageVector,
@@ -234,6 +251,7 @@ fun NavIconButton(
     size: Dp = 44.dp,
     enabled: Boolean = true,
     tint: Color = Accent,
+    glass: Boolean = true,
 ) {
     Box(
         modifier
@@ -242,7 +260,8 @@ fun NavIconButton(
             .pressable(enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(icon, contentDescription, Modifier.size(24.dp), tint = tint)
+        if (glass) Box(Modifier.size(size - 8.dp).glass(CircleShape))
+        Icon(icon, contentDescription, Modifier.size(22.dp), tint = tint)
     }
 }
 
@@ -266,7 +285,7 @@ fun LevelBar(percent: Int, active: Boolean, enabled: Boolean, onCommit: (Int) ->
                 Modifier
                     .fillMaxWidth()
                     .height(32.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(Capsule)
                     .background(track)
                     .drawBehind { drawRect(fill, size = size.copy(width = size.width * local / 100f)) },
                 contentAlignment = Alignment.CenterStart,
@@ -306,7 +325,7 @@ fun LevelRing(percent: Int, active: Boolean, modifier: Modifier = Modifier) {
     }
 }
 
-private val TrackShape = RoundedCornerShape(9.dp)
+private val TrackShape = Capsule
 private val TrackHeight = 30.dp
 
 /** Default scale for amount sliders (brightness, speed…): dark on the left, bright on the right. */
@@ -373,7 +392,7 @@ fun BarSlider(
     )
 }
 
-/** UISwitch: 51×31 green track, white knob. */
+/** iOS 26 / Glisse switch: 64×28 capsule track, 38×24 white capsule knob. */
 @Composable
 fun IosSwitch(
     checked: Boolean,
@@ -385,13 +404,13 @@ fun IosSwitch(
     // 系统绿只在状态指示（如「已连接」）里用，避免和可操作控件的强调色混淆。
     val track by animateColorAsState(if (checked) Accent else Fill3, tween(250), label = "switchTrack")
     val knob by animateDpAsState(
-        if (checked) 22.dp else 2.dp,
+        if (checked) 24.dp else 2.dp,
         spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMedium),
         label = "switchKnob",
     )
     Box(
         modifier
-            .size(51.dp, 31.dp)
+            .size(64.dp, 28.dp)
             .alpha(if (enabled) 1f else 0.4f)
             .toggleable(
                 value = checked,
@@ -406,14 +425,14 @@ fun IosSwitch(
         Box(
             Modifier
                 .offset(x = knob, y = 2.dp)
-                .size(27.dp)
-                .shadow(2.dp, CircleShape)
-                .background(Color.White, CircleShape),
+                .size(38.dp, 24.dp)
+                .shadow(2.dp, Capsule)
+                .background(Color.White, Capsule),
         )
     }
 }
 
-/** Filled (accent) or grey large button, 50dp tall. */
+/** Filled (accent) or grey large capsule button, 50dp tall. */
 @Composable
 fun IosButton(
     onClick: () -> Unit,
@@ -427,7 +446,7 @@ fun IosButton(
             .heightIn(min = 50.dp)
             .alpha(if (enabled) 1f else 0.35f)
             .pressable(enabled, onClick = onClick)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(Capsule)
             .background(if (secondary) Fill2 else Accent)
             .padding(horizontal = 18.dp, vertical = 12.dp),
         horizontalArrangement = Arrangement.Center,
@@ -457,7 +476,7 @@ fun IosTextField(
     singleLine: Boolean = true,
     isError: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = if (singleLine) Capsule else RoundedCornerShape(18.dp)
     Column(modifier) {
         if (label != null) {
             Box(Modifier.padding(start = 4.dp, bottom = 6.dp)) {

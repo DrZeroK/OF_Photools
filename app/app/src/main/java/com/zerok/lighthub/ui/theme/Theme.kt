@@ -23,7 +23,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-// The two palettes share the flame icon's red and neutral backgrounds.
+// The two palettes share the flame icon's red; neutrals follow Glisse's fg / muted / line tokens.
 private val DarkColors = darkColorScheme(
     primary = Color(0xFFFF6E66),
     onPrimary = Color(0xFF210605),
@@ -31,13 +31,13 @@ private val DarkColors = darkColorScheme(
     onPrimaryContainer = Color(0xFFFFDAD6),
     secondary = Color(0xFFFF9D93),
     onSecondary = Color(0xFF34110C),
-    background = Color(0xFF121214),
+    background = Color(0xFF0A0A0A),
     onBackground = Color(0xFFF8F7F8),
     surface = Color(0xFF1F1F21),
     onSurface = Color(0xFFF8F7F8),
     surfaceVariant = Color(0xFF2C2C2E),
-    onSurfaceVariant = Color(0xFFB2AFB5),
-    surfaceContainerLowest = Color(0xFF121214),
+    onSurfaceVariant = Color(0xFFA1A1A6),
+    surfaceContainerLowest = Color(0xFF0A0A0A),
     surfaceContainerLow = Color(0xFF1F1F21),
     surfaceContainer = Color(0xFF2C2C2E),
     surfaceContainerHigh = Color(0xFF343438),
@@ -58,18 +58,18 @@ private val LightColors = lightColorScheme(
     secondary = Color(0xFF8D3E38),
     onSecondary = Color.White,
     background = Color(0xFFFAFAFC),
-    onBackground = Color(0xFF202024),
+    onBackground = Color(0xFF0A0A0A),
     surface = Color.White,
-    onSurface = Color(0xFF202024),
+    onSurface = Color(0xFF0A0A0A),
     surfaceVariant = Color(0xFFEDECF0),
-    onSurfaceVariant = Color(0xFF59565F),
+    onSurfaceVariant = Color(0xFF6B6B70),
     surfaceContainerLowest = Color.White,
     surfaceContainerLow = Color(0xFFF7F6F9),
     surfaceContainer = Color(0xFFEDECF0),
     surfaceContainerHigh = Color(0xFFE7E5EA),
     surfaceContainerHighest = Color(0xFFDAD8DF),
     outline = Color(0xFF76727B),
-    outlineVariant = Color(0xFFD7D4DB),
+    outlineVariant = Color(0xFFE7E7EA),
     error = Color(0xFFBA1A1A),
     onError = Color.White,
     inverseSurface = Color(0xFF302E33),
@@ -97,8 +97,8 @@ private val base = Typography().run {
 }
 private val IosTypography = base.copy(
     displaySmall = base.displaySmall.copy(fontWeight = FontWeight.Bold, letterSpacing = 0.sp),
-    headlineMedium = base.headlineMedium.copy(fontWeight = FontWeight.Bold, fontSize = 34.sp, lineHeight = 41.sp, letterSpacing = 0.sp),
-    headlineSmall = base.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 28.sp, letterSpacing = 0.sp),
+    headlineMedium = base.headlineMedium.copy(fontWeight = FontWeight.Bold, fontSize = 34.sp, lineHeight = 41.sp, letterSpacing = (-0.6).sp),
+    headlineSmall = base.headlineSmall.copy(fontWeight = FontWeight.Bold, fontSize = 28.sp, letterSpacing = (-0.4).sp),
     titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, fontSize = 17.sp, lineHeight = 22.sp),
     titleMedium = base.titleMedium.copy(fontWeight = FontWeight.SemiBold, fontSize = 17.sp, lineHeight = 22.sp, letterSpacing = 0.sp),
     titleSmall = base.titleSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp, letterSpacing = 0.sp),
@@ -113,9 +113,9 @@ private val IosTypography = base.copy(
 private val IosShapes = Shapes(
     extraSmall = RoundedCornerShape(10.dp),
     small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(16.dp),
-    extraLarge = RoundedCornerShape(14.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(22.dp),
+    extraLarge = RoundedCornerShape(28.dp),
 )
 
 // Global type scale. The control screens are dense, so every sp value is shrunk by this
