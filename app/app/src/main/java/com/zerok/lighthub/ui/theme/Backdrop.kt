@@ -27,7 +27,7 @@ import kotlin.math.roundToInt
  * aligned to where [photo] sits on screen, so they look like blurred glass without a per-frame blur
  * (see the performance note in [LovelyTokens]).
  */
-class Backdrop(val photo: ImageBitmap, val frosted: ImageBitmap) {
+class Backdrop(val photo: ImageBitmap, val soft: ImageBitmap, val frosted: ImageBitmap) {
     /** Top-left and size of the full-screen background on screen; glass lines its patch up with these. */
     var origin by mutableStateOf(Offset.Zero)
     var size by mutableStateOf(IntSize.Zero)
@@ -73,7 +73,7 @@ object Wallpaper {
         current = withContext(Dispatchers.IO) {
             val file = file(context)
             val photo = if (file.exists()) BitmapFactory.decodeFile(file.path) else null
-            photo?.let { Backdrop(it.asImageBitmap(), frost(it).asImageBitmap()) }
+            photo?.let(::backdropOf)
         }
     }
 
@@ -83,7 +83,7 @@ object Wallpaper {
             val bitmap = decode(context, uri, LONG_SIDE)
             val bytes = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it) }.toByteArray()
             file(context).writeBytes(bytes)
-            Backdrop(bitmap.asImageBitmap(), frost(bitmap).asImageBitmap())
+            backdropOf(bitmap)
         }
     }
 
@@ -128,14 +128,16 @@ object Wallpaper {
         error("image too detailed to fit")
     }
 
-    /** A small, heavily blurred copy; drawn scaled up it reads as frosted glass. */
-    private fun frost(photo: Bitmap): Bitmap {
-        val width = 72
+    private fun backdropOf(photo: Bitmap) =
+        Backdrop(photo.asImageBitmap(), frost(photo, 240, passes = 1, radius = 1).asImageBitmap(), frost(photo).asImageBitmap())
+
+    /** A small blurred copy; drawn scaled up it reads as glass (72 px wide ≈ frosted, 240 px ≈ Glisse's light 3 px blur). */
+    private fun frost(photo: Bitmap, width: Int = 72, passes: Int = 3, radius: Int = 2): Bitmap {
         val height = max(1, (photo.height * width.toFloat() / photo.width).roundToInt())
         val small = Bitmap.createScaledBitmap(photo, width, height, true).copy(Bitmap.Config.ARGB_8888, true)
         val pixels = IntArray(width * height)
         small.getPixels(pixels, 0, width, 0, 0, width, height)
-        repeat(3) { boxBlur(pixels, width, height, radius = 2) }
+        repeat(passes) { boxBlur(pixels, width, height, radius) }
         small.setPixels(pixels, 0, width, 0, 0, width, height)
         return small
     }

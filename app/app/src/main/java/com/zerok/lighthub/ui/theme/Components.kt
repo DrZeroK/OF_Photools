@@ -109,7 +109,7 @@ fun Modifier.subtleFill(shape: Shape = CardShape, selected: Boolean = false): Mo
 
 /** Glass rim after Glisse: light catches the top edge. */
 @Composable
-private fun glassRim(): Brush = Brush.verticalGradient(
+internal fun glassRim(): Brush = Brush.verticalGradient(
     if (LocalDarkAppearance.current) listOf(Color.White.copy(alpha = 0.27f), Color.White.copy(alpha = 0.08f))
     else listOf(Color.White, Color.Black.copy(alpha = 0.10f)),
 )
@@ -123,6 +123,12 @@ fun Modifier.glass(shape: Shape = Capsule): Modifier {
     val dark = LocalDarkAppearance.current
     val overPhoto = LocalBackdrop.current != null
     val t = GlassStyle.tint
+    val dropped = if (dark) this else shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.14f))
+    // Glisse: --lg-glass-clear #ffffff24 at 透明 … --lg-glass #fff9 and beyond at 着色; dark #2828289e.
+    // Middle of the slider is Glisse's default glass (#fff9 / #2828289e).
+    val liquidTint = if (dark) Color(0xFF282828).copy(alpha = glassCurve(0.18f, 0.62f, 0.85f, t))
+        else Color.White.copy(alpha = glassCurve(0.14f, 0.6f, 0.85f, t))
+    dropped.liquidGlass(shape, liquidTint, shine = if (dark) 0.27f else 0.5f)?.let { return it }
     // Glisse's --lg-field-glass, thinned or thickened by the 透明 / 着色 setting over a picture.
     val tint = when {
         dark && overPhoto -> Color(0xFF6E6E6E).copy(alpha = lerp(0.25f, 0.6f, t))
@@ -130,11 +136,15 @@ fun Modifier.glass(shape: Shape = Capsule): Modifier {
         overPhoto -> Color.White.copy(alpha = lerp(0.35f, 0.85f, t))
         else -> Color(0xD9FFFFFF)
     }
-    return (if (dark) this else shadow(6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.10f), spotColor = Color.Black.copy(alpha = 0.14f)))
+    return dropped
         .frosted(shape)
         .background(tint, shape)
         .border(1.dp, glassRim(), shape)
 }
+
+/** [clear] at 透明 (t = 0), [regular] in the middle, [tinted] at 着色 (t = 1). */
+private fun glassCurve(clear: Float, regular: Float, tinted: Float, t: Float) =
+    if (t < 0.5f) lerp(clear, regular, t * 2f) else lerp(regular, tinted, t * 2f - 1f)
 
 /**
  * Grouped-surface fill: opaque [Fill1] normally; translucent frosted glass with a lit rim over a background picture.
@@ -143,7 +153,7 @@ fun Modifier.glass(shape: Shape = Capsule): Modifier {
 fun Modifier.glassSurface(shape: Shape = RectangleShape): Modifier =
     if (LocalBackdrop.current == null) {
         background(Fill1, shape)
-    } else {
+    } else liquidGlass(shape, Fill1.copy(alpha = glassCurve(0.2f, 0.66f, 0.9f, GlassStyle.tint)), shine = 0.3f) ?: run {
         frosted(shape)
             .background(Fill1.copy(alpha = lerp(0.45f, 0.9f, GlassStyle.tint)), shape)
             .border(1.dp, glassRim(), shape)
@@ -355,7 +365,7 @@ fun ChoiceChip(
             .pressable(enabled) { onClick() }
             .semantics { this.selected = selected }
             .clip(Capsule)
-            .background(if (selected) Accent else Fill2)
+            .background(if (selected) Accent else WithinFill)
             .heightIn(min = 34.dp)
             .padding(horizontal = 14.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center,
@@ -635,19 +645,54 @@ fun IosButton(
     secondary: Boolean = false,
     content: @Composable RowScope.() -> Unit,
 ) {
+    // Glisse button: filled (accent capsule, white label) or tinted glass (glass capsule, accent label).
     Row(
         modifier
-            .heightIn(min = 50.dp)
+            .heightIn(min = 48.dp)
             .alpha(if (enabled) 1f else 0.35f)
             .pressable(enabled, onClick = onClick)
-            .clip(Capsule)
-            .background(if (secondary) Fill2 else Accent)
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .then(if (secondary) Modifier.glass(Capsule) else Modifier.clip(Capsule).background(Accent))
+            .padding(horizontal = 18.dp, vertical = 11.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CompositionLocalProvider(LocalContentColor provides if (secondary) Accent else MaterialTheme.colorScheme.onPrimary) {
-            ProvideTextStyle(MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold)) { content() }
+            ProvideTextStyle(MaterialTheme.typography.bodyLarge.copy(fontWeight = if (secondary) FontWeight.Medium else FontWeight.SemiBold)) { content() }
+        }
+    }
+}
+
+/** Glisse --lg-dialog-action: the fill of a button that sits on a card or in a dialog. */
+val WithinFill: Color @Composable get() = if (LocalDarkAppearance.current) Color(0x26FFFFFF) else Color(0x1A000000)
+
+/** Glisse --lg-within: the fill of a field that sits on a card. */
+private val WithinField: Color @Composable get() = if (LocalDarkAppearance.current) Color(0x17FFFFFF) else Color(0x0F000000)
+
+/**
+ * Glisse button for cards and dialogs, used in place of Material's TextButton (same call shape):
+ * a grey capsule with an accent label, 40dp tall.
+ */
+@Composable
+fun TextButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        modifier
+            .padding(horizontal = 4.dp)
+            .heightIn(min = 40.dp)
+            .alpha(if (enabled) 1f else 0.35f)
+            .pressable(enabled, onClick = onClick)
+            .clip(Capsule)
+            .background(WithinFill)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CompositionLocalProvider(LocalContentColor provides Accent) {
+            ProvideTextStyle(MaterialTheme.typography.labelLarge.copy(fontSize = 15.sp, fontWeight = FontWeight.Medium)) { content() }
         }
     }
 }
@@ -688,8 +733,8 @@ fun IosTextField(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(shape)
-                .background(Fill1)
-                .then(if (isError) Modifier.border(1.dp, MaterialTheme.colorScheme.error, shape) else Modifier)
+                .background(WithinField)
+                .border(if (isError) 1.dp else 0.5.dp, if (isError) MaterialTheme.colorScheme.error else WithinField, shape)
                 .padding(horizontal = 14.dp, vertical = 13.dp),
         )
     }

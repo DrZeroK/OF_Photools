@@ -1,5 +1,7 @@
 package com.zerok.lighthub.ui
 
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.statusBars
 import android.os.Build
 import android.text.format.Formatter
 import com.composables.icons.lucide.Lucide
@@ -95,7 +97,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import com.zerok.lighthub.ui.theme.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -350,8 +352,10 @@ fun HomeScreen(
     // The map sits outside the overlay host: inside it, opening a sub-page such as 设置 disposed the map and
     // coming back rebuilt it, black until its first frame.
     if (placesOpened || placesPrewarmed) {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            Box(Modifier.weight(1f).fillMaxWidth().consumeWindowInsets(WindowInsets.navigationBars)) {
+        // Controls keep clear of the status bar and the tab bar; the map itself runs under both, as in 高德地图.
+        val statusBar = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        Box(Modifier.fillMaxSize().statusBarsPadding().padding(bottom = barHeight).consumeWindowInsets(WindowInsets.navigationBars)) {
+            run {
                 // Places pages paint their own opaque background, so glass there has no picture to frost.
                 CompositionLocalProvider(LocalBackdrop provides null) {
                     PlacesScreen(
@@ -359,6 +363,8 @@ fun HomeScreen(
                         scenes = scenes,
                         active = section == 1,
                         prewarm = placesPrewarmed && !placesOpened && section == 0,
+                        bleedTop = statusBar,
+                        bleedBottom = barHeight,
                         onNewSpot = { draft -> overlay = Overlay.EditSpot(draft, isNew = true) },
                         onEditSpot = { spot -> overlay = Overlay.EditSpot(spot, isNew = false) },
                         onApplyScene = { scene ->
@@ -370,7 +376,6 @@ fun HomeScreen(
                     )
                 }
             }
-            Spacer(Modifier.height(barHeight))
         }
     }
 
@@ -931,12 +936,15 @@ fun HomeScreen(
                     }
                     }
                     if (openScene == null) {
-                        BottomBar(
-                            selected = section,
-                            modifier = Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } },
-                        ) {
-                            if (it == 1) placesOpened = true
-                            section = it
+                        // Over the map the bar has no wallpaper behind it to show.
+                        CompositionLocalProvider(LocalBackdrop provides LocalBackdrop.current.takeIf { section != 1 }) {
+                            BottomBar(
+                                selected = section,
+                                modifier = Modifier.onSizeChanged { barHeight = with(density) { it.height.toDp() } },
+                            ) {
+                                if (it == 1) placesOpened = true
+                                section = it
+                            }
                         }
                     }
                     }

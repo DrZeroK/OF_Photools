@@ -1,5 +1,9 @@
 package com.zerok.lighthub.ui.places
 
+import com.zerok.lighthub.ui.theme.glassRim
+import com.zerok.lighthub.ui.theme.Capsule
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.layout.layout
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.ChevronDown
@@ -167,6 +171,8 @@ fun PlacesScreen(
     onNewSpot: (Spot) -> Unit,
     onEditSpot: (Spot) -> Unit,
     onApplyScene: (Scene) -> Unit,
+    bleedTop: Dp = 0.dp,
+    bleedBottom: Dp = 0.dp,
 ) {
     val context = LocalContext.current
     val spots by places.spots.collectAsState()
@@ -392,6 +398,14 @@ fun PlacesScreen(
     BoxWithConstraints(Modifier.fillMaxSize().then(backdrop)) {
         val wide = maxWidth >= 660.dp
         val panelWidth = if (wide) (maxWidth / 2 - 44.dp).coerceAtMost(420.dp) else 460.dp
+        // The map (and its centre crosshair) extends [bleedTop] / [bleedBottom] past this box, under the system bar and tab bar.
+        Box(Modifier.fillMaxSize().layout { measurable, constraints ->
+            val top = bleedTop.roundToPx()
+            val bottom = bleedBottom.roundToPx()
+            val height = constraints.maxHeight + top + bottom
+            val placeable = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+            layout(constraints.maxWidth, constraints.maxHeight) { placeable.place(0, -top) }
+        }) {
         SpotMap(
             engine = mapEngine,
             spots = if (studioMode) emptyList() else visibleSpots,
@@ -450,6 +464,7 @@ fun PlacesScreen(
                 }
             },
         )
+        }
         if (!active) return@BoxWithConstraints
 
         if (searchOpen) {
@@ -624,7 +639,7 @@ fun PlacesScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.width(148.dp).mapPanel(LovelyTokens.SegmentShape).padding(3.dp)) {
+            Box(Modifier.width(148.dp).mapPanel(Capsule).padding(3.dp)) {
                 SegmentedControl(
                     options = PlaceMode.entries.map { it.label },
                     selected = mode.ordinal,
@@ -1421,11 +1436,12 @@ internal fun Modifier.mapPanel(shape: Shape = LovelyTokens.PanelShape): Modifier
     )
         .clip(shape)
         .background(MapPanel)
+        .border(1.dp, glassRim(), shape)
 
 /** Apple Maps-style vertical button stack: one panel, hairlines between buttons. */
 @Composable
 private fun MapButtonStack(modifier: Modifier = Modifier, buttons: List<@Composable () -> Unit>) {
-    Column(modifier.width(LovelyTokens.ButtonStackWidth).mapPanel(LovelyTokens.ControlShape)) {
+    Column(modifier.width(LovelyTokens.ButtonStackWidth).mapPanel(Capsule)) {
         buttons.forEachIndexed { index, button ->
             if (index > 0) {
                 Box(
@@ -1450,7 +1466,7 @@ private fun MapRoundButton(
 ) {
     Box(
         (if (plain) modifier.size(LovelyTokens.TouchTarget)
-         else modifier.size(LovelyTokens.TouchTarget).mapPanel(LovelyTokens.ControlShape))
+         else modifier.size(LovelyTokens.TouchTarget).mapPanel(Capsule))
             .pressable(enabled = !loading, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
